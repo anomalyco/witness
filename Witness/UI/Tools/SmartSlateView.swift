@@ -116,7 +116,6 @@ struct SmartSlateView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
-            .presentationBackground(WT.sheet)
             .preferredColorScheme(.dark)
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -1752,8 +1751,8 @@ private struct SlateEditSheet: View {
         case chirp, pop
         var label: String {
             switch self {
-            case .chirp: "Chirp · 1–6 kHz"
-            case .pop: "Pop · 1 kHz"
+            case .chirp: "Chirp"
+            case .pop: "Pop"
             }
         }
     }
@@ -1780,301 +1779,115 @@ private struct SlateEditSheet: View {
 
     private var attachFooter: String {
         if let attachTargetName, !attachTargetName.isEmpty {
-            return "Encoded in the slate QR code. Saves to \(attachTargetName)."
+            return "Part of the slate’s QR code. Saves to \(attachTargetName)."
         }
-        return "Encoded in the slate QR code and applied to the next recording."
+        return "Part of the slate’s QR code, and added to your next recording."
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Edit Slate",
-                subtitle: draft.shortCode,
-                onClose: { dismiss() },
-                closeID: "slate.edit.close"
-            ) {
-                Button(action: commitAndDismiss) {
-                    Text("Save")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(WT.base)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(WT.ink, in: .capsule)
-                        .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
+        NavigationStack {
+            Form {
+                Section("Shot") {
+                    SlateTextFieldRow(title: "Roll", placeholder: "A001", text: $draft.roll, capitalization: .characters, disableAutocorrect: true, accessibilityID: "slate.edit.roll")
+                    SlateTextFieldRow(title: "Scene", placeholder: "01", text: $draft.scene, capitalization: .characters, disableAutocorrect: true, accessibilityID: "slate.edit.scene")
+                    SlateTextFieldRow(title: "Shot", placeholder: "A", text: $draft.shot, capitalization: .characters, disableAutocorrect: true, accessibilityID: "slate.edit.shot")
+                    takeEditorRow
+                    SlateTextFieldRow(title: "Camera", placeholder: "W", text: $draft.cameraLabel, capitalization: .characters, disableAutocorrect: true, accessibilityID: "slate.edit.camera")
+                    SlateTextFieldRow(title: "Filter", placeholder: "Clear", text: $draft.filter, capitalization: .words, disableAutocorrect: true, accessibilityID: "slate.edit.filter")
                 }
-                .buttonStyle(WitnessPressStyle())
-                .accessibilityLabel("Save slate")
-                .accessibilityIdentifier("slate.edit.save")
-            }
 
-            ScrollView {
-                VStack(spacing: 18) {
-                    WitnessSection(title: "Shot") {
-                        SlateTextFieldRow(
-                            title: "Roll",
-                            placeholder: "A001",
-                            text: $draft.roll,
-                            capitalization: .characters,
-                            disableAutocorrect: true,
-                            accessibilityID: "slate.edit.roll"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "Scene",
-                            placeholder: "01",
-                            text: $draft.scene,
-                            capitalization: .characters,
-                            disableAutocorrect: true,
-                            accessibilityID: "slate.edit.scene"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "Shot",
-                            placeholder: "A",
-                            text: $draft.shot,
-                            capitalization: .characters,
-                            disableAutocorrect: true,
-                            accessibilityID: "slate.edit.shot"
-                        )
-                        WitnessDivider()
-                        takeEditorRow
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "Camera",
-                            placeholder: "W",
-                            text: $draft.cameraLabel,
-                            capitalization: .characters,
-                            disableAutocorrect: true,
-                            accessibilityID: "slate.edit.camera"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "Filter",
-                            placeholder: "Clear",
-                            text: $draft.filter,
-                            capitalization: .words,
-                            disableAutocorrect: true,
-                            accessibilityID: "slate.edit.filter"
-                        )
-                    }
+                Section("Production") {
+                    SlateTextFieldRow(title: "Production", placeholder: "Optional", text: $draft.production, capitalization: .words, accessibilityID: "slate.edit.production")
+                    SlateTextFieldRow(title: "Director", placeholder: "Optional", text: $draft.director, capitalization: .words, accessibilityID: "slate.edit.director")
+                    SlateTextFieldRow(title: "DP", placeholder: "Optional", text: $draft.dp, capitalization: .words, accessibilityID: "slate.edit.dp")
+                    SlateTextFieldRow(title: "VFX Supervisor", placeholder: "Optional", text: $draft.vfxSup, capitalization: .words, accessibilityID: "slate.edit.vfx")
+                }
 
-                    WitnessSection(title: "Production & Crew") {
-                        SlateTextFieldRow(
-                            title: "Production",
-                            placeholder: "Optional",
-                            text: $draft.production,
-                            capitalization: .words,
-                            accessibilityID: "slate.edit.production"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "Director",
-                            placeholder: "Optional",
-                            text: $draft.director,
-                            capitalization: .words,
-                            accessibilityID: "slate.edit.director"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "DP",
-                            placeholder: "Optional",
-                            text: $draft.dp,
-                            capitalization: .words,
-                            accessibilityID: "slate.edit.dp"
-                        )
-                        WitnessDivider()
-                        SlateTextFieldRow(
-                            title: "VFX Sup",
-                            placeholder: "Optional",
-                            text: $draft.vfxSup,
-                            capitalization: .words,
-                            accessibilityID: "slate.edit.vfx"
-                        )
-                    }
-
-                    WitnessSection(title: "Notes") {
-                        TextField(
-                            "",
-                            text: $draft.notes,
-                            prompt: Text("Optional take note").foregroundStyle(WT.inkTertiary),
-                            axis: .vertical
-                        )
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                        .tint(WT.ink)
+                Section("Notes") {
+                    TextField("Note for this take", text: $draft.notes, axis: .vertical)
                         .lineLimit(2...5)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(minHeight: 60, alignment: .topLeading)
                         .accessibilityLabel("Notes")
                         .accessibilityIdentifier("slate.edit.notes")
-                    }
-
-                    WitnessSection(title: "Sync & Display") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Sync tone")
-                                .font(.system(size: 15))
-                                .foregroundStyle(WT.ink)
-                            WitnessSegmentedBar(
-                                items: SyncTone.allCases,
-                                selection: syncToneBinding,
-                                label: \.label,
-                                idPrefix: "slate.edit.sync",
-                                compact: true
-                            )
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-
-                        WitnessDivider()
-
-                        Toggle("MOS (no sound)", isOn: $draft.isMOS)
-                            .toggleStyle(.witness)
-                            .font(.system(size: 15))
-                            .padding(.horizontal, 14)
-                            .accessibilityIdentifier("slate.edit.mos")
-
-                        WitnessDivider()
-
-                        Toggle("Tail slate", isOn: $draft.isTailSlate)
-                            .toggleStyle(.witness)
-                            .font(.system(size: 15))
-                            .padding(.horizontal, 14)
-                            .accessibilityIdentifier("slate.edit.tail")
-
-                        WitnessDivider()
-
-                        Toggle("Display ref strip", isOn: $draft.showColorStrip)
-                            .toggleStyle(.witness)
-                            .font(.system(size: 15))
-                            .padding(.horizontal, 14)
-                            .accessibilityIdentifier("slate.edit.color_strip")
-                    }
-
-                    WitnessSection(title: "Shot UUID", footer: attachFooter) {
-                        HStack {
-                            Text(draft.shotUUID)
-                                .font(WT.mono(12, weight: .regular))
-                                .foregroundStyle(WT.inkSecondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.68)
-                                .textSelection(.enabled)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: WT.rowHeight)
-
-                        WitnessDivider()
-
-                        Button {
-                            draft.shotUUID = UUID().uuidString
-                            WT.hapticSelect()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 14, weight: .medium))
-                                Text("New Shot UUID")
-                                    .font(.system(size: 15, weight: .medium))
-                                Spacer()
-                            }
-                            .foregroundStyle(WT.ink)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: WT.hitMin)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(WitnessPressStyle(pressedScale: 0.98))
-                        .accessibilityIdentifier("slate.edit.new_uuid")
-                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 28)
+
+                Section("Sound and display") {
+                    Picker("Sync Tone", selection: syncToneBinding) {
+                        ForEach(SyncTone.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .tint(.secondary)
+                    .accessibilityIdentifier("slate.edit.sync")
+                    Toggle("No Sound (MOS)", isOn: $draft.isMOS)
+                        .witnessSwitch()
+                        .accessibilityIdentifier("slate.edit.mos")
+                    Toggle("Tail Slate", isOn: $draft.isTailSlate)
+                        .witnessSwitch()
+                        .accessibilityIdentifier("slate.edit.tail")
+                    Toggle("Color Strip", isOn: $draft.showColorStrip)
+                        .witnessSwitch()
+                        .accessibilityIdentifier("slate.edit.color_strip")
+                }
+
+                Section {
+                    LabeledContent("Shot ID") {
+                        Text(draft.shotUUID)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    Button("New Shot ID") {
+                        draft.shotUUID = UUID().uuidString
+                        WT.hapticSelect()
+                    }
+                    .accessibilityIdentifier("slate.edit.new_uuid")
+                } footer: {
+                    Text(attachFooter)
+                }
             }
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
+            .witnessSheetForm()
             .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Edit Slate")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .accessibilityIdentifier("slate.edit.close")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: commitAndDismiss)
+                        .accessibilityIdentifier("slate.edit.save")
+                }
+            }
         }
-        .background(WT.sheet.ignoresSafeArea())
         .tint(WT.ink)
     }
 
     private var takeEditorRow: some View {
-        HStack(spacing: 6) {
-            Text("Take")
-                .font(.system(size: 15))
-                .foregroundStyle(WT.ink)
-
-            Spacer(minLength: 8)
-
-            Button {
-                let next = max(1, draft.take - 1)
-                draft.take = next
-                takeText = "\(next)"
-                WT.hapticSelect()
-            } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-                    .frame(width: 30, height: 30)
-                    .background(WT.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .opacity(draft.take > 1 ? 1.0 : 0.35)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
+        LabeledContent("Take") {
+            HStack(spacing: 12) {
+                TextField("1", text: $takeText)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.trailing)
+                    .keyboardType(.numberPad)
+                    .foregroundStyle(.primary)
+                    .onChange(of: takeText) { _, newValue in
+                        let digits = Self.asciiDigits(from: newValue)
+                        if digits != newValue { takeText = digits }
+                        if let parsed = Int(digits), parsed >= 1 { draft.take = parsed }
+                    }
+                    .accessibilityLabel("Take number")
+                    .accessibilityIdentifier("slate.edit.take")
+                Stepper("Take", value: Binding(
+                    get: { draft.take },
+                    set: { next in
+                        draft.take = next
+                        takeText = "\(next)"
+                    }
+                ), in: 1...9999)
+                .labelsHidden()
+                .accessibilityIdentifier("slate.edit.take_stepper")
             }
-            .buttonStyle(WitnessPressStyle())
-            .disabled(draft.take <= 1)
-            .accessibilityLabel("Decrease take")
-            .accessibilityIdentifier("slate.edit.take_minus")
-
-            TextField(
-                "",
-                text: $takeText,
-                prompt: Text("1").foregroundStyle(WT.inkTertiary)
-            )
-            .font(.system(size: 16, weight: .semibold).monospacedDigit())
-            .foregroundStyle(WT.ink)
-            .tint(WT.ink)
-            .multilineTextAlignment(.center)
-            .keyboardType(.numberPad)
-            .frame(width: 52, height: 32)
-            .background(WT.base, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-            }
-            .onChange(of: takeText) { _, newValue in
-                let digits = Self.asciiDigits(from: newValue)
-                if digits != newValue {
-                    takeText = digits
-                }
-                if let parsed = Int(digits), parsed >= 1 {
-                    draft.take = parsed
-                }
-            }
-            .accessibilityLabel("Take number")
-            .accessibilityIdentifier("slate.edit.take")
-
-            Button {
-                let next = min(9999, draft.take + 1)
-                draft.take = next
-                takeText = "\(next)"
-                WT.hapticSelect()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-                    .frame(width: 30, height: 30)
-                    .background(WT.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Increase take")
-            .accessibilityIdentifier("slate.edit.take_plus")
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .frame(minHeight: WT.rowHeight)
     }
 
     private static func asciiDigits(from text: String) -> String {
@@ -2109,29 +1922,16 @@ private struct SlateTextFieldRow: View {
     let accessibilityID: String
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(title)
-                .font(.system(size: 15))
-                .foregroundStyle(WT.ink)
-                .frame(width: 96, alignment: .leading)
-
-            TextField(
-                "",
-                text: $text,
-                prompt: Text(placeholder).foregroundStyle(WT.inkTertiary)
-            )
-            .font(.system(size: 15).monospacedDigit())
-            .foregroundStyle(WT.ink)
-            .tint(WT.ink)
-            .multilineTextAlignment(.trailing)
-            .textInputAutocapitalization(capitalization)
-            .autocorrectionDisabled(disableAutocorrect)
-            .frame(minHeight: WT.hitMin)
-            .accessibilityLabel(title)
-            .accessibilityIdentifier(accessibilityID)
+        LabeledContent(title) {
+            TextField(title, text: $text, prompt: Text(placeholder))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(capitalization)
+                .autocorrectionDisabled(disableAutocorrect)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier(accessibilityID)
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: WT.rowHeight)
     }
 }
 

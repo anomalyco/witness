@@ -13,8 +13,8 @@ Witness can use the TrueDepth camera and Apple’s ARKit face tracking. This sec
 ### What is captured
 
 - **Face scan.** When you record a Face scan, Witness saves the 3D face mesh for each frame, a neutral face model, the position and rotation of the head, the look-at point and ARKit’s 52 blendshape coefficients, which describe facial expression.
-- **LiDAR scan.** On supported iPhones, the front camera can track the face of the person holding the phone during a LiDAR scan and save the same mesh, pose, look-at point and blendshapes. This is on by default. To turn it off, tap the sliders button in the viewfinder, choose Scan and switch off Face Blendshapes.
-- **Front camera recording.** When you record with the front camera, including in Dual mode, Witness saves video and, if TrueDepth Face Depth is on, a series of depth maps. Both can show a face.
+- **LiDAR scan.** On supported iPhones, the front camera can track the face of the person holding the phone during a LiDAR mesh scan and save the same mesh, pose, look-at point and blendshapes. This is off by default. To turn it on or off, open Settings, choose Advanced and change Capture My Expressions While Scanning.
+- **Front camera recording.** When you record with the front camera, including with Both cameras selected, Witness saves video and, when supported by the camera, a series of TrueDepth depth maps. Both can show a face.
 - **Focus and stillness.** While the front camera is in use, Witness finds where a face is in the picture and whether it is still. The position is processed in memory and is not saved.
 
 ### What it is used for
@@ -55,7 +55,7 @@ Accelerometer, gyroscope, magnetometer, attitude, air pressure and altitude read
 
 ### Location
 
-Location is optional and used only while you are using the app, to work out the sun’s position and compass heading. If you allow it, your recordings include latitude, longitude and altitude. Anyone you give a recording to can read them.
+Location is optional and used only while you are using the app, to work out the sun’s position and compass heading. If you allow it, your recordings include latitude, longitude and altitude. Exports from the Export sheet leave out coordinates (and round sun angles) unless you turn on Include Location; Send to Mac, Copy to Drive and the original recording on your device keep them.
 
 ### Speech
 
@@ -63,19 +63,19 @@ If you use the voice-following teleprompter, Apple’s speech recognition runs o
 
 ### Photos
 
-Witness can add an exported video to your photo library when you ask it to, or after each take when Auto-Save Copy to Photos is on. It has add-only access and cannot see your existing photos.
+Witness can add an exported video to your photo library when you ask it to, or after each take when Save a Copy to Photos is on. It has add-only access and cannot see your existing photos.
 
 ## Network connections
 
 ### Wi-Fi offload
 
-You can turn on a web server in Witness to copy recordings to a computer on the same network. It is off until you turn it on, and pauses while Witness is in the background. While it runs, the iPhone announces itself on the local network with Bonjour.
+You can start a local web server in Send to Mac to copy recordings to a computer on the same network. It stays off until you tap Start, stops when you close Send to Mac, and pauses while Witness is in the background. While it runs, the iPhone announces itself on the local network with Bonjour.
 
-The server uses HTTP, which is not encrypted, and anyone on the network can download your recordings unless you require a PIN. Use a network you trust, turn on the 6-digit PIN and switch the server off when you finish.
+The server uses HTTP, which is not encrypted. A 6-digit PIN is required by default (you can change this in Settings, under Advanced); without a PIN, anyone on the network can download your recordings. Use a network you trust and stop the server when you finish.
 
 ### Clock check
 
-When you start a recording, Witness asks Apple’s time server, `time.apple.com`, for the current time so that timecode is accurate. The request contains a timestamp and no recordings or identifiers. As with any connection, the server sees your IP address. To stop these requests, tap the sliders button in the viewfinder, choose Files and switch off NTP Clock Sync.
+When you start a recording, Witness asks Apple’s time server, `time.apple.com`, for the current time so that timecode is accurate. The request contains a timestamp and no recordings or identifiers. As with any connection, the server sees your IP address. To stop these requests, open Settings, choose Advanced and switch off Use Internet Time.
 
 Witness makes no other internet connections.
 

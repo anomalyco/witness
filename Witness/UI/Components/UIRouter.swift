@@ -8,80 +8,65 @@ import os
 
 // MARK: - Navigation & Tab Enums
 
-enum ProDrawerTab: String, CaseIterable, Identifiable, Sendable {
-    case camera, exposure, monitor, audio, scan, files
+/// Pages pushed inside the Controls sheet.
+enum ControlsPage: String, Hashable, Sendable { case pro }
 
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .camera: "Camera"
-        case .exposure: "Exposure"
-        case .monitor: "Monitor"
-        case .audio: "Audio"
-        case .scan: "Scan & HDRI"
-        case .files: "Presets & Files"
-        }
-    }
-    var shortLabel: String {
-        switch self {
-        case .camera: "Camera"
-        case .exposure: "Exposure"
-        case .monitor: "Monitor"
-        case .audio: "Audio"
-        case .scan: "Scan"
-        case .files: "Files"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .camera: "camera"
-        case .exposure: "sun.max"
-        case .monitor: "eye"
-        case .audio: "waveform"
-        case .scan: "cube"
-        case .files: "folder"
-        }
-    }
+enum SettingsPage: String, Hashable, Sendable { case advanced }
 
-    init?(launchArg: String?) {
-        guard let raw = launchArg?.lowercased() else { return nil }
-        switch raw {
-        case "camera", "cam", "format", "video": self = .camera
-        case "exposure", "exp", "light", "wb", "focus": self = .exposure
-        case "monitor", "mon", "screen", "lut", "look", "scopes": self = .monitor
-        case "audio", "sound", "mic", "mics": self = .audio
-        case "scan", "hdri", "lidar", "doitall": self = .scan
-        case "files", "presets", "ways", "storage", "script", "ride": self = .files
-        default: return nil
+enum OnboardingStep: Int, CaseIterable, Sendable {
+    case welcome, mode, permissions
+
+    #if DEBUG || targetEnvironment(simulator)
+    init(launchArg: String?) {
+        switch launchArg?.lowercased() {
+        case "mode", "setup", "1": self = .mode
+        case "permissions", "perms", "2": self = .permissions
+        default: self = .welcome
         }
     }
+    #endif
 }
 
 enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
-    case split, video, space, depth, audio, data
+    case preview, space, info
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .split: "Split"
-        case .video: "Video"
+        case .preview: "Preview"
         case .space: "3D"
-        case .depth: "Depth"
-        case .audio: "Audio"
-        case .data: "Data"
+        case .info: "Info"
         }
     }
 
+    #if DEBUG || targetEnvironment(simulator)
     init?(launchArg: String?) {
         guard let raw = launchArg?.lowercased() else { return nil }
         switch raw {
-        case "split": self = .split
-        case "video", "play", "player": self = .video
-        case "3d", "space", "mesh", "room": self = .space
-        case "depth", "lidar": self = .depth
-        case "audio", "sound", "wave": self = .audio
-        case "data", "info", "meta", "metadata", "health", "drops": self = .data
+        case "preview", "video", "depth", "audio", "split": self = .preview
+        case "3d", "space", "mesh": self = .space
+        case "info", "data": self = .info
         default: return nil
+        }
+    }
+    #endif
+}
+
+/// Screens pushed inside the Library sheet.
+enum LibraryRoute: Hashable, Sendable {
+    case take(RecordingBundle)
+    case files(RecordingBundle)
+}
+
+/// Sheets presented on top of the Library, so Export returns to the take it came from.
+enum LibrarySheet: Identifiable, Equatable, Sendable {
+    case export(RecordingBundle)
+    case offload(RecordingBundle?)
+
+    var id: String {
+        switch self {
+        case .export(let bundle): "export_\(bundle.id)"
+        case .offload(let bundle): "offload_\(bundle?.id ?? "all")"
         }
     }
 }
@@ -108,7 +93,6 @@ enum ActiveSheet: Identifiable, Equatable {
     case calibration
     case prompter
     case library
-    case inspector(RecordingBundle, InspectorTab?)
     case export(RecordingBundle)
     case offload(RecordingBundle?)
     case settings
@@ -122,7 +106,6 @@ enum ActiveSheet: Identifiable, Equatable {
         case .calibration: "calibration"
         case .prompter: "prompter"
         case .library: "library"
-        case .inspector(let b, let t): "inspector_\(b.id)_\(t?.rawValue ?? "")"
         case .export(let b): "export_\(b.id)"
         case .offload(let b): "offload_\(b?.id ?? "all")"
         case .settings: "settings"
@@ -132,7 +115,7 @@ enum ActiveSheet: Identifiable, Equatable {
     /// Sheets that should pause the live camera session while presented.
     var pausesCamera: Bool {
         switch self {
-        case .library, .inspector, .export, .offload, .settings:
+        case .library, .export, .offload, .settings:
             true
         case .tools, .audio, .acam, .flicker, .calibration, .prompter:
             false
@@ -165,28 +148,37 @@ enum ActiveCover: Identifiable, Equatable {
 enum PendingPresentation: Equatable {
     case sheet(ActiveSheet)
     case cover(ActiveCover)
-    case pro(ProDrawerTab?, tall: Bool = false)
+    case controls(ControlsPage?, tall: Bool = false)
 }
 
 /// Centralized UI navigation and presentation coordinator.
 @MainActor
 @Observable
 final class WitnessRouter {
-    var isProDrawerOpen: Bool = false
-    var proTab: ProDrawerTab = .camera
-    var proDetent: PresentationDetent = .medium
+    /// `@AppStorage` key: true shows the Library as a list instead of posters.
+    nonisolated static let libraryListKey = "witness.library.list"
+
+    var isControlsOpen: Bool = false
+    var controlsPath: [ControlsPage] = []
+    var controlsDetent: PresentationDetent = .medium
     var activeSheet: ActiveSheet?
     var activeCover: ActiveCover?
     var showOnboarding: Bool = false
-    var onboardingStep: Int = 0
-    var inspectorTab: InspectorTab = .split
+    var onboardingStep: OnboardingStep = .welcome
+    var libraryPath: [LibraryRoute] = []
+    var librarySheet: LibrarySheet?
+    var inspectorTab: InspectorTab = .preview
+    /// Tab asked for by `openInspector`. nil lets the take choose.
+    var requestedInspectorTab: InspectorTab?
+    var exportExpanded: Bool = false
+    var settingsPath: [SettingsPage] = []
     var interfaceOrientation: UIInterfaceOrientation = .portrait
     var isLandscape: Bool = false {
         didSet {
             // Avoid colliding a portrait Pro sheet with an open/dismissing modal when rotating from landscape.
-            if oldValue && !isLandscape && isProDrawerOpen &&
+            if oldValue && !isLandscape && isControlsOpen &&
                 (activeSheet != nil || activeCover != nil || isSheetPresented || isCoverPresented || isDismissing) {
-                isProDrawerOpen = false
+                isControlsOpen = false
             }
         }
     }
@@ -200,7 +192,7 @@ final class WitnessRouter {
 
     /// Tracks whether each SwiftUI modal presenter in `RootView` is actually active so transitions
     /// never wait on an `onDismiss` that will not fire (e.g. dock-only, onboarding, or camera denied).
-    @ObservationIgnored var isPortraitProPresented: Bool = false
+    @ObservationIgnored var isPortraitControlsPresented: Bool = false
     @ObservationIgnored var isSheetPresented: Bool = false
     @ObservationIgnored var isCoverPresented: Bool = false
     @ObservationIgnored private var dismissWatchdogTask: Task<Void, Never>?
@@ -245,15 +237,15 @@ final class WitnessRouter {
         activeSheet != nil || activeCover != nil || showOnboarding
     }
 
-    func openPro(_ tab: ProDrawerTab? = nil, tall: Bool = false) {
-        if let tab { proTab = tab }
-        proDetent = tall ? .large : .medium
+    func openControls(_ page: ControlsPage? = nil, tall: Bool = false) {
+        controlsPath = page.map { [$0] } ?? []
+        controlsDetent = tall ? .large : .medium
         if isDismissing {
-            pendingPresentation = .pro(tab, tall: tall)
+            pendingPresentation = .controls(page, tall: tall)
             return
         }
         if isSheetPresented || isCoverPresented {
-            pendingPresentation = .pro(tab, tall: tall)
+            pendingPresentation = .controls(page, tall: tall)
             activeSheet = nil
             activeCover = nil
             beginDismissing()
@@ -262,26 +254,22 @@ final class WitnessRouter {
         pendingPresentation = nil
         activeSheet = nil
         activeCover = nil
-        isProDrawerOpen = true
+        isControlsOpen = true
     }
 
-    func closePro() {
-        if case .pro = pendingPresentation {
+    func closeControls() {
+        if case .controls = pendingPresentation {
             pendingPresentation = nil
         }
-        guard isProDrawerOpen else { return }
-        isProDrawerOpen = false
-        if isPortraitProPresented {
+        guard isControlsOpen else { return }
+        isControlsOpen = false
+        if isPortraitControlsPresented {
             beginDismissing()
         }
     }
 
-    func togglePro(_ tab: ProDrawerTab? = nil) {
-        if isProDrawerOpen && (tab == nil || tab == proTab) {
-            closePro()
-        } else {
-            openPro(tab)
-        }
+    func toggleControls() {
+        if isControlsOpen { closeControls() } else { openControls() }
     }
 
     func openSheet(_ sheet: ActiveSheet) {
@@ -290,13 +278,13 @@ final class WitnessRouter {
             return
         }
         if !isLandscape {
-            isProDrawerOpen = false
+            isControlsOpen = false
         }
         if isDismissing {
             pendingPresentation = .sheet(sheet)
             return
         }
-        if isPortraitProPresented || isSheetPresented || isCoverPresented {
+        if isPortraitControlsPresented || isSheetPresented || isCoverPresented {
             pendingPresentation = .sheet(sheet)
             activeSheet = nil
             activeCover = nil
@@ -313,12 +301,12 @@ final class WitnessRouter {
             pendingPresentation = nil
             return
         }
-        isProDrawerOpen = false
+        isControlsOpen = false
         if isDismissing {
             pendingPresentation = .cover(cover)
             return
         }
-        if isPortraitProPresented || isSheetPresented || isCoverPresented {
+        if isPortraitControlsPresented || isSheetPresented || isCoverPresented {
             pendingPresentation = .cover(cover)
             activeSheet = nil
             activeCover = nil
@@ -331,12 +319,12 @@ final class WitnessRouter {
     }
 
     func noteDismissalInFlight() {
-        guard isPortraitProPresented || isSheetPresented || isCoverPresented else { return }
+        guard isPortraitControlsPresented || isSheetPresented || isCoverPresented else { return }
         beginDismissing()
     }
 
     func handleSheetDismissed() {
-        guard !isPortraitProPresented && !isSheetPresented && !isCoverPresented else {
+        guard !isPortraitControlsPresented && !isSheetPresented && !isCoverPresented else {
             return
         }
         cancelDismissWatchdog()
@@ -346,33 +334,64 @@ final class WitnessRouter {
         pendingPresentation = nil
         switch next {
         case .cover(let cover):
-            isProDrawerOpen = false
+            isControlsOpen = false
             activeCover = cover
         case .sheet(let sheet):
-            if !isLandscape { isProDrawerOpen = false }
+            if !isLandscape { isControlsOpen = false }
             activeSheet = sheet
-        case .pro(let tab, let tall):
-            if let tab { proTab = tab }
-            proDetent = tall ? .large : .medium
-            isProDrawerOpen = true
+        case .controls(let page, let tall):
+            controlsPath = page.map { [$0] } ?? []
+            controlsDetent = tall ? .large : .medium
+            isControlsOpen = true
         }
     }
 
     func openLibrary() {
+        requestedInspectorTab = nil
+        libraryPath = []
         openSheet(.library)
     }
 
+    /// Opens a take inside the Library, so Back always leads to every recording.
     func openInspector(_ bundle: RecordingBundle, tab: InspectorTab? = nil) {
-        if let tab { inspectorTab = tab }
-        openSheet(.inspector(bundle, tab))
+        requestedInspectorTab = tab
+        libraryPath = [.take(bundle)]
+        openSheet(.library)
     }
 
-    func openExport(_ bundle: RecordingBundle) {
-        openSheet(.export(bundle))
+    /// Pushes a take from inside the Library. The take picks its own best tab.
+    func pushTake(_ bundle: RecordingBundle) {
+        requestedInspectorTab = nil
+        libraryPath.append(.take(bundle))
+    }
+
+    /// Back from a take or Browse Files.
+    func popLibrary() {
+        if !libraryPath.isEmpty { libraryPath.removeLast() }
+    }
+
+    func openFiles(_ bundle: RecordingBundle) {
+        if activeSheet == .library {
+            librarySheet = nil
+            libraryPath.append(.files(bundle))
+        } else {
+            requestedInspectorTab = nil
+            libraryPath = [.take(bundle), .files(bundle)]
+            openSheet(.library)
+        }
+    }
+    func openExport(_ bundle: RecordingBundle, expanded: Bool = false) {
+        exportExpanded = expanded
+        if activeSheet == .library { librarySheet = .export(bundle) } else { openSheet(.export(bundle)) }
     }
 
     func openOffload(_ bundle: RecordingBundle? = nil) {
-        openSheet(.offload(bundle))
+        if activeSheet == .library { librarySheet = .offload(bundle) } else { openSheet(.offload(bundle)) }
+    }
+
+    func openSettings(_ page: SettingsPage? = nil) {
+        settingsPath = page.map { [$0] } ?? []
+        openSheet(.settings)
     }
 
     func openMarkers(checkerboard: Bool = false) {
@@ -381,10 +400,11 @@ final class WitnessRouter {
 
     func dismissAll() {
         pendingPresentation = nil
-        let hadPresented = isPortraitProPresented || isSheetPresented || isCoverPresented
+        let hadPresented = isPortraitControlsPresented || isSheetPresented || isCoverPresented
         activeSheet = nil
         activeCover = nil
-        isProDrawerOpen = false
+        isControlsOpen = false
+        librarySheet = nil
         if hadPresented {
             beginDismissing()
         } else {
@@ -406,7 +426,7 @@ final class WitnessRouter {
             guard !Task.isCancelled, let self, self.isDismissing else { return }
             if self.activeSheet == nil { self.isSheetPresented = false }
             if self.activeCover == nil { self.isCoverPresented = false }
-            self.isPortraitProPresented = false
+            self.isPortraitControlsPresented = false
             self.handleSheetDismissed()
         }
     }

@@ -1,178 +1,111 @@
 import SwiftUI
 
+/// One button, then one row per lens. Tap a lens for its numbers.
 struct CalibrationSheetView: View {
     let store: WitnessStore
     let onShowGrid: () -> Void
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-
-    @State private var runFeedbackTrigger = 0
-    @State private var gridFeedbackTrigger = 0
     @State private var calibrationTask: Task<Void, Never>?
 
-    private var trimmedCalibrationNote: String? {
-        guard let note = store.calibrationNote?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !note.isEmpty else {
-            return nil
-        }
-        return note
+    private var note: String? {
+        let trimmed = store.calibrationNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var peakDistortionScale: Double {
-        store.calibrations.reduce(0.0) { current, cal in
-            let value = Double(cal.maxDistortion)
-            guard value.isFinite else { return current }
-            return max(current, abs(value))
-        }
+    /// Measuring needs the cameras, so it waits for anything that is recording or scanning.
+    private var isCameraBusy: Bool {
+        if store.phase.isBusy || store.isRecordingWildTrack { return true }
+        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording { return true }
+        if [.armed, .capturing, .analyzing].contains(store.irSnapshot.phase) { return true }
+        if [.detecting, .capturing, .passDone, .reconstructing].contains(store.objectCapture.stage) { return true }
+        return [.scanning, .processing].contains(store.roomPlan.stage)
+    }
+
+    private var peakDistortion: Double {
+        store.calibrations.map { abs(Double($0.maxDistortion)) }.filter(\.isFinite).max() ?? 0
     }
 
     var body: some View {
-        let isCompactHeight = verticalSizeClass == .compact
-        let scaleMax = peakDistortionScale
-
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Lens Calibration",
-                subtitle: "Intrinsics, distortion & readout",
-                onClose: {
-                    cancelCalibration()
-                    onClose()
-                },
-                closeID: "cal.close"
-            )
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: isCompactHeight ? 14 : 18) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        actionRow
-
-                        if let note = trimmedCalibrationNote {
-                            calibrationNoteRow(note)
-                                .transition(.opacity)
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(spacing: 12) {
+                        if store.isCalibrating {
+                            ProgressView()
+                                .controlSize(.large)
+                                .padding(.vertical, 8)
+                            Button {
+                                WT.hapticLight()
+                                cancelCalibration()
+                            } label: {
+                                Text("Cancel").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .accessibilityIdentifier("cal.cancel")
+                        } else {
+                            Button(action: run) {
+                                Text(store.calibrations.isEmpty ? "Measure Lenses" : "Measure Again")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .witnessProminent()
+                            .disabled(isCameraBusy)
+                            .accessibilityIdentifier("cal.run")
                         }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                } footer: {
+                    Text(note ?? "Reads how each lens bends the picture, so 3D elements line up with your footage.")
+                        .monospacedDigit()
+                        .accessibilityIdentifier("cal.note")
+                }
 
-                    if store.calibrations.isEmpty {
-                        emptyState(compact: isCompactHeight)
-                            .transition(.opacity)
-                    } else {
-                        calibrationList(scaleMax: scaleMax)
-                            .transition(.opacity)
+                if !store.calibrations.isEmpty {
+                    Section("Lenses") {
+                        ForEach(store.calibrations) { lensRow($0) }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, isCompactHeight ? 8 : 12)
-                .padding(.bottom, isCompactHeight ? 20 : 28)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
-                .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.isCalibrating)
-                .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.calibrations.count)
-                .animation(WT.motion(WT.spring, reduce: reduceMotion), value: trimmedCalibrationNote)
+
+                Section {
+                    Button("Show Test Grid", systemImage: "checkerboard.rectangle", action: onShowGrid)
+                        .foregroundStyle(.primary)
+                        .disabled(store.isCalibrating)
+                        .accessibilityIdentifier("cal.show_grid")
+                } footer: {
+                    Text("Film this grid with your main camera to measure its lens too.")
+                }
             }
-            .scrollIndicators(.automatic)
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .accessibilityIdentifier("cal.scroll")
+            .witnessSheetForm()
+            .navigationTitle("Lens Calibration")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") {
+                        cancelCalibration()
+                        onClose()
+                    }
+                    .accessibilityIdentifier("cal.close")
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WT.sheet.ignoresSafeArea())
-        .presentationBackground(WT.sheet)
         .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .onDisappear {
-            cancelCalibration()
-        }
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.isCalibrating)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.calibrations.count)
+        .onDisappear(perform: cancelCalibration)
     }
 
-    @ViewBuilder
-    private var actionRow: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(spacing: 10) {
-                calibrateButton
-                if store.isCalibrating {
-                    cancelButton
-                } else {
-                    showGridButton
-                }
-            }
-        } else {
-            HStack(spacing: 10) {
-                calibrateButton
-                if store.isCalibrating {
-                    cancelButton
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    showGridButton
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
+    private func run() {
+        guard !store.isCalibrating, !isCameraBusy else { return }
+        WT.hapticLight()
+        calibrationTask?.cancel()
+        calibrationTask = Task { @MainActor in
+            defer { calibrationTask = nil }
+            await store.backend?.runLensCalibration()
         }
-    }
-
-    private var calibrateButton: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-
-        return Button {
-            guard !store.isCalibrating, !store.vfIsSessionBusy else { return }
-            runFeedbackTrigger += 1
-            calibrationTask?.cancel()
-            calibrationTask = Task { @MainActor in
-                defer { calibrationTask = nil }
-                await store.backend?.runLensCalibration()
-            }
-        } label: {
-            HStack(spacing: 8) {
-                if store.isCalibrating {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(WT.base)
-                }
-                Text(store.isCalibrating ? "Calibrating…" : "Calibrate All Lenses")
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(WT.base)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background(WT.ink.opacity(store.isCalibrating ? 0.86 : 1.0), in: shape)
-            .contentShape(shape)
-        }
-        .buttonStyle(CalibrationActionButtonStyle(reduceMotion: reduceMotion))
-        .disabled(store.isCalibrating || store.vfIsSessionBusy)
-        .opacity((!store.isCalibrating && store.vfIsSessionBusy) ? 0.45 : 1.0)
-        .accessibilityIdentifier("cal.run")
-        .accessibilityLabel(store.isCalibrating ? "Calibrating all lenses" : "Calibrate All Lenses")
-        .sensoryFeedback(.impact(weight: .light, intensity: 0.7), trigger: runFeedbackTrigger)
-    }
-
-    private var cancelButton: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let hairlineWidth = 1.0 / max(displayScale, 1.0)
-
-        return Button {
-            WT.hapticLight()
-            cancelCalibration()
-        } label: {
-            Text("Cancel")
-                .font(.system(size: 15, weight: .medium))
-                .lineLimit(1)
-                .foregroundStyle(WT.ink)
-                .padding(.horizontal, 16)
-                .frame(
-                    maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil,
-                    minHeight: 48
-                )
-                .background(WT.row, in: shape)
-                .overlay(shape.strokeBorder(WT.hairline, lineWidth: hairlineWidth))
-                .contentShape(shape)
-        }
-        .buttonStyle(CalibrationActionButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityIdentifier("cal.cancel")
-        .accessibilityLabel("Cancel lens calibration")
     }
 
     @MainActor
@@ -181,125 +114,39 @@ struct CalibrationSheetView: View {
         calibrationTask?.cancel()
         calibrationTask = nil
         guard store.isCalibrating || hadTask else { return }
-        Task {
-            await LensCalibrationEngine.cancelAndWait()
-        }
+        Task { await LensCalibrationEngine.cancelAndWait() }
     }
 
-    private var showGridButton: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let hairlineWidth = 1.0 / max(displayScale, 1.0)
+    // MARK: - Lens
 
-        return Button {
-            gridFeedbackTrigger += 1
-            onShowGrid()
+    private func lensRow(_ lens: LensCalibrationSummary) -> some View {
+        DisclosureGroup {
+            Group {
+                LabeledContent("Focal length", value: formattedPixelPair(Double(lens.fx), Double(lens.fy)))
+                LabeledContent("Picture center", value: formattedPixelPair(Double(lens.cx), Double(lens.cy)))
+                LabeledContent("Measured at", value: "\(lens.refWidth) × \(lens.refHeight)")
+                LabeledContent("Pixel size", value: formattedPixelPitch(Double(lens.pixelSizeMM)))
+                LabeledContent("Closest focus", value: closestFocus(lens))
+                DistortionEnvelopePlot(maxDistortion: Double(lens.maxDistortion), scaleMax: peakDistortion)
+                LabeledContent("Position (mm)", value: formattedTranslation(lens.translationMM))
+                LabeledContent {
+                    Text(formattedReadoutMs(lens.readoutMs))
+                } label: {
+                    Text("Rolling shutter")
+                    Text("\(readoutAxisLabel(lens.readoutAxis, sign: lens.readoutSign)), \(WT.readoutSourceLabel(lens.readoutSource).lowercased())")
+                }
+            }
+            .font(.subheadline)
         } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "checkerboard.rectangle")
-                    .font(.system(size: 15, weight: .medium))
-                Text("Show Grid")
-                    .font(.system(size: 15, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(WT.ink)
-            .padding(.horizontal, 16)
-            .frame(
-                maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil,
-                minHeight: 48
-            )
-            .background(WT.row, in: shape)
-            .overlay(shape.strokeBorder(WT.hairline, lineWidth: hairlineWidth))
-            .contentShape(shape)
+            LabeledContent(lens.displayName, value: formattedFocal35mm(lens.focalLength35mm))
         }
-        .buttonStyle(CalibrationActionButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityIdentifier("cal.show_grid")
-        .accessibilityLabel("Show Grid")
-        .accessibilityHint("Displays the lens calibration grid")
-        .sensoryFeedback(.selection, trigger: gridFeedbackTrigger)
+        .monospacedDigit()
+        .accessibilityIdentifier("cal.lens.\(lens.id)")
     }
 
-    private func calibrationNoteRow(_ note: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Circle()
-                .fill(store.isCalibrating ? WT.ink : WT.inkTertiary)
-                .frame(width: 5, height: 5)
-                .padding(.top, 6)
-                .accessibilityHidden(true)
-
-            Text(note)
-                .font(.system(size: 13, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.inkSecondary)
-                .lineSpacing(1.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("cal.note")
-    }
-
-    private func emptyState(compact: Bool) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "camera.aperture")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(WT.inkTertiary)
-                .accessibilityHidden(true)
-
-            VStack(spacing: 6) {
-                Text("No lens calibrations yet")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-
-                Text("Run calibration to read factory intrinsics, distortion tables, and extrinsics for every camera.")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(WT.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(2)
-                    .frame(maxWidth: 300)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, compact ? 32 : 64)
-        .padding(.horizontal, 24)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("cal.empty")
-    }
-
-    private func calibrationList(scaleMax: Double) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            ForEach(Array(store.calibrations.enumerated()), id: \.offset) { index, cal in
-                let axisLabel = readoutAxisLabel(cal.readoutAxis, sign: cal.readoutSign)
-                let sourceLabel = WT.readoutSourceLabel(cal.readoutSource)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let readoutSubtitle = sourceLabel.isEmpty ? axisLabel : "\(axisLabel) · \(sourceLabel)"
-                let extrinsicsValue = formattedTranslation(cal.translationMM)
-                let minFocusValue = cal.minFocusDistanceMM > 0
-                    ? (cal.minFocusDistanceMM >= 100
-                        ? String(format: "%.1f cm", Double(cal.minFocusDistanceMM) / 10.0)
-                        : "\(cal.minFocusDistanceMM) mm")
-                    : "—"
-
-                CalibrationSectionView(
-                    sectionIndex: index,
-                    displayName: cal.displayName,
-                    focalText: formattedPixelPair(Double(cal.fx), Double(cal.fy)),
-                    principalText: formattedPixelPair(Double(cal.cx), Double(cal.cy)),
-                    referenceSizeText: "\(cal.refWidth)×\(cal.refHeight)",
-                    pixelPitchText: formattedPixelPitch(Double(cal.pixelSizeMM)),
-                    focal35mmText: formattedFocal35mm(Double(cal.focalLength35mm)),
-                    minFocusText: minFocusValue,
-                    lutEntries: Int(cal.lutEntries),
-                    maxDistortion: Double(cal.maxDistortion),
-                    distortionScaleMax: scaleMax,
-                    extrinsicsText: extrinsicsValue,
-                    extrinsicsSubtitle: extrinsicsValue == "—" ? nil : "X / Y / Z",
-                    readoutText: formattedReadoutMs(cal.readoutMs.map { Double($0) }),
-                    readoutSubtitle: readoutSubtitle
-                )
-            }
-        }
+    private func closestFocus(_ lens: LensCalibrationSummary) -> String {
+        guard lens.minFocusDistanceMM > 0 else { return "—" }
+        return String(format: "%.0f cm", Double(lens.minFocusDistanceMM) / 10)
     }
 
     private func formattedPixelPair(_ first: Double, _ second: Double) -> String {
@@ -374,106 +221,7 @@ struct CalibrationSheetView: View {
     }
 }
 
-private struct CalibrationSectionView: View {
-    let sectionIndex: Int
-    let displayName: String
-    let focalText: String
-    let principalText: String
-    let referenceSizeText: String
-    let pixelPitchText: String
-    let focal35mmText: String
-    let minFocusText: String
-    let lutEntries: Int
-    let maxDistortion: Double
-    let distortionScaleMax: Double
-    let extrinsicsText: String
-    let extrinsicsSubtitle: String?
-    let readoutText: String
-    let readoutSubtitle: String
-
-    var body: some View {
-        WitnessSection(title: displayName) {
-            CalibrationMetricRow(title: "Focal (fx / fy)", value: focalText)
-            WitnessDivider()
-            CalibrationMetricRow(title: "Principal (cx / cy)", value: principalText)
-            WitnessDivider()
-            CalibrationMetricRow(title: "Reference Size", value: referenceSizeText)
-            WitnessDivider()
-            CalibrationMetricRow(title: "Pixel Pitch", value: pixelPitchText)
-            WitnessDivider()
-            CalibrationMetricRow(title: "35mm Equivalent", value: focal35mmText)
-            WitnessDivider()
-            CalibrationMetricRow(title: "Min Focus", value: minFocusText)
-            WitnessDivider()
-            DistortionEnvelopePlot(
-                lutEntries: lutEntries,
-                maxDistortion: maxDistortion,
-                scaleMax: distortionScaleMax
-            )
-            .accessibilityIdentifier("cal.section.\(sectionIndex).distortion")
-            WitnessDivider()
-            CalibrationMetricRow(
-                title: "Extrinsics (mm)",
-                subtitle: extrinsicsSubtitle,
-                value: extrinsicsText
-            )
-            WitnessDivider()
-            CalibrationMetricRow(
-                title: "Rolling Shutter",
-                subtitle: readoutSubtitle,
-                value: readoutText
-            )
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("cal.section.\(sectionIndex)")
-    }
-}
-
-private struct CalibrationMetricRow: View {
-    let title: String
-    var subtitle: String? = nil
-    let value: String
-
-    private var isPlaceholder: Bool {
-        value == "—"
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.inkSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(minWidth: 100, maxWidth: .infinity, alignment: .leading)
-
-            Text(value)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(isPlaceholder ? WT.inkTertiary : WT.ink)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .layoutPriority(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct DistortionEnvelopePlot: View {
-    let lutEntries: Int
     let maxDistortion: Double
     let scaleMax: Double
 
@@ -484,9 +232,9 @@ private struct DistortionEnvelopePlot: View {
     }
 
     private var formattedMax: String {
-        guard isFiniteMax else { return "max —" }
+        guard isFiniteMax else { return "—" }
         let displayValue = abs(maxDistortion) < 0.00005 ? 0.0 : maxDistortion
-        return String(format: "max %.4f", displayValue)
+        return String(format: "%.4f at the edge", displayValue)
     }
 
     var body: some View {
@@ -504,18 +252,14 @@ private struct DistortionEnvelopePlot: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("Distortion · \(lutEntries) LUT entries")
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.inkSecondary)
+                Text("Distortion")
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(formattedMax)
-                    .font(.system(size: 14, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(isFiniteMax ? WT.ink : WT.inkTertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .layoutPriority(1)
             }
@@ -618,24 +362,11 @@ private struct DistortionEnvelopePlot: View {
             .frame(height: 56)
             .accessibilityHidden(true)
 
-            Text("Peak radial envelope (from max distortion)")
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(WT.inkTertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("From the center of the picture to its corner")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-    }
-}
-
-private struct CalibrationActionButtonStyle: ButtonStyle {
-    let reduceMotion: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.82 : 1.0)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1.0)
-            .animation(WT.motion(WT.spring, reduce: reduceMotion), value: configuration.isPressed)
     }
 }

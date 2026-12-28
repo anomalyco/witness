@@ -238,6 +238,7 @@ struct WitnessApp: App {
         }
         #endif
         Self.configureInitialOnboarding(launch: initialStore.launch, router: initialRouter)
+        Self.configureOpeningMode(initialStore)
         _store = State(initialValue: initialStore)
         _router = State(initialValue: initialRouter)
     }
@@ -245,27 +246,53 @@ struct WitnessApp: App {
     @MainActor
     private static func configureInitialOnboarding(launch: LaunchOptions, router: WitnessRouter) {
         let defaults = UserDefaults.standard
+        #if DEBUG || targetEnvironment(simulator)
         if launch.fresh {
             defaults.removeObject(forKey: "witness_v2_started")
             defaults.removeObject(forKey: "started")
         }
-        let previouslyStarted = defaults.bool(forKey: "witness_v2_started") || defaults.bool(forKey: "started")
-        let explicitScreen = launch.screen?.lowercased()
-        if explicitScreen == "onboarding" || explicitScreen == "welcome" {
-            router.onboardingStep = (launch.tab == "2" || launch.tab == "permissions" || launch.tab == "perms") ? 1 : 0
-            router.showOnboarding = true
-        } else if launch.skipWelcome || explicitScreen != nil {
+        if let screen = launch.screen {
+            let isWelcome = screen == "onboarding" || screen == "welcome"
+            router.onboardingStep = OnboardingStep(launchArg: launch.tab)
+            router.showOnboarding = isWelcome
+            if !isWelcome { defaults.set(true, forKey: "witness_v2_started") }
+            return
+        }
+        if launch.skipWelcome {
             defaults.set(true, forKey: "witness_v2_started")
-            router.showOnboarding = false
-        } else if launch.fresh || !previouslyStarted {
-            router.onboardingStep = 0
-            router.showOnboarding = true
+            return
+        }
+        #endif
+        if defaults.bool(forKey: "witness_v2_started") || defaults.bool(forKey: "started") {
+            defaults.set(true, forKey: "witness_v2_started")
         } else {
-            defaults.set(true, forKey: "witness_v2_started")
-            router.showOnboarding = false
+            router.onboardingStep = .welcome
+            router.showOnboarding = true
         }
     }
 
+    /// Opens straight in the mode the person chose. This runs before the camera starts, so nothing
+    /// switches on screen. Another camera needs no work here: its preset already carries it.
+    @MainActor
+    private static func configureOpeningMode(_ store: WitnessStore) {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.launch.mode != nil || store.launch.setupMode != nil { return }
+        #endif
+        guard store.setupMode.openingMode == .scan else { return }
+        store.mode = .scan
+        store.scanSubmode = store.setupMode.openingScan(gear: store.gear) ?? .room
+    }
+
+    /// Moves off a scan type this iPhone cannot run, once its hardware is known.
+    @MainActor
+    private func settleScanType() {
+        guard store.didDiscoverGear, !store.gear.supports(store.scanSubmode) else { return }
+        if let scan = store.setupMode.openingScan(gear: store.gear) {
+            store.backend?.selectScanSubmode(scan)
+        } else if store.mode == .scan {
+            store.backend?.selectViewfinderMode(.capture)
+        }
+    }
     var body: some Scene {
         WindowGroup {
             RootView(store: store, router: router)
@@ -276,6 +303,9 @@ struct WitnessApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     handleScenePhase(phase)
+                }
+                .onChange(of: store.didDiscoverGear) { _, _ in
+                    settleScanType()
                 }
                 .onChange(of: store.shouldLockOrientation) { _, locked in
                     WitnessAppDelegate.setOrientationLocked(locked, current: router.interfaceOrientation)
@@ -363,10 +393,12 @@ struct WitnessApp: App {
         ScreenBrightnessGuard.recoverIfNeeded()
         UIApplication.shared.isIdleTimerDisabled = shouldDisableIdleTimer
 
-        // Apply launch options cleanly once after backend.start.
+        #if DEBUG || targetEnvironment(simulator)
+        // Apply launch options once, after the backend has started.
         Task { @MainActor in
             await applyLaunchOptions(launch, backend: backend)
         }
+        #endif
     }
 
     @MainActor
@@ -436,6 +468,9 @@ struct WitnessApp: App {
         }
     }
 
+    // MARK: - Launch Options (Debug and Simulator only)
+
+    #if DEBUG || targetEnvironment(simulator)
     @MainActor
     private func applyLaunchOptions(_ launch: LaunchOptions, backend: any WitnessBackend) async {
         // Orientation first so layout settles into the requested geometry.
@@ -463,6 +498,11 @@ struct WitnessApp: App {
 
         if launch.refused {
             store.permissions.camera = .denied
+        }
+
+        // The setup comes first, so `-mode` and `-submode` can still override where it opens.
+        if let setup = launch.setupMode {
+            backend.applySetupMode(setup)
         }
 
         if let front = launch.front {
@@ -535,13 +575,11 @@ struct WitnessApp: App {
         let screen = launch.screen?.lowercased()
         let waitsForLibrary = screen == "library" || screen == "recordings"
             || screen == "inspector" || screen == "detail" || screen == "result"
-            || screen == "export"
+            || screen == "export" || screen == "files"
         let needsLibrary = launch.seedDemo || waitsForLibrary || screen == "offload" || screen == "wifi"
-        #if DEBUG || targetEnvironment(simulator)
         if launch.seedDemo {
             await backend.seedDemoBundlesIfNeeded(force: false)
         }
-        #endif
         if needsLibrary {
             await backend.refreshLibrary()
             if waitsForLibrary {
@@ -570,10 +608,11 @@ struct WitnessApp: App {
             case "main", "viewfinder", "camera":
                 router.dismissAll()
             case "onboarding", "welcome":
-                router.onboardingStep = (launch.tab == "2" || launch.tab == "permissions" || launch.tab == "perms") ? 1 : 0
+                router.onboardingStep = OnboardingStep(launchArg: launch.tab)
                 router.showOnboarding = true
-            case "pro", "options", "controls":
-                router.openPro(ProDrawerTab(launchArg: launch.tab) ?? .camera, tall: launch.tallSheet)
+            case "controls", "pro":
+                let page: ControlsPage? = (screen == "pro" || launch.tab == "pro") ? .pro : nil
+                router.openControls(page, tall: launch.tallSheet)
             case "tools":
                 router.openSheet(.tools)
             case "audio", "sound":
@@ -610,6 +649,7 @@ struct WitnessApp: App {
                 backend.selectMode(.doItAll)
                 backend.startDoItAll()
             case "library", "recordings":
+                UserDefaults.standard.set(launch.tab == "list", forKey: WitnessRouter.libraryListKey)
                 router.openLibrary()
             case "inspector", "detail", "result":
                 if let b = targetBundle {
@@ -617,16 +657,25 @@ struct WitnessApp: App {
                 } else {
                     router.openLibrary()
                 }
-            case "export":
+            case "files":
                 if let b = targetBundle {
-                    router.openExport(b)
+                    router.openFiles(b)
                 } else {
                     router.openLibrary()
                 }
+            case "export":
+                router.openLibrary()
+                if let b = targetBundle {
+                    try? await Task.sleep(for: .milliseconds(650))
+                    router.openExport(b, expanded: launch.tab == "more")
+                }
             case "offload", "wifi":
+                // Always the off state, presented over the Library like the real user path.
+                router.openLibrary()
+                try? await Task.sleep(for: .milliseconds(650))
                 router.openOffload(targetBundle)
             case "settings":
-                router.openSheet(.settings)
+                router.openSettings(launch.tab == "advanced" ? .advanced : nil)
             default:
                 break
             }
@@ -652,8 +701,10 @@ struct WitnessApp: App {
         case "clap", "sweep": backend.selectAudioSubmode(.ir)
         case "mics", "mic", "mixer": backend.selectAudioSubmode(.console)
         case "roomplan": backend.selectScanSubmode(.room)
+        case "mesh": backend.selectScanSubmode(.lidar)
         case "obj": backend.selectScanSubmode(.object)
         default: break
         }
     }
+    #endif
 }

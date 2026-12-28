@@ -1,24 +1,23 @@
 import SwiftUI
 import UIKit
 
+/// Send to Mac. Nothing is on the network until Start is tapped, and closing the sheet stops it.
 @MainActor
 struct OffloadSheetView: View {
     let store: WitnessStore
+    /// Kept for callers. The computer always sees every recording.
     var selectedBundle: RecordingBundle? = nil
     let onClose: () -> Void
 
-    private enum CopiedItem: Equatable, Sendable {
-        case url
-        case pin
-        case curlTake
-        case curlList
-    }
+    private enum CopiedItem: Equatable { case address, pin }
 
-    @State private var requirePIN: Bool
-    @State private var desiredEnabled: Bool
-    @State private var copiedItem: CopiedItem?
-    @State private var copyResetTask: Task<Void, Never>?
+    /// Changed in Settings › Advanced.
+    @AppStorage("witness.offload.requirePIN") private var requirePIN = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var isStarting = false
+    @State private var copied: CopiedItem?
+    @State private var confirmsClose = false
 
     init(
         store: WitnessStore,
@@ -28,551 +27,247 @@ struct OffloadSheetView: View {
         self.store = store
         self.selectedBundle = selectedBundle
         self.onClose = onClose
-        self._requirePIN = State(initialValue: store.offload.requirePIN)
-        self._desiredEnabled = State(initialValue: store.offload.isRunning)
     }
 
-    private var trimmedURL: String {
-        store.offload.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var normalizedBaseURL: String {
-        var value = trimmedURL
-        while value.hasSuffix("/") {
-            value.removeLast()
-        }
-        return value
-    }
-
-    private var showsPIN: Bool {
-        store.offload.requirePIN && !store.offload.pin.isEmpty
-    }
-
-    private var activeErrorMessage: String? {
-        guard let message = store.offload.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !message.isEmpty else {
-            return nil
-        }
-        return message
-    }
-
-    private var safeSpeedMBps: Double {
-        let speed = store.offload.speedMBps
-        return speed.isFinite ? max(0, speed) : 0
-    }
-
-    private var targetBundle: RecordingBundle? {
-        selectedBundle ?? store.lastRecording
-    }
-
-    private static let takeNameAllowedCharacters: CharacterSet = {
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#")
-        return allowed
-    }()
-
-    private static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private var pinHeader: String {
-        guard showsPIN else { return "" }
-        return "-H \(Self.shellSingleQuote("X-Witness-PIN: \(store.offload.pin)")) "
-    }
-
-    private var curlListCommand: String {
-        "curl -fsS \(pinHeader)\(Self.shellSingleQuote("\(normalizedBaseURL)/api/takes"))"
-    }
-
-    private var serverBinding: Binding<Bool> {
-        Binding(
-            get: { store.offload.isRunning || desiredEnabled },
-            set: { newVal in
-                guard let backend = store.backend else { return }
-                desiredEnabled = newVal
-                if newVal, store.offload.errorMessage != nil {
-                    store.offload.errorMessage = nil
-                }
-                backend.setOffloadServer(enabled: newVal, requirePIN: requirePIN)
-            }
-        )
-    }
-
-    private var pinBinding: Binding<Bool> {
-        Binding(
-            get: { requirePIN },
-            set: { newVal in
-                requirePIN = newVal
-                if store.offload.isRunning || desiredEnabled {
-                    store.backend?.setOffloadServer(enabled: true, requirePIN: newVal)
-                }
-            }
-        )
+    private var status: OffloadStatus { store.offload }
+    private var showsPIN: Bool { status.requirePIN && !status.pin.isEmpty }
+    private var isSending: Bool {
+        status.isRunning && (status.activeConnections > 0 || status.speedMBps > 0)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Wi-Fi Offload",
-                subtitle: store.offload.isRunning ? "Server running" : "Direct local transfer",
-                onClose: onClose,
-                closeID: "offload.close"
-            )
-
-            GeometryReader { geo in
-                let isWide = geo.size.width >= 600
-                ScrollView {
-                    content(isWide: isWide)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 24)
-                        .frame(maxWidth: .infinity)
-                        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.offload.isRunning)
-                        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: showsPIN)
-                        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: activeErrorMessage)
+        NavigationStack {
+            Group {
+                if status.isRunning { runningView } else { idleView }
+            }
+            .animation(WT.motion(WT.spring, reduce: reduceMotion), value: status.isRunning)
+            // The start screen already says it in large type.
+            .navigationTitle(status.isRunning ? "Send to Mac" : "")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") {
+                        if isSending { confirmsClose = true } else { onClose() }
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("offload.close")
+                    .confirmationDialog(
+                        "Stop copying files?",
+                        isPresented: $confirmsClose,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Stop and Close", role: .destructive, action: onClose)
+                        Button("Keep Copying", role: .cancel) {}
+                    } message: {
+                        Text("Files that are still copying won’t finish.")
+                    }
                 }
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
             }
         }
-        .background(WT.sheet.ignoresSafeArea())
-        .presentationBackground(WT.sheet)
-        .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .onAppear {
-            desiredEnabled = store.offload.isRunning
-            if store.offload.isRunning {
-                requirePIN = store.offload.requirePIN
-            }
+        .interactiveDismissDisabled(isSending)
+        .onChange(of: status) { _, new in
+            if new.isRunning || new.errorMessage != nil { isStarting = false }
         }
-        .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+        .task(id: isStarting) {
+            // Never leave Start spinning if the network does not answer.
+            guard isStarting else { return }
+            try? await Task.sleep(for: .seconds(12))
+            if !Task.isCancelled { isStarting = false }
         }
-        .onChange(of: store.offload.requirePIN) { _, newValue in
-            // Preserve the user's chosen PIN preference when stop/error resets OffloadStatus().
-            if store.offload.isRunning, requirePIN != newValue {
-                requirePIN = newValue
-            }
-            if copiedItem == .pin || copiedItem == .curlTake || copiedItem == .curlList {
-                clearCopied()
-            }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            if !Task.isCancelled { copied = nil }
         }
-        .onChange(of: store.offload.pin) { _, _ in
-            if copiedItem == .pin || copiedItem == .curlTake || copiedItem == .curlList {
-                clearCopied()
+        .onDisappear(perform: stop)
+    }
+
+    // MARK: - Off
+
+    private var idleView: some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 52, weight: .light))
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 10)
+                    .accessibilityHidden(true)
+
+                Text("Send to Mac")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+
+                Text("Copy recordings to a computer on the same Wi-Fi.")
+                    .foregroundStyle(Color.white.opacity(0.75))
+
+                if requirePIN {
+                    Text("A 6-digit PIN protects your files.")
+                        .font(.footnote)
+                        .foregroundStyle(Color.white.opacity(0.72))
+                        .padding(.top, 4)
+                }
+
+                if let error = status.errorMessage, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(WT.caution)
+                        .padding(.top, 12)
+                        .accessibilityIdentifier("offload.error")
+                }
             }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 320)
+            .frame(maxWidth: .infinity)
+            .padding(24)
         }
-        .onChange(of: store.offload.urlString) { _, _ in
-            if copiedItem == .url || copiedItem == .curlTake || copiedItem == .curlList {
-                clearCopied()
+        .defaultScrollAnchor(.center, for: .alignment)
+        .scrollBounceBehavior(.basedOnSize)
+        .safeAreaInset(edge: .bottom) {
+            Button(action: start) {
+                Text(isStarting ? "Starting…" : "Start")
+                    .frame(maxWidth: .infinity)
             }
+            .witnessProminent()
+            .disabled(isStarting)
+            .accessibilityIdentifier("offload.start")
+            .modifier(BottomButtonLayout())
         }
-        .onChange(of: store.offload.isRunning) { _, isRunning in
-            if isRunning {
-                desiredEnabled = true
-                if requirePIN != store.offload.requirePIN {
-                    requirePIN = store.offload.requirePIN
+    }
+
+    // MARK: - On
+
+    private var runningView: some View {
+        Form {
+            if let link {
+                Section {
+                    VStack(spacing: 16) {
+                        QRCodeView(payload: link, size: 184)
+                            .accessibilityIdentifier("offload.qr")
+                        Text("Open this address on your Mac")
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                }
+
+                Section {
+                    copyRow("Address", value: status.urlString, item: .address, id: "offload.copy_url")
+                    if showsPIN {
+                        copyRow("PIN", value: status.pin, item: .pin, id: "offload.copy_pin")
+                    }
+                } footer: {
+                    Text("Keep Witness open while files copy.")
                 }
             } else {
-                desiredEnabled = false
-                clearCopied()
-            }
-        }
-        .onChange(of: store.offload.errorMessage) { _, newError in
-            if let newError, !newError.isEmpty, !store.offload.isRunning {
-                desiredEnabled = false
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func content(isWide: Bool) -> some View {
-        if isWide && store.offload.isRunning && !trimmedURL.isEmpty {
-            HStack(alignment: .top, spacing: 20) {
-                qrBlock
-                    .frame(width: 200)
-                    .padding(.top, 4)
-
-                VStack(alignment: .leading, spacing: 16) {
-                    serverSection
-                    addressSection
-                    telemetrySection
-                    if !normalizedBaseURL.isEmpty {
-                        terminalSection
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .frame(maxWidth: 820)
-        } else {
-            VStack(alignment: .leading, spacing: 16) {
-                serverSection
-
-                if store.offload.isRunning {
-                    if !trimmedURL.isEmpty {
-                        qrBlock
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                    }
-                    addressSection
-                    telemetrySection
-                    if !normalizedBaseURL.isEmpty {
-                        terminalSection
-                    }
-                } else {
-                    idleNote
+                Section {
+                    Label("Connect this iPhone to Wi-Fi, then stop and start again.", systemImage: "wifi")
+                        .accessibilityIdentifier("offload.no_wifi")
                 }
             }
-            .frame(maxWidth: 540)
+
+            if isSending {
+                Section {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text(sendingText)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("offload.sending")
+                }
+            }
+        }
+        .witnessSheetForm()
+        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isSending)
+        .safeAreaInset(edge: .bottom) {
+            Button(role: .destructive) {
+                WT.hapticLight()
+                stop()
+            } label: {
+                Text("Stop")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(WT.tally)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+            .accessibilityIdentifier("offload.stop")
+            .modifier(BottomButtonLayout())
         }
     }
 
-    private var serverSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            WitnessSection {
-                Toggle(isOn: serverBinding) {
-                    HStack(spacing: 8) {
-                        Text("Local HTTP Server")
-                            .font(.system(size: 15))
-                        if store.offload.isRunning {
-                            Circle()
-                                .fill(WT.ok)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                }
-                .toggleStyle(.witness)
-                .accessibilityLabel("Local HTTP Server")
-                .accessibilityIdentifier("offload.toggle")
-                .padding(.horizontal, 14)
+    private var sendingText: String {
+        let speed = status.speedMBps
+        guard speed.isFinite, speed > 0 else { return "Sending…" }
+        return String(format: speed >= 10 ? "Sending… %.0f MB/s" : "Sending… %.1f MB/s", speed)
+    }
 
-                WitnessDivider()
+    /// The address with the PIN inside it, so scanning is the only step.
+    private var link: String? {
+        guard !status.urlString.isEmpty, var parts = URLComponents(string: status.urlString) else { return nil }
+        if parts.path.isEmpty { parts.path = "/" }
+        if showsPIN { parts.queryItems = [URLQueryItem(name: "pin", value: status.pin)] }
+        return parts.string
+    }
 
-                Toggle(isOn: pinBinding) {
-                    Text("Require 6-digit PIN")
-                        .font(.system(size: 15))
-                }
-                .toggleStyle(.witness)
-                .accessibilityLabel("Require 6-digit PIN")
-                .accessibilityIdentifier("offload.pin_toggle")
-                .padding(.horizontal, 14)
-            }
-
-            if let errorMessage = activeErrorMessage {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
-                        .accessibilityHidden(true)
-                    Text(errorMessage)
-                        .font(.system(size: 13))
+    private func copyRow(_ title: String, value: String, item: CopiedItem, id: String) -> some View {
+        Button {
+            UIPasteboard.general.string = value
+            WT.hapticLight()
+            copied = item
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.footnote)
+                        .foregroundStyle(Color.secondary)
+                    Text(value)
+                        .font(item == .pin ? .title2.weight(.semibold) : .body)
+                        .monospacedDigit()
+                        .kerning(item == .pin ? 3 : 0)
+                        .foregroundStyle(Color.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(WT.tally)
-                .padding(.horizontal, 4)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Error: \(errorMessage)")
-                .accessibilityIdentifier("offload.error")
+                .multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Image(systemName: copied == item ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(copied == item ? WT.ok : Color.secondary)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
             }
-        }
-    }
-
-    private var qrBlock: some View {
-        QRCodeView(payload: trimmedURL, size: 176)
-            .accessibilityIdentifier("offload.qr")
-    }
-
-    private var addressSection: some View {
-        WitnessSection {
-            if !trimmedURL.isEmpty {
-                let isCopied = copiedItem == .url
-                Button {
-                    copy(trimmedURL, as: .url)
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Address")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(WT.inkTertiary)
-                            Text(trimmedURL)
-                                .font(WT.mono(14, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(WT.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .truncationMode(.middle)
-                        }
-                        Spacer(minLength: 8)
-                        copyIndicator(isCopied: isCopied)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 52)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle(pressedScale: 0.985))
-                .accessibilityLabel("Server URL, \(trimmedURL)")
-                .accessibilityValue(isCopied ? "Copied" : "")
-                .accessibilityHint("Copies the server URL")
-                .accessibilityIdentifier("offload.copy_url")
-            } else {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(WT.inkSecondary)
-                    Text("Waiting for local address…")
-                        .font(.system(size: 14))
-                        .foregroundStyle(WT.inkSecondary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: WT.rowHeight)
-            }
-
-            if showsPIN {
-                let isCopied = copiedItem == .pin
-                WitnessDivider()
-                Button {
-                    copy(store.offload.pin, as: .pin)
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("PIN")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(WT.inkTertiary)
-                            Text(store.offload.pin)
-                                .font(WT.mono(28, weight: .semibold))
-                                .monospacedDigit()
-                                .tracking(6)
-                                .foregroundStyle(WT.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        Spacer(minLength: 8)
-                        copyIndicator(isCopied: isCopied)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 68)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle(pressedScale: 0.985))
-                .accessibilityLabel("PIN, \(store.offload.pin)")
-                .accessibilityValue(isCopied ? "Copied" : "")
-                .accessibilityHint("Copies the 6-digit PIN")
-                .accessibilityIdentifier("offload.copy_pin")
-            }
-        }
-    }
-
-    private var telemetrySection: some View {
-        WitnessSection {
-            HStack(spacing: 0) {
-                telemetryCell(
-                    title: "Connections",
-                    value: "\(max(0, store.offload.activeConnections))",
-                    id: "offload.stat.connections"
-                )
-                verticalDivider
-                telemetryCell(
-                    title: "Speed",
-                    value: String(format: "%.1f MB/s", safeSpeedMBps),
-                    id: "offload.stat.speed"
-                )
-                verticalDivider
-                telemetryCell(
-                    title: "Sent",
-                    value: Formatters.bytes(store.offload.bytesSent),
-                    id: "offload.stat.sent"
-                )
-            }
-            .frame(minHeight: 62)
-        }
-    }
-
-    private var verticalDivider: some View {
-        Rectangle()
-            .fill(WT.hairlineSoft)
-            .frame(width: WT.hairlineWidth, height: 32)
-            .accessibilityHidden(true)
-    }
-
-    private func telemetryCell(title: String, value: String, id: String) -> some View {
-        VStack(spacing: 3) {
-            Text(value)
-                .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .contentTransition(reduceMotion ? .identity : .numericText())
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(WT.inkTertiary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
-        .accessibilityIdentifier(id)
-    }
-
-    private var terminalSection: some View {
-        WitnessSection(title: "Terminal") {
-            if let target = targetBundle {
-                commandRow(
-                    title: selectedBundle != nil ? "Download take" : "Download latest",
-                    detail: target.name,
-                    command: curlTakeCommand(for: target),
-                    item: .curlTake,
-                    accessibilityID: "offload.copy_curl_take"
-                )
-                WitnessDivider()
-            }
-
-            commandRow(
-                title: "List all takes",
-                detail: nil,
-                command: curlListCommand,
-                item: .curlList,
-                accessibilityID: "offload.copy_curl_list"
-            )
-        }
-    }
-
-    private func commandRow(
-        title: String,
-        detail: String?,
-        command: String,
-        item: CopiedItem,
-        accessibilityID: String
-    ) -> some View {
-        let isCopied = copiedItem == item
-        return Button {
-            copy(command, as: item)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if let detail, !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(WT.inkTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 8)
-                    copyIndicator(isCopied: isCopied)
-                }
-                Text(command)
-                    .font(WT.mono(11.5, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.inkSecondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
             .frame(minHeight: WT.hitMin)
             .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.985))
-        .accessibilityLabel("\(title) command")
-        .accessibilityValue(isCopied ? "Copied" : command)
-        .accessibilityHint("Copies the curl command")
-        .accessibilityIdentifier(accessibilityID)
+        .accessibilityLabel("\(title), \(value)")
+        .accessibilityValue(copied == item ? "Copied" : "")
+        .accessibilityHint("Copies it")
+        .accessibilityIdentifier(id)
     }
 
-    private func copyIndicator(isCopied: Bool) -> some View {
-        Group {
-            if isCopied {
-                HStack(spacing: 4) {
-                    Text("Copied")
-                        .font(.system(size: 12, weight: .medium))
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundStyle(WT.ok)
-                .transition(.opacity)
-            } else {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
-                    .transition(.opacity)
-            }
-        }
-        .fixedSize()
-        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isCopied)
-        .accessibilityHidden(true)
-    }
+    // MARK: - Actions
 
-    private var idleNote: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "wifi")
-                .font(.system(size: 26, weight: .regular))
-                .foregroundStyle(WT.inkTertiary)
-                .accessibilityHidden(true)
-
-            Text("Connect this iPhone and your computer to the same Wi-Fi network, then turn on the server to pull .witness bundles directly. The screen stays awake while running.")
-                .font(.system(size: 14))
-                .foregroundStyle(WT.inkSecondary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 340)
-
-            if let target = selectedBundle {
-                Text("\(target.name) · \(Formatters.bytes(target.sizeBytes))")
-                    .font(.system(size: 12.5).monospacedDigit())
-                    .foregroundStyle(WT.inkTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 340)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 32)
-        .accessibilityIdentifier("offload.idle_note")
-    }
-
-    private func curlTakeCommand(for bundle: RecordingBundle) -> String {
-        let folderName = bundle.url.lastPathComponent.hasSuffix(".witness") ? bundle.url.lastPathComponent : "\(bundle.name).witness"
-        let percentEncodedName = folderName.addingPercentEncoding(withAllowedCharacters: Self.takeNameAllowedCharacters) ?? folderName
-        let url = "\(normalizedBaseURL)/api/takes/\(percentEncodedName)/bundle.tar"
-        return "curl -fsSL \(pinHeader)\(Self.shellSingleQuote(url)) | tar -xf -"
-    }
-
-    private func copy(_ text: String, as item: CopiedItem) {
-        guard !text.isEmpty else { return }
-        UIPasteboard.general.string = text
+    private func start() {
         WT.hapticLight()
-        copyResetTask?.cancel()
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            copiedItem = item
-        }
-        copyResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                if copiedItem == item {
-                    copiedItem = nil
-                }
-            }
-        }
+        store.offload.errorMessage = nil
+        isStarting = true
+        store.backend?.setOffloadServer(enabled: true, requirePIN: requirePIN)
     }
 
-    private func clearCopied() {
-        copyResetTask?.cancel()
-        copyResetTask = nil
-        copiedItem = nil
+    private func stop() {
+        guard status.isRunning || isStarting else { return }
+        isStarting = false
+        store.backend?.setOffloadServer(enabled: false, requirePIN: requirePIN)
+    }
+}
+
+private struct BottomButtonLayout: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: 420)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
     }
 }

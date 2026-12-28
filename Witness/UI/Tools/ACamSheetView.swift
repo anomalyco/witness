@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 
+/// The few things people really write down about the main camera, with the rest one tap away.
 @MainActor
 struct ACamSheetView: View {
     let store: WitnessStore
@@ -8,13 +9,9 @@ struct ACamSheetView: View {
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var draft: ACamMetadata
     @State private var attachToBundle: Bool = true
-    @State private var presetFadeLeading: CGFloat = 0
-    @State private var presetFadeTrailing: CGFloat = 40
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -101,7 +98,7 @@ struct ACamSheetView: View {
 
     private var cropFactorText: String {
         guard let crop = cropFactor else { return "—" }
-        return String(format: "%.2f× vs FF", crop)
+        return String(format: "%.2f×", crop)
     }
 
     private var equivalentFocalText: String {
@@ -116,1072 +113,341 @@ struct ACamSheetView: View {
         return String(format: "%.1f mm", eq)
     }
 
-    private var vfxColumns: [GridItem] {
-        let count = (verticalSizeClass == .compact || horizontalSizeClass == .regular) ? 4 : 2
-        return Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "A-Cam Report",
-                subtitle: "VFX supervisor camera sheet",
-                onClose: onClose,
-                closeID: "acam.close"
-            ) {
-                headerSaveButton
-            }
-
-            ScrollView(.vertical) {
-                VStack(spacing: 18) {
-                    presetStrip
-
-                    VStack(spacing: 18) {
-                        bodyAndSensorSection
-                        lensAndOpticsSection
-                        exposureAndFormatSection
-                        positionAndRigSection
-                        vfxTasksSection
-                        notesSection
-                        if let candidate = attachCandidate {
-                            attachSection(for: candidate)
-                        }
-                        saveReportButton
-                    }
-                    .padding(.horizontal, 16)
+        NavigationStack {
+            Form {
+                mainSection
+                notesSection
+                mountSection
+                Section {
+                    NavigationLink("More") { morePage }
+                        .accessibilityIdentifier("acam.more")
                 }
-                .padding(.top, 10)
-                .padding(.bottom, 28)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                if let candidate = attachCandidate {
+                    Section {
+                        Toggle(isOn: $attachToBundle) {
+                            Text("Add to Last Take")
+                            Text(bundleDisplayName(candidate))
+                        }
+                        .witnessSwitch()
+                        .accessibilityIdentifier("acam.attach_toggle")
+                    }
+                }
             }
-            .scrollIndicators(.hidden)
+            .witnessSheetForm()
             .scrollDismissesKeyboard(.interactively)
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
+            .navigationTitle("A-Cam Notes")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark", action: onClose)
+                        .accessibilityIdentifier("acam.close")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: save)
+                        .accessibilityIdentifier("acam.save")
+                }
+                keyboardDone
+            }
         }
-        .background(WT.sheet.ignoresSafeArea())
         .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Done") {
-                    focusedField = nil
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(WT.ink)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.setup.beside)
+    }
+
+    private var keyboardDone: some ToolbarContent {
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button("Done") { focusedField = nil }
+                .fontWeight(.semibold)
                 .accessibilityIdentifier("acam.keyboard_done")
-                .accessibilityLabel("Dismiss keyboard")
-            }
         }
     }
 
-    // MARK: - Header & Footer Actions
+    // MARK: - First Page
 
-    private var headerSaveButton: some View {
-        Button(action: save) {
-            Text("Save")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-                .padding(.horizontal, 14)
-                .frame(height: 32)
-                .background(WT.elevated, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(WT.hairline, lineWidth: 0.5)
-                )
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ACamPressButtonStyle())
-        .accessibilityIdentifier("acam.save_header")
-        .accessibilityLabel("Save A-Cam report")
-    }
-
-    private var saveReportButton: some View {
-        Button(action: save) {
-            Text("Save Report")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(WT.base)
-                .frame(maxWidth: .infinity)
-                .frame(height: 50)
-                .background(WT.ink, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ACamPressButtonStyle())
-        .padding(.top, 4)
-        .accessibilityIdentifier("acam.save")
-        .accessibilityLabel("Save Report")
-    }
-
-    // MARK: - Body Presets
-
-    private var presetStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Body Presets")
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(WT.inkSecondary)
-                .padding(.horizontal, 20)
-
-            ScrollView(.horizontal) {
+    private var mainSection: some View {
+        Section {
+            LabeledContent("Body") {
                 HStack(spacing: 8) {
-                    ForEach(ACamMetadata.presets, id: \.id) { preset in
-                        let isSelected = isPresetSelected(
-                            body: preset.body,
-                            sensorWidthMM: preset.sensorW,
-                            sensorHeightMM: preset.sensorH
-                        )
-                        Button {
-                            let shouldResign = focusedField.map { Self.presetFields.contains($0) } ?? false
-                            resignFocusedField(shouldResign) {
-                                withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                                    draft.body = preset.body
-                                    draft.sensorWidthMM = preset.sensorW
-                                    draft.sensorHeightMM = preset.sensorH
-                                    draft.colorSpace = preset.colorSpace
-                                    draft.codec = preset.codec
-                                    draft.iso = preset.baseISO
-                                }
-                            }
-                            WT.hapticSelect()
-                        } label: {
-                            Text(preset.body)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? WT.base : WT.ink)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 14)
-                                .frame(height: 36)
-                                .background(isSelected ? WT.ink : WT.row, in: Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(isSelected ? Color.clear : WT.hairline, lineWidth: 0.5)
-                                )
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                    input("Camera", text: $draft.body, field: .body, id: "acam.body")
+                    Menu {
+                        ForEach(ACamMetadata.presets) { preset in
+                            Button(preset.body) { apply(preset) }
+                                .accessibilityIdentifier("acam.preset.\(preset.id)")
                         }
-                        .buttonStyle(ACamPressButtonStyle())
-                        .accessibilityIdentifier("acam.preset.\(preset.id)")
-                        .accessibilityLabel("\(preset.body) preset")
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.footnote.weight(.semibold))
+                            .frame(minWidth: 28, minHeight: 32)
+                            .contentShape(Rectangle())
                     }
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, 24)
-            }
-            .scrollIndicators(.hidden)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .onScrollGeometryChange(for: [CGFloat].self) { g in
-                [g.contentOffset.x + g.contentInsets.leading, g.contentSize.width, g.containerSize.width]
-            } action: { _, vals in
-                let offset = vals[0], contentW = vals[1], containerW = vals[2]
-                if contentW <= containerW + 2 {
-                    presetFadeLeading = 0
-                    presetFadeTrailing = 0
-                } else {
-                    presetFadeLeading = offset <= 2 ? 0 : min(24, (offset - 2) * 1.2)
-                    let rem = contentW - containerW - offset
-                    presetFadeTrailing = rem <= 2 ? 0 : min(40, (rem - 2) * 1.2)
+                    .accessibilityLabel("Choose a camera")
+                    .accessibilityIdentifier("acam.presets")
                 }
             }
-            .mask(EdgeFadeMask(leading: presetFadeLeading, trailing: presetFadeTrailing))
+            LabeledContent("Lens") {
+                input("Cooke S4/i", text: $draft.lensModel, field: .lensModel, id: "acam.lens_model")
+            }
+            number("Focal Length", unit: "mm", value: $draft.focalLengthMM, field: .focalLength, id: "acam.focal_length")
+            number("Stop", prefix: "T", value: $draft.tStop, field: .tStop, id: "acam.t_stop")
         }
     }
 
-    // MARK: - 1. Body & Sensor
-
-    private var bodyAndSensorSection: some View {
-        WitnessSection(title: "Body & Sensor") {
-            formRow("Body", focus: .body) {
-                TextField(
-                    "Body",
-                    text: $draft.body,
-                    prompt: Text("Camera body").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.words)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .body)
-                .accessibilityIdentifier("acam.body")
-                .accessibilityLabel("Camera body")
-            }
-
-            WitnessDivider()
-
-            formRow("Sensor Width", unit: "mm", focus: .sensorWidth) {
-                TextField(
-                    "Sensor Width",
-                    value: $draft.sensorWidthMM,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("36").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .sensorWidth)
-                .accessibilityIdentifier("acam.sensor_width")
-                .accessibilityLabel("Sensor width in millimeters")
-            }
-
-            WitnessDivider()
-
-            formRow("Sensor Height", unit: "mm", focus: .sensorHeight) {
-                TextField(
-                    "Sensor Height",
-                    value: $draft.sensorHeightMM,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("24").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .sensorHeight)
-                .accessibilityIdentifier("acam.sensor_height")
-                .accessibilityLabel("Sensor height in millimeters")
-            }
-
-            WitnessDivider()
-
-            readoutRow("Crop Factor", value: cropFactorText, id: "acam.crop_factor")
-
-            WitnessDivider()
-
-            readoutRow("35mm Eq", value: equivalentFocalText, id: "acam.focal_eq")
+    private var notesSection: some View {
+        Section("Notes") {
+            TextField("Lighting, rigging, anything to remember", text: $draft.notes, axis: .vertical)
+                .lineLimit(3...6)
+                .focused($focusedField, equals: .notes)
+                .accessibilityLabel("Notes")
+                .accessibilityIdentifier("acam.notes")
         }
     }
 
-    // MARK: - 2. Lens & Optics
+    private var mountSection: some View {
+        Section {
+            Toggle("Mounted on Another Camera", isOn: Binding(
+                get: { store.setup.beside },
+                set: { on in store.updateSetup { $0.main = on ? .other : .phone } }
+            ))
+            .witnessSwitch()
+            .accessibilityIdentifier("acam.mounted")
 
-    private var lensAndOpticsSection: some View {
-        WitnessSection(title: "Lens & Optics") {
-            formRow("Lens Model", focus: .lensModel) {
-                TextField(
-                    "Lens Model",
-                    text: $draft.lensModel,
-                    prompt: Text("e.g. Cooke S4/i 32mm").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.words)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .lensModel)
-                .accessibilityIdentifier("acam.lens_model")
-                .accessibilityLabel("Lens model")
-            }
-
-            WitnessDivider()
-
-            formRow("Focal Length", unit: "mm", focus: .focalLength) {
-                TextField(
-                    "Focal Length",
-                    value: $draft.focalLengthMM,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("35").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .focalLength)
-                .accessibilityIdentifier("acam.focal_length")
-                .accessibilityLabel("Focal length in millimeters")
-            }
-
-            WitnessDivider()
-
-            formRow("T-Stop", focus: .tStop) {
-                TextField(
-                    "T-Stop",
-                    value: $draft.tStop,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("2.8").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .tStop)
-                .accessibilityIdentifier("acam.t_stop")
-                .accessibilityLabel("T-stop")
-            }
-
-            WitnessDivider()
-
-            formRow("Focus Distance", unit: "m", focus: .focusDistance) {
-                TextField(
-                    "Focus Distance",
-                    value: $draft.focusDistanceM,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("—").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .focusDistance)
-                .accessibilityIdentifier("acam.focus_distance")
-                .accessibilityLabel("Focus distance in meters")
-            }
-
-            WitnessDivider()
-
-            HStack(spacing: 12) {
-                Text("Anamorphic Squeeze")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                Menu {
-                    ForEach(Self.squeezeOptions, id: \.self) { option in
-                        let selected = abs(draft.anamorphicSqueeze - option) < 0.005
-                        Button {
-                            draft.anamorphicSqueeze = option
-                            WT.hapticSelect()
-                        } label: {
-                            if selected {
-                                Label(formatSqueeze(option), systemImage: "checkmark")
-                            } else {
-                                Text(formatSqueeze(option))
-                            }
-                        }
+            let lenses = store.gear.names(front: false)
+            if store.setup.beside, lenses.count > 1 {
+                Picker("iPhone Lens", selection: Binding(
+                    get: { store.setup.room.lens },
+                    set: { setRoomLens($0) }
+                )) {
+                    ForEach(lenses, id: \.self) { lens in
+                        Text([WT.lensDisplayName(lens), store.gear.zoom(lens)].compactMap(\.self).joined(separator: ", ")).tag(lens)
                     }
-                } label: {
-                    menuValueLabel(formatSqueeze(draft.anamorphicSqueeze), monospaced: true)
                 }
+                .tint(.secondary)
+                .accessibilityIdentifier("acam.room_lens")
+            }
+        } footer: {
+            if store.setup.beside {
+                Text("This iPhone films the room while your main camera films the shot.")
+            }
+        }
+        .disabled(store.phase.isBusy)
+    }
+
+    private func setRoomLens(_ lens: String) {
+        store.updateSetup { setup in
+            setup.room.lens = lens
+            let formats = store.gear.formats(setup, \.room)
+            if !formats.isEmpty { setup.room = Gear.nearest(formats, setup.room) }
+        }
+    }
+
+    private func apply(_ preset: ACamMetadata.Preset) {
+        resignFocusedField(focusedField.map(Self.presetFields.contains) ?? false) {
+            draft.body = preset.body
+            draft.sensorWidthMM = preset.sensorW
+            draft.sensorHeightMM = preset.sensorH
+            draft.colorSpace = preset.colorSpace
+            draft.codec = preset.codec
+            draft.iso = preset.baseISO
+        }
+        WT.hapticSelect()
+    }
+
+    // MARK: - More
+
+    private var morePage: some View {
+        Form {
+            Section("Lens") {
+                number("Focus Distance", unit: "m", value: $draft.focusDistanceM, field: .focusDistance, id: "acam.focus_distance")
+                Picker("Anamorphic Squeeze", selection: $draft.anamorphicSqueeze) {
+                    ForEach(options(Self.squeezeOptions, including: draft.anamorphicSqueeze), id: \.self) {
+                        Text(formatSqueeze($0)).tag($0)
+                    }
+                }
+                .tint(.secondary)
                 .accessibilityIdentifier("acam.squeeze")
-                .accessibilityLabel("Anamorphic squeeze, \(formatSqueeze(draft.anamorphicSqueeze))")
-            }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 14)
-
-            WitnessDivider()
-
-            let activeND = draft.ndFilter.isEmpty ? "Clear" : draft.ndFilter
-            HStack(spacing: 12) {
-                Text("ND Filter")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                Menu {
-                    ForEach(Self.ndOptions, id: \.self) { option in
-                        Button {
-                            draft.ndFilter = option
-                            WT.hapticSelect()
-                        } label: {
-                            if activeND == option {
-                                Label(option, systemImage: "checkmark")
-                            } else {
-                                Text(option)
-                            }
-                        }
+                Picker("ND Filter", selection: Binding(
+                    get: { draft.ndFilter.isEmpty ? "Clear" : draft.ndFilter },
+                    set: { draft.ndFilter = $0 }
+                )) {
+                    ForEach(options(Self.ndOptions, including: draft.ndFilter.isEmpty ? "Clear" : draft.ndFilter), id: \.self) {
+                        Text($0).tag($0)
                     }
-                } label: {
-                    menuValueLabel(activeND, monospaced: true)
                 }
+                .tint(.secondary)
                 .accessibilityIdentifier("acam.nd_filter")
-                .accessibilityLabel("ND filter, \(activeND)")
-            }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 14)
-
-            WitnessDivider()
-
-            formRow("Diffusion", focus: .diffusion) {
-                TextField(
-                    "Diffusion",
-                    text: $draft.diffusionFilter,
-                    prompt: Text("None").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.words)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .diffusion)
-                .accessibilityIdentifier("acam.diffusion")
-                .accessibilityLabel("Diffusion filter")
-            }
-        }
-    }
-
-    // MARK: - 3. Exposure & Format
-
-    private var exposureAndFormatSection: some View {
-        WitnessSection(title: "Exposure & Format") {
-            HStack(spacing: 8) {
-                Text("FPS")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focusedField = .fps }
-
-                HStack(spacing: 4) {
-                    TextField(
-                        "FPS",
-                        value: $draft.fps,
-                        format: .number.precision(.fractionLength(0...3)),
-                        prompt: Text("24").foregroundStyle(WT.inkTertiary)
-                    )
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.ink)
-                    .multilineTextAlignment(.trailing)
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .fps)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
-                    .accessibilityIdentifier("acam.fps")
-                    .accessibilityLabel("Frame rate in frames per second")
-
-                    Text("fps")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                LabeledContent("Diffusion") {
+                    input("None", text: $draft.diffusionFilter, field: .diffusion, id: "acam.diffusion")
                 }
-
-                Menu {
-                    ForEach(Self.fpsOptions, id: \.self) { option in
-                        let selected = abs(draft.fps - option) < 0.001
-                        let title = "\(formatFPS(option)) fps"
-                        Button {
-                            resignFocusedField(focusedField == .fps) {
-                                draft.fps = option
-                            }
-                            WT.hapticSelect()
-                        } label: {
-                            if selected {
-                                Label(title, systemImage: "checkmark")
-                            } else {
-                                Text(title)
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(WT.inkSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(WT.elevated, in: Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(WT.hairline, lineWidth: 0.5)
-                        )
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("acam.fps_menu")
-                .accessibilityLabel("Choose common frame rate")
-            }
-            .frame(minHeight: 44)
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-
-            WitnessDivider()
-
-            formRow("Shutter Angle", unit: "°", focus: .shutterAngle) {
-                TextField(
-                    "Shutter Angle",
-                    value: $draft.shutterAngleDeg,
-                    format: .number.precision(.fractionLength(0...2)),
-                    prompt: Text("180").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.decimalPad)
-                .focused($focusedField, equals: .shutterAngle)
-                .accessibilityIdentifier("acam.shutter_angle")
-                .accessibilityLabel("Shutter angle in degrees")
             }
 
-            WitnessDivider()
-
-            formRow("ISO", focus: .iso) {
-                TextField(
-                    "ISO",
-                    value: $draft.iso,
-                    format: .number.grouping(.never),
-                    prompt: Text("800").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.numberPad)
-                .focused($focusedField, equals: .iso)
-                .accessibilityIdentifier("acam.iso")
-                .accessibilityLabel("ISO")
-            }
-
-            WitnessDivider()
-
-            formRow("White Balance", unit: "K", focus: .whiteBalance) {
-                TextField(
-                    "White Balance",
-                    value: $draft.kelvin,
-                    format: .number.grouping(.never),
-                    prompt: Text("5600").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.numberPad)
-                .focused($focusedField, equals: .whiteBalance)
-                .accessibilityIdentifier("acam.white_balance")
-                .accessibilityLabel("White balance in kelvin")
-            }
-
-            WitnessDivider()
-
-            formRow("Tint", focus: .tint) {
-                TextField(
-                    "Tint",
-                    value: $draft.tint,
-                    format: .number,
-                    prompt: Text("0").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.numbersAndPunctuation)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .tint)
-                .accessibilityIdentifier("acam.tint")
-                .accessibilityLabel("White balance tint")
-            }
-
-            WitnessDivider()
-
-            formRow("Color Space", focus: .colorSpace) {
-                TextField(
-                    "Color Space",
-                    text: $draft.colorSpace,
-                    prompt: Text("e.g. ARRI LogC4").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .colorSpace)
-                .accessibilityIdentifier("acam.color_space")
-                .accessibilityLabel("Color space")
-            }
-
-            WitnessDivider()
-
-            formRow("Codec", focus: .codec) {
-                TextField(
-                    "Codec",
-                    text: $draft.codec,
-                    prompt: Text("e.g. ProRes 4444").foregroundStyle(WT.inkTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .codec)
-                .accessibilityIdentifier("acam.codec")
-                .accessibilityLabel("Codec")
-            }
-        }
-    }
-
-    // MARK: - 4. Position & Rig
-
-    private var positionAndRigSection: some View {
-        WitnessSection(title: "Position & Rig") {
-            HStack(spacing: 10) {
-                Text("Camera Height")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focusedField = .cameraHeight }
-
-                HStack(spacing: 4) {
-                    TextField(
-                        "Camera Height",
-                        value: $draft.cameraHeightM,
-                        format: .number.precision(.fractionLength(0...2)),
-                        prompt: Text("—").foregroundStyle(WT.inkTertiary)
-                    )
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.ink)
-                    .multilineTextAlignment(.trailing)
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .cameraHeight)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
-                    .accessibilityIdentifier("acam.camera_height")
-                    .accessibilityLabel("Camera height in meters")
-
-                    Text("m")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-
-                inlineFillButton(
-                    "Fill from AR",
-                    id: "acam.fill_ar",
-                    accessibilityLabel: "Fill camera height from AR",
-                    available: availableARHeightM != nil,
-                    action: fillFromAR
-                )
-            }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 14)
-
-            WitnessDivider()
-
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Text("Tilt & Roll")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    inlineFillButton(
-                        "Fill from IMU",
-                        id: "acam.fill_imu",
-                        accessibilityLabel: "Fill tilt and roll from IMU",
-                        action: fillFromIMU
-                    )
-                }
-                .frame(minHeight: 44)
-                .padding(.horizontal, 14)
-
-                Rectangle()
-                    .fill(WT.hairlineSoft)
-                    .frame(height: 0.5)
-                    .padding(.horizontal, 14)
-
-                HStack(spacing: 0) {
-                    angleCell(
-                        label: "Tilt",
-                        field: .tilt,
-                        id: "acam.tilt",
-                        accessibilityLabel: "Tilt in degrees"
-                    ) {
-                        TextField(
-                            "Tilt",
-                            value: $draft.tiltDeg,
-                            format: .number.precision(.fractionLength(0...2)),
-                            prompt: Text("—").foregroundStyle(WT.inkTertiary)
-                        )
-                    }
-
-                    Rectangle()
-                        .fill(WT.hairlineSoft)
-                        .frame(width: 0.5, height: 24)
-
-                    angleCell(
-                        label: "Roll",
-                        field: .roll,
-                        id: "acam.roll",
-                        accessibilityLabel: "Roll in degrees"
-                    ) {
-                        TextField(
-                            "Roll",
-                            value: $draft.rollDeg,
-                            format: .number.precision(.fractionLength(0...2)),
-                            prompt: Text("—").foregroundStyle(WT.inkTertiary)
-                        )
+            Section("Exposure") {
+                Picker("Frame Rate", selection: $draft.fps) {
+                    ForEach(options(Self.fpsOptions, including: draft.fps), id: \.self) {
+                        Text("\(formatFPS($0)) fps").tag($0)
                     }
                 }
-                .frame(minHeight: 44)
+                .tint(.secondary)
+                .accessibilityIdentifier("acam.fps")
+                number("Shutter Angle", unit: "°", value: $draft.shutterAngleDeg, field: .shutterAngle, id: "acam.shutter_angle")
+                whole("ISO", value: $draft.iso, field: .iso, id: "acam.iso")
+                whole("White Balance", unit: "K", value: $draft.kelvin, field: .whiteBalance, id: "acam.white_balance")
+                whole("Tint", value: $draft.tint, field: .tint, keyboard: .numbersAndPunctuation, id: "acam.tint")
             }
 
-            WitnessDivider()
-
-            HStack(spacing: 10) {
-                Text("Subject Distance")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focusedField = .subjectDistance }
-
-                HStack(spacing: 4) {
-                    TextField(
-                        "Subject Distance",
-                        value: $draft.subjectDistanceM,
-                        format: .number.precision(.fractionLength(0...2)),
-                        prompt: Text("—").foregroundStyle(WT.inkTertiary)
-                    )
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.ink)
-                    .multilineTextAlignment(.trailing)
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .subjectDistance)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
-                    .accessibilityIdentifier("acam.subject_distance")
-                    .accessibilityLabel("Subject distance in meters")
-
-                    Text("m")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .fixedSize(horizontal: true, vertical: false)
+            Section("Format") {
+                LabeledContent("Color") {
+                    input("ARRI LogC4", text: $draft.colorSpace, field: .colorSpace, id: "acam.color_space")
                 }
-
-                inlineFillButton(
-                    "Fill",
-                    id: "acam.fill_distance",
-                    accessibilityLabel: "Fill subject distance from sensor",
-                    available: availableSubjectDistanceM != nil,
-                    action: fillSubjectDistance
-                )
+                LabeledContent("Codec") {
+                    input("ProRes 4444", text: $draft.codec, field: .codec, id: "acam.codec")
+                }
             }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 14)
 
-            WitnessDivider()
-
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("Mount Offset")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    Text("cm · from optical center")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 11)
-                .padding(.bottom, 6)
-
-                HStack(spacing: 0) {
-                    offsetCell(axis: "X", index: 0, field: .offsetX, id: "acam.offset_x")
-
-                    Rectangle()
-                        .fill(WT.hairlineSoft)
-                        .frame(width: 0.5, height: 24)
-
-                    offsetCell(axis: "Y", index: 1, field: .offsetY, id: "acam.offset_y")
-
-                    Rectangle()
-                        .fill(WT.hairlineSoft)
-                        .frame(width: 0.5, height: 24)
-
-                    offsetCell(axis: "Z", index: 2, field: .offsetZ, id: "acam.offset_z")
-                }
-                .frame(minHeight: 44)
-                .padding(.bottom, 2)
+            Section("Sensor") {
+                number("Width", unit: "mm", value: $draft.sensorWidthMM, field: .sensorWidth, id: "acam.sensor_width")
+                number("Height", unit: "mm", value: $draft.sensorHeightMM, field: .sensorHeight, id: "acam.sensor_height")
+                LabeledContent("Crop", value: cropFactorText)
+                    .accessibilityIdentifier("acam.crop_factor")
+                LabeledContent("Full-Frame Equivalent", value: equivalentFocalText)
+                    .accessibilityIdentifier("acam.focal_eq")
             }
-        }
-    }
 
-    // MARK: - 5. VFX Tasks
+            Section {
+                optional("Camera Height", unit: "m", value: $draft.cameraHeightM, field: .cameraHeight, id: "acam.camera_height")
+                optional("Tilt", unit: "°", value: $draft.tiltDeg, field: .tilt, id: "acam.tilt")
+                optional("Roll", unit: "°", value: $draft.rollDeg, field: .roll, id: "acam.roll")
+                optional("Subject Distance", unit: "m", value: $draft.subjectDistanceM, field: .subjectDistance, id: "acam.subject_distance")
+                Menu("Fill In from This iPhone") {
+                    Button("Camera Height", action: fillFromAR)
+                        .disabled(availableARHeightM == nil)
+                        .accessibilityIdentifier("acam.fill_ar")
+                    Button("Tilt and Roll", action: fillFromIMU)
+                        .accessibilityIdentifier("acam.fill_imu")
+                    Button("Subject Distance", action: fillSubjectDistance)
+                        .disabled(availableSubjectDistanceM == nil)
+                        .accessibilityIdentifier("acam.fill_distance")
+                }
+                .accessibilityIdentifier("acam.fill")
+            } header: {
+                Text("Position")
+            }
 
-    private var vfxTasksSection: some View {
-        WitnessSection(title: "VFX Tasks") {
-            LazyVGrid(columns: vfxColumns, spacing: 8) {
+            Section {
+                number("Side (X)", unit: "cm", value: mountOffsetBinding(at: 0), field: .offsetX, keyboard: .numbersAndPunctuation, id: "acam.offset_x")
+                number("Height (Y)", unit: "cm", value: mountOffsetBinding(at: 1), field: .offsetY, keyboard: .numbersAndPunctuation, id: "acam.offset_y")
+                number("Depth (Z)", unit: "cm", value: mountOffsetBinding(at: 2), field: .offsetZ, keyboard: .numbersAndPunctuation, id: "acam.offset_z")
+            } header: {
+                Text("iPhone mount")
+            } footer: {
+                Text("Measured from the center of your main camera’s lens.")
+            }
+
+            Section("VFX work") {
                 ForEach(ACamMetadata.allVFXTags, id: \.self) { tag in
-                    let isSelected = draft.vfxTags.contains(tag)
+                    let isOn = draft.vfxTags.contains(tag)
                     Button {
                         toggleVFXTag(tag)
                     } label: {
-                        Text(tag)
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? WT.base : WT.inkSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .padding(.horizontal, 10)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(
-                                isSelected ? WT.ink : WT.base,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(isSelected ? Color.clear : WT.hairlineSoft, lineWidth: 0.5)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(ACamPressButtonStyle())
-                    .accessibilityIdentifier("acam.vfx.\(sanitizedID(tag))")
-                    .accessibilityLabel(tag)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-            .padding(12)
-        }
-    }
-
-    // MARK: - 6. Notes
-
-    private var notesSection: some View {
-        WitnessSection(title: "Notes") {
-            TextField(
-                "Set notes, lighting, rigging…",
-                text: $draft.notes,
-                prompt: Text("Set notes, lighting, rigging…").foregroundStyle(WT.inkTertiary),
-                axis: .vertical
-            )
-            .lineLimit(3...6)
-            .font(.system(size: 14, weight: .regular))
-            .foregroundStyle(WT.ink)
-            .focused($focusedField, equals: .notes)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { focusedField = .notes }
-            )
-            .accessibilityIdentifier("acam.notes")
-            .accessibilityLabel("Notes")
-        }
-    }
-
-    // MARK: - 7. Attach
-
-    private func attachSection(for candidate: RecordingBundle) -> some View {
-        let displayName = bundleDisplayName(candidate)
-        return WitnessSection(title: "Attach") {
-            Toggle(isOn: $attachToBundle) {
-                Text("Attach to \(displayName)")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .toggleStyle(.witness)
-            .frame(minHeight: 48)
-            .padding(.horizontal, 14)
-            .accessibilityIdentifier("acam.attach_toggle")
-            .accessibilityLabel("Attach to \(displayName)")
-        }
-    }
-
-    // MARK: - Row Primitives
-
-    private func formRow<Content: View>(
-        _ label: String,
-        unit: String? = nil,
-        focus: Field? = nil,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if let focus {
-                        focusedField = focus
-                    }
-                }
-
-            HStack(spacing: 4) {
-                content()
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
-
-                if let unit {
-                    Text(unit)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if let focus {
-                                focusedField = focus
-                            }
+                        HStack {
+                            Text(Self.tagName(tag))
+                            Spacer()
+                            if isOn { Image(systemName: "checkmark").fontWeight(.semibold) }
                         }
+                        .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(isOn ? .isSelected : [])
+                    .accessibilityIdentifier("acam.vfx.\(sanitizedID(tag))")
                 }
             }
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 14)
+        .monospacedDigit()
+        .witnessSheetForm()
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("More")
+        .navigationBarTitleDisplayMode(.inline)
+        .containerBackground(.clear, for: .navigation)
+        .toolbar { keyboardDone }
     }
 
-    private func readoutRow(_ label: String, value: String, id: String) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            Text(value)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
+    /// Full words on screen. The saved tags stay as they were.
+    private static func tagName(_ tag: String) -> String {
+        switch tag {
+        case "Set Ext": "Set extension"
+        case "Clean Up": "Cleanup"
+        case "CG Char": "CG character"
+        case "Screen Rep": "Screen replacement"
+        case "3DGS": "Gaussian splat"
+        default: tag
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 14)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier(id)
     }
 
-    private func menuValueLabel(_ value: String, monospaced: Bool) -> some View {
-        HStack(spacing: 6) {
-            Text(value)
-                .font(.system(size: 14, weight: .regular))
-                .if(monospaced) { $0.monospacedDigit() }
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
+    // MARK: - Rows
 
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(WT.inkTertiary)
-        }
-        .frame(minWidth: 72, minHeight: 44, alignment: .trailing)
-        .contentShape(Rectangle())
-    }
-
-    private func inlineFillButton(
-        _ title: String,
-        id: String,
-        accessibilityLabel: String,
-        available: Bool = true,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(available ? WT.ink : WT.inkSecondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 11)
-                .frame(height: 28)
-                .background(available ? WT.elevated : WT.base, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(WT.hairline, lineWidth: 0.5)
-                )
-                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ACamPressButtonStyle())
-        .accessibilityIdentifier(id)
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    private func angleCell<Content: View>(
-        label: String,
-        field: Field,
-        id: String,
-        accessibilityLabel: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                .onTapGesture { focusedField = field }
-
-            HStack(spacing: 3) {
-                content()
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(WT.ink)
-                    .multilineTextAlignment(.trailing)
-                    .keyboardType(.numbersAndPunctuation)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .focused($focusedField, equals: field)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
-                    .accessibilityIdentifier(id)
-                    .accessibilityLabel(accessibilityLabel)
-
-                Text("°")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(WT.inkTertiary)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, minHeight: 44)
-    }
-
-    private func offsetCell(axis: String, index: Int, field: Field, id: String) -> some View {
-        HStack(spacing: 6) {
-            Text(axis)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(WT.inkTertiary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                .onTapGesture { focusedField = field }
-
-            TextField(
-                "Offset \(axis)",
-                value: mountOffsetBinding(at: index),
-                format: .number.precision(.fractionLength(0...2)),
-                prompt: Text("0").foregroundStyle(WT.inkTertiary)
-            )
-            .font(.system(size: 14, weight: .regular))
-            .monospacedDigit()
-            .foregroundStyle(WT.ink)
+    private func input(_ prompt: String, text: Binding<String>, field: Field, id: String) -> some View {
+        TextField(prompt, text: text)
+            .foregroundStyle(.primary)
             .multilineTextAlignment(.trailing)
-            .keyboardType(.numbersAndPunctuation)
-            .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .submitLabel(.done)
             .focused($focusedField, equals: field)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
             .accessibilityIdentifier(id)
-            .accessibilityLabel("Mount offset \(axis) in centimeters")
+    }
+
+    private func number(
+        _ title: String, prefix: String = "", unit: String = "", value: Binding<Double>,
+        field: Field, keyboard: UIKeyboardType = .decimalPad, id: String
+    ) -> some View {
+        numberRow(title, prefix: prefix, unit: unit, keyboard: keyboard, field: field, id: id) {
+            TextField(title, value: value, format: .number.precision(.fractionLength(0...2)), prompt: Text("0"))
         }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, minHeight: 44)
+    }
+
+    private func whole(
+        _ title: String, unit: String = "", value: Binding<Int>,
+        field: Field, keyboard: UIKeyboardType = .numberPad, id: String
+    ) -> some View {
+        numberRow(title, unit: unit, keyboard: keyboard, field: field, id: id) {
+            TextField(title, value: value, format: .number.grouping(.never), prompt: Text("0"))
+        }
+    }
+
+    private func optional(_ title: String, unit: String, value: Binding<Double?>, field: Field, id: String) -> some View {
+        numberRow(title, unit: unit, keyboard: .numbersAndPunctuation, field: field, id: id) {
+            TextField(title, value: value, format: .number.precision(.fractionLength(0...2)), prompt: Text("—"))
+        }
+    }
+
+    private func numberRow<Input: View>(
+        _ title: String, prefix: String = "", unit: String, keyboard: UIKeyboardType,
+        field: Field, id: String, @ViewBuilder input: () -> Input
+    ) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                if !prefix.isEmpty { Text(prefix) }
+                input()
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.trailing)
+                    .keyboardType(keyboard)
+                    .submitLabel(.done)
+                    .focused($focusedField, equals: field)
+                    .fixedSize(horizontal: !prefix.isEmpty, vertical: false)
+                    .accessibilityLabel(title)
+                    .accessibilityIdentifier(id)
+                if !unit.isEmpty { Text(unit) }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { focusedField = field }
+        }
+    }
+
+    /// Keeps a value typed in an older version from disappearing out of its menu.
+    private func options<Value: Hashable>(_ list: [Value], including current: Value) -> [Value] {
+        list.contains(current) ? list : [current] + list
     }
 
     // MARK: - Actions & Helpers
@@ -1201,7 +467,7 @@ struct ACamSheetView: View {
     private func fillFromAR() {
         guard let height = availableARHeightM else {
             WT.hapticNotify(.warning)
-            store.showToast("AR camera height unavailable")
+            store.showToast("Turn on 3D Tracking to measure the height")
             return
         }
         let value = rounded(height, places: 2)
@@ -1219,7 +485,7 @@ struct ACamSheetView: View {
               g.x.isFinite, g.y.isFinite, g.z.isFinite,
               magSq > 1e-6 else {
             WT.hapticNotify(.warning)
-            store.showToast("IMU orientation unavailable")
+            store.showToast("This iPhone’s angle isn’t available")
             return
         }
 
@@ -1247,7 +513,7 @@ struct ACamSheetView: View {
         let tilt = atan2(g.z, horiz) * radToDeg
         guard tilt.isFinite, roll.isFinite else {
             WT.hapticNotify(.warning)
-            store.showToast("IMU orientation unavailable")
+            store.showToast("This iPhone’s angle isn’t available")
             return
         }
         let tiltVal = rounded(tilt, places: 2)
@@ -1262,7 +528,7 @@ struct ACamSheetView: View {
     private func fillSubjectDistance() {
         guard let distance = availableSubjectDistanceM else {
             WT.hapticNotify(.warning)
-            store.showToast("Subject distance unavailable")
+            store.showToast("The distance isn’t available")
             return
         }
         let value = rounded(distance, places: 2)
@@ -1301,29 +567,9 @@ struct ACamSheetView: View {
         let candidate = attachCandidate
         store.backend?.saveACamMetadata(sanitized, attachTo: attachToBundle ? candidate : nil)
 
-        let bodyName = sanitized.body
-        let lensName = sanitized.lensModel
-        if !bodyName.isEmpty || !lensName.isEmpty {
-            store.updateSetup { setup in
-                if !bodyName.isEmpty {
-                    setup.files.camera = bodyName
-                }
-                if !lensName.isEmpty {
-                    setup.files.lens = lensName
-                }
-            }
-        }
-
         WT.hapticNotify(.success)
-        store.showToast("A-Cam report saved")
+        store.showToast("A-Cam notes saved")
         onClose()
-    }
-
-    private func isPresetSelected(body: String, sensorWidthMM: Double, sensorHeightMM: Double) -> Bool {
-        let currentBody = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return currentBody.caseInsensitiveCompare(body) == .orderedSame
-            && abs(draft.sensorWidthMM - sensorWidthMM) < 0.05
-            && abs(draft.sensorHeightMM - sensorHeightMM) < 0.05
     }
 
     private func mountOffsetBinding(at index: Int) -> Binding<Double> {
@@ -1383,23 +629,5 @@ struct ACamSheetView: View {
             .split(separator: "_", omittingEmptySubsequences: true)
             .joined(separator: "_")
         return collapsed.isEmpty ? "tag" : collapsed
-    }
-}
-
-private struct ACamPressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func `if`<Transformed: View>(_ condition: Bool, transform: (Self) -> Transformed) -> some View {
-        if condition {
-            transform(self)
-        } else {
-            self
-        }
     }
 }

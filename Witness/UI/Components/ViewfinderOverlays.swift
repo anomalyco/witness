@@ -130,7 +130,7 @@ struct FrameGuideOverlay: View {
                             OverlayDraw.drawBadge(
                                 &ctx,
                                 text: guideFrame.rawValue,
-                                font: WT.mono(9.5, weight: .medium),
+                                font: WT.label(9.5, weight: .medium),
                                 color: WT.ink.opacity(0.75),
                                 at: CGPoint(x: guideRect.minX + 6, y: guideRect.minY + 6),
                                 anchor: .topLeading,
@@ -244,13 +244,16 @@ struct HorizonLevelOverlay: View {
                 }
                 .frame(width: 216, height: 128)
 
-                Text(readout)
-                    .font(WT.mono(10.5, weight: .medium))
-                    .foregroundStyle(isLevel ? WT.warn : WT.ink.opacity(0.85))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(Color.black.opacity(0.42), in: Capsule())
-                    .offset(y: 22)
+                if !isLevel {
+                    Text("\(abs(rollDeg).formatted(.number.precision(.fractionLength(0))))°")
+                        .font(.footnote.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.42), in: .capsule)
+                        .offset(y: 24)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
@@ -325,7 +328,7 @@ struct HorizonLevelOverlay: View {
     private func formattedReadout(roll: Double, pitch: Double) -> String {
         let r = abs(roll) < 0.05 ? 0.0 : roll
         let p = abs(pitch) < 0.05 ? 0.0 : pitch
-        return String(format: "R %+.1f°  P %+.1f°", r, p)
+        return String(format: "%.1f degrees roll, %.1f degrees tilt", r, p)
     }
 }
 
@@ -555,17 +558,13 @@ struct FocusReticleOverlay: View {
         HStack(spacing: 3.5) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 8, weight: .bold))
-            Text("AE/AF LOCK")
-                .font(WT.mono(9.5, weight: .semibold))
-                .tracking(0.3)
+            Text("AE/AF locked")
+                .font(.caption.weight(.semibold))
         }
         .foregroundStyle(WT.warn)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .background(Color.black.opacity(0.68), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(WT.warn.opacity(0.55), lineWidth: 0.75)
-        }
         .accessibilityLabel("AE and AF locked")
         .accessibilityIdentifier("vf.aeaf_lock_badge")
     }
@@ -638,7 +637,7 @@ struct FocusReticleOverlay: View {
         .overlay(alignment: readoutBelow ? .bottom : .top) {
             if showReadout {
                 Text(readoutText)
-                    .font(WT.mono(10, weight: .semibold))
+                    .font(WT.label(10, weight: .semibold))
                     .foregroundStyle(WT.warn)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
@@ -835,235 +834,80 @@ private struct FocusGestureSurface: UIViewRepresentable {
     }
 }
 
-// MARK: - 4. 3D Scan Coverage Overlay (LiDAR & Face)
+// MARK: - 4. Scan Coverage Ring & Face Guide
 
-struct ScanCoverageOverlay: View {
+/// Eight directions around the person, plus ceiling (top dot) and floor (bottom dot).
+struct ScanCoverageRing: View {
     let progress: ScanProgress
-    let isScanning: Bool
-    let submode: ScanSubmode
-    var isSimulated = false
-    let trackingState: Int
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            switch submode {
-            case .lidar:
-                lidarOverlay
-            case .face:
-                faceOverlay
-            case .object, .room:
-                EmptyView()
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityIdentifier("vf.scan_overlay")
-    }
-
-    private var trackingColor: Color {
-        switch trackingState {
-        case 2: WT.ok
-        case 1: WT.caution
-        default: WT.tally
-        }
-    }
-
-    private var lidarOverlay: some View {
-        let label = progress.trackingLabel.isEmpty
-            ? (isScanning ? "Scanning" : "Ready")
-            : progress.trackingLabel
-        let coverageText = WT.percentString(progress.coverageFraction)
-        let isComplete = progress.coverageFraction >= 0.999
-        let stats = [
-            "\(OverlayDraw.compactCount(progress.vertexCount)) v",
-            "\(OverlayDraw.compactCount(progress.triangleCount)) t",
-            "\(OverlayDraw.compactCount(progress.keyframeCount)) kf",
-            WT.percentString(progress.highConfidenceRatio),
-        ].joined(separator: " · ")
-        let note = progress.statusNote.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return VStack {
-            Spacer(minLength: 0)
-            HStack(spacing: 12) {
-                azimuthRadar
-                    .frame(width: 52, height: 52)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(trackingColor)
-                            .frame(width: 6.5, height: 6.5)
-                        Text(label)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Text(coverageText)
-                            .font(WT.mono(13, weight: .semibold))
-                            .foregroundStyle(isComplete ? WT.ok : WT.ink)
-                    }
-
-                    Text(stats)
-                        .font(WT.mono(11, weight: .regular))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-
-                    if !note.isEmpty {
-                        Text(note)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: 372)
-            .glassEffect(
-                WT.chromeGlass,
-                in: RoundedRectangle(cornerRadius: WT.radiusLG, style: .continuous)
-            )
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("LiDAR scan coverage")
-            .accessibilityValue("\(label), \(coverageText), \(stats)")
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var azimuthRadar: some View {
         let bins = progress.azimuthBins
         let lookedUp = progress.lookedUp
         let lookedDown = progress.lookedDown
-        let allBins = bins.count >= 8 && bins.prefix(8).allSatisfy { $0 }
-        let allComplete = (allBins && lookedUp && lookedDown) || progress.coverageFraction >= 0.999
-        let activeColor = allComplete ? WT.ok : (isScanning ? WT.ok : WT.ink)
 
-        return Canvas { ctx, size in
+        Canvas { ctx, size in
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            let radius: CGFloat = 20.5
+            let radius = min(size.width, size.height) * 0.5 - 3
+            let empty = Color.white.opacity(0.24)
 
-            // Subtle inner reference ring
-            let innerR: CGFloat = 13
-            ctx.stroke(
-                Path(ellipseIn: CGRect(x: center.x - innerR, y: center.y - innerR, width: innerR * 2, height: innerR * 2)),
-                with: .color(WT.ink.opacity(0.14)),
-                lineWidth: 0.6
-            )
-
-            // 8 × 45° azimuth segments (39° arc + 6° gap)
             for k in 0..<8 {
-                let covered = k < bins.count ? bins[k] : false
-                let midDeg = -90.0 + Double(k) * 45.0
+                let covered = k < bins.count && bins[k]
+                let middle = -90.0 + Double(k) * 45.0
                 var arc = Path()
                 arc.addArc(
                     center: center,
                     radius: radius,
-                    startAngle: .degrees(midDeg - 19.5),
-                    endAngle: .degrees(midDeg + 19.5),
+                    startAngle: .degrees(middle - 18),
+                    endAngle: .degrees(middle + 18),
                     clockwise: false
                 )
                 ctx.stroke(
                     arc,
-                    with: .color(covered ? activeColor : WT.ink.opacity(0.20)),
+                    with: .color(covered ? WT.ok : empty),
                     style: StrokeStyle(lineWidth: 4.5, lineCap: .butt)
                 )
             }
 
-            // Tiny horizon divider separating zenith and nadir dots
-            var divider = Path()
-            divider.move(to: CGPoint(x: center.x - 5, y: center.y))
-            divider.addLine(to: CGPoint(x: center.x + 5, y: center.y))
-            ctx.stroke(divider, with: .color(WT.ink.opacity(0.18)), lineWidth: 0.6)
-
-            // Zenith (top) & nadir (bottom) dots
-            let dotD: CGFloat = 5.5
-            let zenithRect = CGRect(x: center.x - dotD * 0.5, y: center.y - 6.5 - dotD * 0.5, width: dotD, height: dotD)
-            let nadirRect = CGRect(x: center.x - dotD * 0.5, y: center.y + 6.5 - dotD * 0.5, width: dotD, height: dotD)
-
-            ctx.fill(
-                Path(ellipseIn: zenithRect),
-                with: .color(lookedUp ? activeColor : WT.ink.opacity(0.20))
-            )
-            ctx.fill(
-                Path(ellipseIn: nadirRect),
-                with: .color(lookedDown ? activeColor : WT.ink.opacity(0.20))
-            )
-        }
-    }
-
-    private var faceOverlay: some View {
-        GeometryReader { geo in
-            let availH = max(80, geo.size.height - 64)
-            let availW = max(60, geo.size.width - 48)
-            let targetH = min(availH * 0.66, 292)
-            let ovalW = min(targetH * 0.74, availW * 0.62)
-            let ovalH = ovalW / 0.74
-            let verticalShift: CGFloat = geo.size.height < ovalH + 108 ? -16 : 0
-
-            ZStack {
-                ZStack {
-                    Ellipse()
-                        .stroke(
-                            Color.black.opacity(0.28),
-                            style: StrokeStyle(
-                                lineWidth: 2.5,
-                                dash: progress.seesFace ? [] : [6, 5]
-                            )
-                        )
-                    Ellipse()
-                        .stroke(
-                            progress.seesFace ? WT.ok : WT.ink.opacity(0.55),
-                            style: StrokeStyle(
-                                lineWidth: 1.25,
-                                dash: progress.seesFace ? [] : [6, 5]
-                            )
-                        )
-                }
-                .frame(width: ovalW, height: ovalH)
-                .offset(y: verticalShift)
-                .animation(WT.motion(WT.quick, reduce: reduceMotion), value: progress.seesFace)
-
-                VStack {
-                    Spacer(minLength: 0)
-                    GlassPill(horizontalPadding: 14, minHeight: 34) {
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(progress.seesFace ? WT.ok : WT.inkTertiary)
-                                .frame(width: 6, height: 6)
-                            Text(progress.seesFace ? (isSimulated ? "Simulated face" : "Face locked") : "Center your face")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(WT.ink)
-                            if progress.faceFrameCount > 0 {
-                                Text("·")
-                                    .foregroundStyle(WT.inkTertiary)
-                                Text("\(progress.faceFrameCount) frames")
-                                    .font(WT.mono(12, weight: .medium))
-                                    .foregroundStyle(WT.inkSecondary)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                }
+            for (isCovered, y) in [(lookedUp, -6.5), (lookedDown, 6.5)] {
+                let dot = CGRect(x: center.x - 3, y: center.y + y - 3, width: 6, height: 6)
+                ctx.fill(Path(ellipseIn: dot), with: .color(isCovered ? WT.ok : empty))
             }
-            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 }
 
-// MARK: - 5. HDRI 14-Sector Spherical Guide & Equirectangular Mini-Preview
+/// Oval that turns solid green once a face is found.
+struct FaceGuideOverlay: View {
+    let seesFace: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geo in
+            let height = min(max(80, geo.size.height) * 0.72, 320, max(60, geo.size.width) * 0.84)
+            let style = StrokeStyle(lineWidth: 2, dash: seesFace ? [] : [7, 6])
+            ZStack {
+                Ellipse()
+                    .stroke(Color.black.opacity(0.3), style: StrokeStyle(lineWidth: 4, dash: style.dash))
+                Ellipse()
+                    .stroke(seesFace ? WT.ok : Color.white.opacity(0.8), style: style)
+            }
+            .frame(width: height * 0.74, height: height)
+            .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: seesFace)
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(seesFace ? "Face found" : "No face found")
+        .accessibilityIdentifier("vf.scan_overlay")
+    }
+}
+
+// MARK: - 5. Guided 360° Light Capture
 
 struct HDRIGuideOverlay: View {
     let progress: HDRIProgress
-    var isBusy: Bool = false
-    let onCaptureARProbe: () -> Void
-    let onReset: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var insets = EdgeInsets()
 
     private struct ProjectedSector {
         let sector: HDRISector
@@ -1077,24 +921,17 @@ struct HDRIGuideOverlay: View {
     }
 
     var body: some View {
-        ZStack {
-            sphericalReticleCanvas
-                .allowsHitTesting(false)
-
-            VStack {
-                Spacer(minLength: 0)
-                bottomBar
+        sphericalReticleCanvas
+            .allowsHitTesting(false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: progress.alignedToTarget) { oldValue, newValue in
+                if !oldValue && newValue {
+                    WT.hapticLight()
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: progress.alignedToTarget) { oldValue, newValue in
-            if !oldValue && newValue {
-                WT.hapticLight()
-            }
-        }
-        .accessibilityIdentifier("vf.hdri_overlay")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(progress.alignedToTarget ? "On target" : "Move to find the next target")
+            .accessibilityIdentifier("vf.hdri_overlay")
     }
 
     private var sphericalReticleCanvas: some View {
@@ -1109,12 +946,11 @@ struct HDRIGuideOverlay: View {
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
             let halfFOV: Double = 38.0
             let fovRadius = min(size.width, size.height) * 0.44
-            let bottomClear = min(92, size.height * 0.30)
             let visibleBounds = CGRect(
-                x: 14,
-                y: 14,
-                width: max(0, size.width - 28),
-                height: max(0, size.height - 14 - bottomClear)
+                x: insets.leading,
+                y: insets.top,
+                width: max(0, size.width - insets.leading - insets.trailing),
+                height: max(0, size.height - insets.top - insets.bottom)
             )
 
             let cElRad = curEl * .pi / 180.0
@@ -1264,261 +1100,31 @@ struct HDRIGuideOverlay: View {
             }
         }
     }
-
-    private var bottomBar: some View {
-        GlassEffectContainer(spacing: 8) {
-            VStack(spacing: 8) {
-                if progress.isStitching {
-                    stitchingPill
-                }
-
-                HStack(spacing: 8) {
-                    previewSummaryCard
-                    arProbeButton
-                    if progress.capturedCount > 0 {
-                        GlassIconButton(
-                            symbol: "arrow.counterclockwise",
-                            label: "Reset HDRI sectors",
-                            id: "hdri.reset",
-                            size: 40,
-                            iconSize: 15
-                        ) {
-                            WT.hapticLight()
-                            onReset()
-                        }
-                        .disabled(progress.isStitching || isBusy)
-                        .opacity((progress.isStitching || isBusy) ? 0.45 : 1.0)
-                    }
-                }
-            }
-        }
-        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: progress.capturedCount > 0)
-        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: progress.isStitching)
-    }
-
-    private var stitchingPill: some View {
-        let frac = min(max(progress.stitchProgress.isFinite ? progress.stitchProgress : 0, 0), 1)
-        return HStack(spacing: 10) {
-            Text("Stitching \(WT.percentString(frac))")
-                .font(WT.mono(11.5, weight: .medium))
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(WT.ink.opacity(0.18))
-                    Capsule()
-                        .fill(WT.ink)
-                        .frame(width: max(0, geo.size.width * CGFloat(frac)))
-                }
-            }
-            .frame(width: 96, height: 3)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 32)
-        .glassEffect(WT.strongGlass, in: .capsule)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Stitching HDRI")
-        .accessibilityValue(WT.percentString(frac))
-        .accessibilityIdentifier("hdri.stitch_progress")
-    }
-
-    private var previewSummaryCard: some View {
-        let total = progress.sectors.count
-        let complete = total > 0 && progress.capturedCount >= total
-
-        return HStack(spacing: 10) {
-            equirectMiniPreview
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(progress.capturedCount)/\(total)")
-                    .font(WT.mono(14, weight: .semibold))
-                    .foregroundStyle(complete ? WT.ok : WT.ink)
-                    .lineLimit(1)
-
-                if progress.dynamicRangeEV.isFinite, progress.dynamicRangeEV > 0 {
-                    Text(String(format: "%.1f EV", progress.dynamicRangeEV))
-                        .font(WT.mono(10.5, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                }
-
-                if progress.dominantLightKelvin.isFinite, progress.dominantLightKelvin > 0 {
-                    Text("\(Int(progress.dominantLightKelvin.rounded()))K")
-                        .font(WT.mono(10.5, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(7)
-        .padding(.trailing, 4)
-        .glassEffect(
-            WT.chromeGlass,
-            in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-        )
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("HDRI dome progress")
-        .accessibilityValue("\(progress.capturedCount) of \(total) sectors captured")
-    }
-
-    private var equirectMiniPreview: some View {
-        let sectors = progress.sectors
-        let nearestID = progress.nearestSectorID
-        let curAz = progress.currentAzimuthDeg.isFinite ? progress.currentAzimuthDeg : 0
-        let curEl = progress.currentElevationDeg.isFinite ? progress.currentElevationDeg : 0
-        let aligned = progress.alignedToTarget
-        let hasImage = progress.lastPreviewImage != nil
-
-        return ZStack {
-            if let img = progress.lastPreviewImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 116, height: 58)
-                    .clipped()
-            } else {
-                WT.base.opacity(0.82)
-            }
-
-            Canvas { ctx, sz in
-                // Subtle horizon & meridian hairlines
-                let lineAlpha = hasImage ? 0.22 : 0.16
-                var grid = Path()
-                for f in [0.25, 0.5, 0.75] as [CGFloat] {
-                    grid.move(to: CGPoint(x: sz.width * f, y: 0))
-                    grid.addLine(to: CGPoint(x: sz.width * f, y: sz.height))
-                }
-                grid.move(to: CGPoint(x: 0, y: sz.height * 0.5))
-                grid.addLine(to: CGPoint(x: sz.width, y: sz.height * 0.5))
-                ctx.stroke(grid, with: .color(WT.ink.opacity(lineAlpha)), lineWidth: 0.5)
-
-                func mapPoint(az: Double, el: Double) -> CGPoint {
-                    let u = (OverlayDraw.wrapDegrees(az) + 180.0) / 360.0
-                    let v = (90.0 - min(max(el, -90.0), 90.0)) / 180.0
-                    let x = min(max(CGFloat(u) * sz.width, 4), sz.width - 4)
-                    let y = min(max(CGFloat(v) * sz.height, 4), sz.height - 4)
-                    return CGPoint(x: x, y: y)
-                }
-
-                for sector in sectors {
-                    let p = mapPoint(az: sector.azimuthDeg, el: sector.elevationDeg)
-                    if sector.captured {
-                        let r: CGFloat = 2.4
-                        let rect = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
-                        ctx.fill(Path(ellipseIn: rect.insetBy(dx: -0.6, dy: -0.6)), with: .color(Color.black.opacity(0.55)))
-                        ctx.fill(Path(ellipseIn: rect), with: .color(WT.ok))
-                    } else if sector.id == nearestID {
-                        let r: CGFloat = 2.5
-                        let rect = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
-                        ctx.stroke(Path(ellipseIn: rect), with: .color(WT.ink.opacity(0.95)), lineWidth: 1.0)
-                    } else {
-                        let r: CGFloat = 1.8
-                        let rect = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
-                        ctx.fill(Path(ellipseIn: rect), with: .color(WT.ink.opacity(0.45)))
-                    }
-                }
-
-                // Live aim crosshair dot
-                let aim = mapPoint(az: curAz, el: curEl)
-                let aimColor = aligned ? WT.ok : WT.warn
-                var cross = Path()
-                cross.move(to: CGPoint(x: aim.x - 4.5, y: aim.y))
-                cross.addLine(to: CGPoint(x: aim.x + 4.5, y: aim.y))
-                cross.move(to: CGPoint(x: aim.x, y: aim.y - 4.5))
-                cross.addLine(to: CGPoint(x: aim.x, y: aim.y + 4.5))
-                OverlayDraw.strokeOutlined(&ctx, cross, color: aimColor, width: 0.85, outlineOpacity: 0.55)
-                let dot = CGRect(x: aim.x - 1.5, y: aim.y - 1.5, width: 3, height: 3)
-                ctx.fill(Path(ellipseIn: dot), with: .color(aimColor))
-            }
-        }
-        .frame(width: 116, height: 58)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(WT.hairlineStrong, lineWidth: 0.75)
-        }
-    }
-
-    private var arProbeButton: some View {
-        Button {
-            WT.hapticLight()
-            onCaptureARProbe()
-        } label: {
-            GlassPill(interactive: !(progress.isStitching || isBusy), horizontalPadding: 11, minHeight: 40) {
-                HStack(spacing: 5) {
-                    if progress.hasARProbe {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(WT.ok)
-                    }
-                    Text("AR Probe")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .disabled(progress.isStitching || isBusy)
-        .opacity((progress.isStitching || isBusy) ? 0.45 : 1.0)
-        .accessibilityLabel(progress.hasARProbe ? "AR Probe, captured" : "Capture AR Probe")
-        .accessibilityIdentifier("hdri.ar_probe")
-    }
 }
 
 // MARK: - 6. Chart / Ball & Clean Plate Guide Overlay
 
 struct ChartGuideOverlay: View {
-    let chartCount: Int
-    let cleanPlateCount: Int
     let isCleanPlate: Bool
-    let matchedTakeName: String?
 
     var body: some View {
-        ZStack {
-            if isCleanPlate {
-                cleanPlateCanvas
-                VStack {
-                    Spacer(minLength: 0)
-                    cleanPlatePill
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-            } else {
-                chartCanvas
-                if chartCount > 0 {
-                    VStack {
-                        Spacer(minLength: 0)
-                        GlassPill(horizontalPadding: 13, minHeight: 32) {
-                            Text("\(chartCount) saved")
-                                .font(WT.label(12.5, weight: .medium))
-                                .foregroundStyle(WT.ink)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                }
-            }
+        Group {
+            if isCleanPlate { cleanPlateCanvas } else { chartCanvas }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
-        .accessibilityIdentifier(isCleanPlate ? "vf.clean_plate_overlay" : "vf.chart_overlay")
+        .accessibilityHidden(true)
     }
 
     private var cleanPlateCanvas: some View {
         Canvas { ctx, size in
             guard size.width > 60, size.height > 80 else { return }
             let inset = min(max(min(size.width, size.height) * 0.08, 20), 40)
-            let bottomInset = max(inset, 52)
             let rect = CGRect(
                 x: inset,
                 y: inset,
                 width: max(20, size.width - inset * 2),
-                height: max(20, size.height - inset - bottomInset)
+                height: max(20, size.height - inset * 2)
             )
             let arm = min(24, min(rect.width, rect.height) * 0.22)
             let brackets = OverlayDraw.cornerBrackets(in: rect, arm: arm)
@@ -1547,45 +1153,14 @@ struct ChartGuideOverlay: View {
         }
     }
 
-    private var cleanPlatePill: some View {
-        let matched = matchedTakeName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return GlassPill(horizontalPadding: 14, minHeight: 34) {
-            HStack(spacing: 6) {
-                Text("Clear frame & hold steady")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                if cleanPlateCount > 0 {
-                    Text("· \(cleanPlateCount) saved")
-                        .font(WT.label(12.5, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-
-                if !matched.isEmpty {
-                    Text("· \(matched)")
-                        .font(WT.label(12, weight: .regular))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-        }
-    }
-
     private var chartCanvas: some View {
-        let hasBottomPill = chartCount > 0
-        return Canvas { ctx, size in
+        Canvas { ctx, size in
             guard size.width > 80, size.height > 80 else { return }
-            let bottomReserve: CGFloat = hasBottomPill ? 52 : 20
             let avail = CGRect(
                 x: 24,
                 y: 20,
                 width: max(60, size.width - 48),
-                height: max(60, size.height - 20 - bottomReserve)
+                height: max(60, size.height - 40)
             )
             let isWide = size.width > size.height * 1.15
             let labelReserve: CGFloat = 22
@@ -1654,8 +1229,8 @@ struct ChartGuideOverlay: View {
                 )
             }
 
-            drawBallGuide(&ctx, center: leftBallCenter, diameter: ballDiameter, title: "CHROME")
-            drawBallGuide(&ctx, center: rightBallCenter, diameter: ballDiameter, title: "18% GREY")
+            drawBallGuide(&ctx, center: leftBallCenter, diameter: ballDiameter, title: "Chrome ball")
+            drawBallGuide(&ctx, center: rightBallCenter, diameter: ballDiameter, title: "Grey ball")
             drawColorCheckerGuide(&ctx, rect: chartRect)
         }
     }
@@ -1687,7 +1262,7 @@ struct ChartGuideOverlay: View {
         OverlayDraw.drawBadge(
             &ctx,
             text: title,
-            font: WT.mono(9.5, weight: .medium),
+            font: WT.label(9.5, weight: .medium),
             color: WT.ink.opacity(0.78),
             at: CGPoint(x: center.x, y: rect.maxY + 6),
             anchor: .top,
@@ -1737,8 +1312,8 @@ struct ChartGuideOverlay: View {
 
         OverlayDraw.drawBadge(
             &ctx,
-            text: "COLORCHECKER",
-            font: WT.mono(9.5, weight: .medium),
+            text: "Color chart",
+            font: WT.label(9.5, weight: .medium),
             color: WT.ink.opacity(0.78),
             at: CGPoint(x: rect.midX, y: rect.maxY + 6),
             anchor: .top,
@@ -1747,6 +1322,45 @@ struct ChartGuideOverlay: View {
             padY: 1.5,
             cornerRadius: 3.5
         )
+    }
+}
+
+/// The last filmed take, faint, so the empty frame can be lined up with it.
+struct LastTakeOnionSkin: View {
+    let store: WitnessStore
+
+    @State private var image: UIImage?
+
+    private var take: RecordingBundle? {
+        if store.doItAll.active {
+            // Never an older take: the guided set is matched only with its own.
+            return store.recordings.first { $0.hasVideo && $0.name == store.doItAll.bundleName }
+        }
+        return store.appendTarget.flatMap { $0.hasVideo ? $0 : nil } ?? store.recordings.first(where: \.hasVideo)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            // A sideways still would only mislead, so it shows when both are held the same way.
+            if let image, (image.size.width > image.size.height) == (geo.size.width > geo.size.height) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .opacity(0.3)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: take?.id) {
+            guard let take else {
+                image = nil
+                return
+            }
+            let loaded = await store.backend?.loadThumbnail(for: take, maxSize: 1_400)
+            if !Task.isCancelled { image = loaded }
+        }
     }
 }
 
@@ -1788,10 +1402,11 @@ struct SurveyOverlayView: View {
             GeometryReader { geo in
                 let isWide = geo.size.width >= 600
                 VStack(spacing: 0) {
-                    topBar(survey: survey, isWide: isWide)
+                    topBar(survey: survey)
                     Spacer(minLength: 0)
                     bottomBar(survey: survey, isWide: isWide)
                 }
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .frame(width: geo.size.width, height: geo.size.height)
             }
         }
@@ -1891,7 +1506,7 @@ struct SurveyOverlayView: View {
                         OverlayDraw.drawBadge(
                             &ctx,
                             text: text,
-                            font: WT.mono(10.5, weight: .semibold),
+                            font: WT.label(10.5, weight: .semibold),
                             color: WT.ink,
                             at: mid,
                             anchor: .center,
@@ -1953,13 +1568,13 @@ struct SurveyOverlayView: View {
         // Label + kind micro-tag
         let trimmed = point.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmed.isEmpty ? "P\(index + 1)" : trimmed
-        let kindText = point.kind.label.uppercased()
+        let kindText = point.kind.label
         let showTag = title.caseInsensitiveCompare(point.kind.label) != .orderedSame
 
-        let resolvedTitle = ctx.resolve(Text(title).font(WT.mono(10.5, weight: .semibold)).foregroundStyle(WT.ink))
+        let resolvedTitle = ctx.resolve(Text(title).font(WT.label(10.5, weight: .semibold)).foregroundStyle(WT.ink))
         let titleSize = resolvedTitle.measure(in: CGSize(width: 180, height: 24))
         let resolvedTag = showTag
-            ? ctx.resolve(Text(kindText).font(WT.mono(8.5, weight: .medium)).foregroundStyle(WT.inkSecondary))
+            ? ctx.resolve(Text(kindText).font(WT.label(8.5, weight: .medium)).foregroundStyle(WT.inkSecondary))
             : nil
         let tagSize = resolvedTag?.measure(in: CGSize(width: 100, height: 20)) ?? .zero
 
@@ -2034,14 +1649,11 @@ struct SurveyOverlayView: View {
             .frame(width: 34, height: 34)
 
             Text(distanceText)
-                .font(WT.mono(12, weight: .semibold))
+                .font(WT.label(12, weight: .semibold))
                 .foregroundStyle(hasDistance ? WT.ink : WT.inkSecondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(Color.black.opacity(0.60), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(WT.hairlineSoft, lineWidth: 0.5)
-                }
                 .offset(y: 30)
                 .accessibilityLabel("Reticle distance")
                 .accessibilityValue(distanceText)
@@ -2049,89 +1661,61 @@ struct SurveyOverlayView: View {
         }
     }
 
-    private func topBar(survey: SurveySnapshot, isWide: Bool) -> some View {
+    private func topBar(survey: SurveySnapshot) -> some View {
         let items = makeReadoutItems(survey: survey)
-        let primaryItems = isWide ? items : items.filter { $0.id != "area" }
-        let areaItem = (!isWide && !primaryItems.isEmpty) ? items.first(where: { $0.id == "area" }) : nil
-        let displayPrimary = primaryItems.isEmpty ? items : primaryItems
 
         return GlassEffectContainer(spacing: 8) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    GlassPill(horizontalPadding: 12, minHeight: 40) {
-                        if displayPrimary.isEmpty {
-                            Text("AR Ruler & Survey")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(WT.ink)
-                                .lineLimit(1)
-                        } else {
-                            ViewThatFits(in: .horizontal) {
-                                readoutStrip(displayPrimary)
-                                ScrollView(.horizontal) {
-                                    readoutStrip(displayPrimary)
-                                        .padding(.trailing, 12)
-                                }
-                                .scrollIndicators(.hidden)
-                                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                                .mask(EdgeFadeMask(leading: 0, trailing: 16))
-                            }
+            HStack(spacing: 8) {
+                Group {
+                    if items.isEmpty {
+                        Text("Ruler")
+                            .font(.subheadline.weight(.semibold))
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            readoutStrip(items)
+                            // Too long for one line: keep the newest measurement and the area.
+                            readoutStrip(items.filter { $0.id == "last" || $0.id == "area" })
+                            readoutStrip(Array(items.suffix(1)))
                         }
                     }
-
-                    Spacer(minLength: 0)
-
-                    GlassIconButton(
-                        symbol: "xmark",
-                        label: "Close survey",
-                        id: "survey.close",
-                        size: 40,
-                        iconSize: 15,
-                        weight: .semibold
-                    ) {
-                        WT.hapticLight()
-                        onClose()
-                    }
-                    .fixedSize()
                 }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+                .frame(minHeight: WT.hitMin)
+                .glassEffect(WT.chromeGlass, in: .capsule)
 
-                if let areaItem {
-                    GlassPill(horizontalPadding: 10, minHeight: 28) {
-                        readoutStrip([areaItem])
-                    }
-                }
+                Spacer(minLength: 0)
+
+                GlassCircleButton(symbol: "xmark", label: "Close ruler", id: "survey.close", action: onClose)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.top, 8)
     }
 
     private func readoutStrip(_ items: [ReadoutItem]) -> some View {
-        HStack(spacing: 6) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if index > 0 {
-                    Text("·")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(WT.inkTertiary)
-                }
-                HStack(spacing: 3.5) {
+        HStack(spacing: 14) {
+            ForEach(items) { item in
+                HStack(spacing: 5) {
                     Text(item.label)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
+                        .foregroundStyle(.secondary)
                     Text(item.value)
-                        .font(WT.label(11.5, weight: .semibold))
-                        .foregroundStyle(WT.ink)
+                        .fontWeight(.semibold)
+                        .monospacedDigit()
                 }
-                .lineLimit(1)
+                .accessibilityElement(children: .combine)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .font(.subheadline)
+        .lineLimit(1)
+        .fixedSize()
     }
 
     private func makeReadoutItems(survey: SurveySnapshot) -> [ReadoutItem] {
         var out: [ReadoutItem] = []
         let imperial = useImperial
         if let h = survey.cameraHeightM, h.isFinite {
-            out.append(ReadoutItem(id: "cam", label: "Cam", value: Formatters.distance(h, imperial: imperial)))
+            out.append(ReadoutItem(id: "cam", label: "Height", value: Formatters.distance(h, imperial: imperial)))
         }
         if let last = survey.lastSegmentM, last.isFinite {
             out.append(ReadoutItem(id: "last", label: "Last", value: Formatters.distance(last, imperial: imperial)))
@@ -2156,249 +1740,127 @@ struct SurveyOverlayView: View {
         let isEmpty = survey.points.isEmpty
 
         return GlassEffectContainer(spacing: 8) {
-            VStack(spacing: 6) {
+            VStack(spacing: 10) {
                 if !isEmpty, store.appendTarget == nil, let last = store.lastRecording {
-                    attachTogglePill(for: last)
+                    attachButton(for: last)
                 }
                 if isWide {
-                    HStack(spacing: 6) {
-                        kindMenu
-                        setFloorButton(hasFloor: survey.floorY != nil)
-                        unitsButton(useImperial: useImperial)
-                        undoButton(isEmpty: isEmpty)
-                        if !isEmpty {
-                            clearButton
-                        }
-                        addPointButton
-                        saveButton(isEmpty: isEmpty)
+                    HStack(spacing: 8) {
+                        options(survey: survey, isEmpty: isEmpty)
+                        Spacer(minLength: 8)
+                        actions(isEmpty: isEmpty)
                     }
                 } else {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            kindMenu
-                            setFloorButton(hasFloor: survey.floorY != nil)
-                            unitsButton(useImperial: useImperial)
-                            if !isEmpty {
-                                clearButton
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            undoButton(isEmpty: isEmpty)
-                            addPointButton
-                            saveButton(isEmpty: isEmpty)
-                        }
-                    }
+                    HStack(spacing: 8) { options(survey: survey, isEmpty: isEmpty) }
+                    HStack(spacing: 10) { actions(isEmpty: isEmpty) }
                 }
             }
         }
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isEmpty)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.bottom, 12)
     }
 
-    private var kindMenu: some View {
-        Menu {
-            ForEach(SurveyPoint.Kind.allCases, id: \.self) { kind in
-                Button {
-                    selectedKind = kind
-                    WT.hapticSelect()
-                } label: {
-                    if kind == selectedKind {
-                        Label(kind.label, systemImage: "checkmark")
-                    } else {
-                        Text(kind.label)
-                    }
-                }
-            }
-        } label: {
-            GlassPill(interactive: true, horizontalPadding: 11, minHeight: 40) {
-                HStack(spacing: 5) {
-                    Text(selectedKind.label)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(WT.inkSecondary)
-                }
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .menuIndicator(.hidden)
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .tint(WT.ink)
-        .accessibilityLabel("Point kind")
-        .accessibilityValue(selectedKind.label)
-        .accessibilityIdentifier("survey.kind")
-    }
-
-    private func setFloorButton(hasFloor: Bool) -> some View {
-        Button {
+    @ViewBuilder
+    private func options(survey: SurveySnapshot, isEmpty: Bool) -> some View {
+        kindMenu
+        GlassTextButton(title: survey.floorY == nil ? "Set floor" : "Floor set", id: "survey.set_floor") {
             WT.hapticLight()
             store.backend?.setSurveyFloorFromReticle()
-        } label: {
-            GlassPill(interactive: true, horizontalPadding: 11, minHeight: 40) {
-                HStack(spacing: 5) {
-                    if hasFloor {
-                        Circle()
-                            .fill(WT.ok)
-                            .frame(width: 5.5, height: 5.5)
-                    }
-                    Text("Floor")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle())
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel(hasFloor ? "Set floor, floor set" : "Set floor from reticle")
-        .accessibilityIdentifier("survey.set_floor")
-    }
-
-    private func unitsButton(useImperial: Bool) -> some View {
-        Button {
+        .accessibilityHint("Uses the surface under the crosshair")
+        GlassTextButton(title: useImperial ? "Feet" : "Meters", id: "survey.units") {
             WT.hapticSelect()
-            self.useImperial.toggle()
-            store.survey.useImperial = self.useImperial
-        } label: {
-            GlassPill(interactive: true, horizontalPadding: 10, minHeight: 40) {
-                HStack(spacing: 3) {
-                    Text("m")
-                        .font(WT.mono(12.5, weight: useImperial ? .regular : .semibold))
-                        .foregroundStyle(useImperial ? WT.inkTertiary : WT.ink)
-                    Text("/")
-                        .font(WT.mono(12, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                    Text("ft")
-                        .font(WT.mono(12.5, weight: useImperial ? .semibold : .regular))
-                        .foregroundStyle(useImperial ? WT.ink : WT.inkTertiary)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
+            useImperial.toggle()
+            store.survey.useImperial = useImperial
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel("Measurement units")
-        .accessibilityValue(useImperial ? "Feet and inches" : "Metres")
-        .accessibilityIdentifier("survey.units")
+        .accessibilityHint("Changes units")
+        if !isEmpty {
+            GlassCircleButton(symbol: "trash", label: "Delete all points", id: "survey.clear") {
+                WT.hapticLight()
+                store.backend?.clearSurveyPoints()
+            }
+        }
     }
 
-    private func undoButton(isEmpty: Bool) -> some View {
-        GlassIconButton(
-            symbol: "arrow.uturn.backward",
-            label: "Undo last survey point",
-            id: "survey.undo",
-            size: 44,
-            iconSize: 16
-        ) {
+    @ViewBuilder
+    private func actions(isEmpty: Bool) -> some View {
+        GlassCircleButton(symbol: "arrow.uturn.backward", label: "Undo", id: "survey.undo", size: 50) {
             WT.hapticLight()
             store.backend?.removeLastSurveyPoint()
         }
         .disabled(isEmpty)
-        .opacity(isEmpty ? 0.42 : 1.0)
-    }
 
-    private var clearButton: some View {
-        GlassIconButton(
-            symbol: "trash",
-            label: "Clear survey points",
-            id: "survey.clear",
-            size: 40,
-            iconSize: 15,
-            tintColor: WT.tally
-        ) {
-            WT.hapticLight()
-            store.backend?.clearSurveyPoints()
-        }
-    }
-
-    private var addPointButton: some View {
         Button {
             WT.hapticMedium()
             store.backend?.addSurveyPoint(kind: selectedKind, label: nil)
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .bold))
-                Text("Add Point")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(WT.base)
-            .padding(.horizontal, 18)
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .background(WT.ink, in: Capsule())
-            .contentShape(Rectangle())
+            Label("Add Point", systemImage: "plus")
+                .lineLimit(1)
         }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel("Add \(selectedKind.label) survey point")
+        .witnessProminent()
+        .accessibilityLabel("Add \(selectedKind.label) point")
         .accessibilityIdentifier("survey.add_point")
+
+        Button("Save") {
+            guard let backend = store.backend else { return }
+            WT.hapticLight()
+            backend.saveSurvey(attachTo: resolvedAttachTarget)
+        }
+        .buttonStyle(.glass)
+        .controlSize(.large)
+        .disabled(isEmpty)
+        .accessibilityIdentifier("survey.save")
     }
 
-    private func attachTogglePill(for last: RecordingBundle) -> some View {
+    private var kindMenu: some View {
+        Menu {
+            Picker("Point type", selection: $selectedKind) {
+                ForEach(SurveyPoint.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(selectedKind.label)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 15)
+            .frame(minHeight: WT.hitMin)
+            .contentShape(Capsule())
+            .glassEffect(WT.interactiveGlass, in: .capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Point type")
+        .accessibilityValue(selectedKind.label)
+        .accessibilityIdentifier("survey.kind")
+    }
+
+    private func attachButton(for last: RecordingBundle) -> some View {
         Button {
             attachToLast.toggle()
             WT.hapticSelect()
         } label: {
-            GlassPill(interactive: true, horizontalPadding: 12, minHeight: 34) {
-                HStack(spacing: 6) {
-                    Image(systemName: attachToLast ? "checkmark.circle.fill" : "paperclip")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(attachToLast ? WT.ink : WT.inkSecondary)
-                    Text(attachToLast ? "Attach: \(last.name)" : "Attach to last take")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(attachToLast ? WT.ink : WT.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .frame(maxWidth: 260)
+            HStack(spacing: 8) {
+                Image(systemName: attachToLast ? "checkmark.circle.fill" : "circle")
+                Text("Add to \(last.displayTitle(for: store.setupMode))")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 15)
             .frame(minHeight: WT.hitMin)
-            .contentShape(Rectangle())
+            .contentShape(Capsule())
         }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel("Attach survey to last take, \(last.name)")
-        .accessibilityValue(attachToLast ? "On" : "Off")
+        .buttonStyle(.plain)
+        .glassEffect(WT.interactiveGlass, in: .capsule)
         .accessibilityAddTraits(attachToLast ? .isSelected : [])
         .accessibilityIdentifier("survey.attach_last")
-    }
-
-    private func saveButton(isEmpty: Bool) -> some View {
-        Button {
-            guard let backend = store.backend else {
-                WT.hapticNotify(.error)
-                store.showToast("Couldn't save survey")
-                return
-            }
-            WT.hapticLight()
-            backend.saveSurvey(attachTo: resolvedAttachTarget)
-        } label: {
-            GlassPill(interactive: !isEmpty, horizontalPadding: 15, minHeight: 44) {
-                Text("Save")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .disabled(isEmpty)
-        .opacity(isEmpty ? 0.42 : 1.0)
-        .accessibilityLabel("Save survey")
-        .accessibilityIdentifier("survey.save")
     }
 }
 
@@ -2490,16 +1952,5 @@ private enum OverlayDraw {
         if d > 180.0 { d -= 360.0 }
         if d < -180.0 { d += 360.0 }
         return d
-    }
-
-    static func compactCount(_ count: Int) -> String {
-        let v = max(0, count)
-        if v >= 999_950 {
-            return String(format: "%.1fM", Double(v) / 1_000_000.0)
-        }
-        if v >= 1_000 {
-            return String(format: "%.1fk", Double(v) / 1_000.0)
-        }
-        return "\(v)"
     }
 }

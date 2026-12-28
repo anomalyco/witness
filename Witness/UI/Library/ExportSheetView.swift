@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Export, organised by where the recording is going. Every row works for this recording: anything
+/// it cannot make is left out instead of greyed out.
 struct ExportSheetView: View {
     let store: WitnessStore
     let router: WitnessRouter
@@ -8,991 +10,618 @@ struct ExportSheetView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var options = ExportOptions()
-    @State private var showColmapOptions = false
-    @State private var presentedModal: PresentedModal?
-    @State private var pendingShareURL: URL?
-    @State private var localToast: String?
+    @State private var availability: ExportAvailability?
+    /// Off every time the sheet opens, so a location is only ever shared on purpose.
+    @State private var includeLocation = false
+    @State private var shareItem: ShareItem?
+    @State private var runToken = 0
 
-    @State private var didAppear = false
-    @State private var exportRunToken = 0
-    @State private var handledSuccessToken = -1
-    @State private var handledErrorToken = -1
-    @State private var lastHandledURL: URL?
-    @State private var lastHandledSavedToPhotos = false
-    @State private var lastHandledError: String?
-    @State private var lastHandledProgress: ExportProgress?
-    @State private var copyRunToken: Int?
-
-    /// Tracks which bundle (and whether it is an SSD copy) owns the global `store.exportProgress`
-    /// across sheet close/reopen, since `ExportProgress` does not yet carry `bundleID`/`isStorageCopy`.
-    private struct ActiveExportJob: Equatable {
+    /// Which recording owns the app-wide `store.exportProgress`, kept while the sheet is closed.
+    private struct ActiveJob: Equatable {
         let bundleID: String
-        let bundleName: String
-        let isStorageCopy: Bool
+        let title: String
+        let driveName: String?
     }
 
-    @MainActor private static var activeJob: ActiveExportJob?
+    @MainActor private static var activeJob: ActiveJob?
 
-    private static let packageFormats: [ExportFormat] = [.witnessBundle, .vfxPackZip]
-    private static let photosFormats: [ExportFormat] = [.photosRec709, .photosAgX, .photosHDR]
-    private static let meshFormats: [ExportFormat] = [.meshUSDZ, .meshGLB, .meshPLY, .meshOBJ, .colmap3DGS]
-    private static let lightingFormats: [ExportFormat] = [.hdriEXR, .hdriHDR]
-    private static let audioFormats: [ExportFormat] = [.audioStems]
-
-    private enum PresentedModal: Identifiable {
-        case share(URL)
-        case offload
-
-        var id: String {
-            switch self {
-            case .share(let url): "share_\(url.absoluteString)"
-            case .offload: "offload"
-            }
-        }
+    private struct ShareItem: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
     }
 
-    private struct FormatAvailability {
-        let isAvailable: Bool
-        let reason: String?
-
-        static let available = FormatAvailability(isAvailable: true, reason: nil)
-        static func unavailable(_ reason: String) -> FormatAvailability {
-            FormatAvailability(isAvailable: false, reason: reason)
-        }
+    /// The token makes two identical results in a row count as two events.
+    private struct ProgressEvent: Equatable {
+        let token: Int
+        let progress: ExportProgress?
     }
 
-    private var bundleTitle: String {
-        if let code = bundle.slateCode, !code.isEmpty {
-            return code
-        }
-        return bundle.name
+    private struct FormatGroup: Identifiable {
+        let title: String
+        let formats: [ExportFormat]
+        var id: String { title }
     }
 
-    private var isExportRunning: Bool {
-        guard let progress = store.exportProgress else { return false }
-        return !progress.isDone && progress.errorMessage == nil
-    }
-
-    private var isProgressForThisBundle: Bool {
-        guard store.exportProgress != nil else { return false }
-        return Self.activeJob?.bundleID == bundle.id
-    }
-
-    private var isCurrentJobStorageCopy: Bool {
-        if let job = Self.activeJob {
-            return job.isStorageCopy
-        }
-        return copyRunToken != nil && copyRunToken == exportRunToken
-    }
-
-    private var visibleProgress: ExportProgress? {
-        guard let progress = store.exportProgress else { return nil }
-        if isProgressForThisBundle { return progress }
-        // Show another bundle's job only while it is still running so the user knows why rows are busy.
-        return (!progress.isDone && progress.errorMessage == nil) ? progress : nil
-    }
-
-    private var externalTargets: [StorageTarget] {
-        store.storageTargets.filter {
-            $0.kind != .internalDisk && $0.isConnected && ($0.kind != .avExternal || $0.url != nil)
-        }
-    }
-
-    private var maxFramesBinding: Binding<Double> {
-        Binding(
-            get: { Double(options.colmapMaxFrames) },
-            set: { options.colmapMaxFrames = min(max(Int($0.rounded()), 20), 400) }
-        )
-    }
-
-    private var offloadSubtitle: String {
-        if store.offload.isRunning, !store.offload.urlString.isEmpty {
-            return store.offload.urlString
-        }
-        return "Browser download over local Wi-Fi"
-    }
+    private enum Anchor: Hashable { case progress, more }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Export",
-                subtitle: "\(bundleTitle) · \(Formatters.bytes(bundle.sizeBytes))",
-                onClose: {
-                    clearFinishedExportProgress()
-                    onClose()
-                },
-                closeID: "export.close"
-            )
-
-            GeometryReader { geo in
-                let twoColumn = geo.size.width >= 680
-                ScrollViewReader { scrollProxy in
-                    ScrollView(.vertical) {
-                        VStack(spacing: 18) {
-                            Color.clear
-                                .frame(height: 0)
-                                .id("export.top")
-
-                            if let progress = visibleProgress {
-                                progressSection(progress)
-                                    .transition(.opacity)
-                            }
-
-                            if twoColumn {
-                                HStack(alignment: .top, spacing: 16) {
-                                    VStack(spacing: 18) {
-                                        formatSection(title: "Package", formats: Self.packageFormats)
-                                        formatSection(title: "Video to Photos", formats: Self.photosFormats)
-                                        formatSection(title: "Lighting", formats: Self.lightingFormats)
-                                        formatSection(title: "Audio", formats: Self.audioFormats)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .top)
-
-                                    VStack(spacing: 18) {
-                                        formatSection(title: "3D & Photogrammetry", formats: Self.meshFormats)
-                                        optionsSection
-                                        if !externalTargets.isEmpty {
-                                            externalStorageSection
-                                        }
-                                        offloadSection
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .top)
-                                }
-                            } else {
-                                formatSection(title: "Package", formats: Self.packageFormats)
-                                formatSection(title: "Video to Photos", formats: Self.photosFormats)
-                                formatSection(title: "3D & Photogrammetry", formats: Self.meshFormats)
-                                formatSection(title: "Lighting", formats: Self.lightingFormats)
-                                formatSection(title: "Audio", formats: Self.audioFormats)
-                                optionsSection
-                                if !externalTargets.isEmpty {
-                                    externalStorageSection
-                                }
-                                offloadSection
-                            }
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    if let progress = visibleProgress {
+                        progressSection(progress)
+                    }
+                    if let availability {
+                        topSection(availability)
+                        quickSection(availability)
+                        if availability.hasLocationData {
+                            locationSection
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 2)
-                        .padding(.bottom, 28)
-                        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: visibleProgress != nil)
+                        moreSection(availability)
+                    } else {
+                        loadingSection
                     }
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                    .scrollEdgeEffectStyle(.soft, for: .vertical)
-                    .onChange(of: store.exportProgress) { old, new in
-                        handleProgressChange(old: old, new: new, scrollProxy: scrollProxy)
+                }
+                .listStyle(.insetGrouped)
+                .witnessSheetForm()
+                .animation(WT.motion(WT.spring, reduce: reduceMotion), value: visibleProgress != nil)
+                .animation(WT.motion(WT.spring, reduce: reduceMotion), value: router.exportExpanded)
+                .onChange(of: runToken) { _, _ in
+                    withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
+                        proxy.scrollTo(Anchor.progress, anchor: .top)
                     }
+                }
+                .task(id: bundle) {
+                    let isFirstLoad = availability == nil
+                    let loaded = await store.backend?.exportAvailability(for: bundle) ?? ExportAvailability()
+                    guard !Task.isCancelled else { return }
+                    availability = loaded
+                    guard isFirstLoad, router.exportExpanded else { return }
+                    // Opened straight to More: wait one layout pass, then bring it into view.
+                    try? await Task.sleep(for: .milliseconds(80))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(Anchor.more, anchor: .top)
+                }
+            }
+            .navigationTitle("Export")
+            .navigationSubtitle(subtitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark", action: onClose)
+                        .labelStyle(.iconOnly)
+                        .accessibilityIdentifier("export.close")
                 }
             }
         }
-        .background(WT.sheet.ignoresSafeArea())
-        .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .overlay(alignment: .bottom) {
-            if let message = localToast {
-                TimedToastView(message: message) {
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        localToast = nil
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .sheet(item: $presentedModal, onDismiss: { handleModalDismissed() }) { modal in
-            switch modal {
-            case .share(let url):
-                ShareSheet(items: [url]) {
-                    if case .share = presentedModal {
-                        presentedModal = nil
-                    }
-                }
+        .overlay(alignment: .bottom) { toast }
+        .sheet(item: $shareItem) { item in
+            ShareSheet(items: [item.url]) { shareItem = nil }
                 .presentationDetents([.medium, .large])
                 .preferredColorScheme(.dark)
-            case .offload:
-                OffloadSheetView(store: store, selectedBundle: bundle) {
-                    presentedModal = nil
-                }
-                .presentationBackground(WT.sheet)
-                .presentationDragIndicator(.visible)
-                .preferredColorScheme(.dark)
-            }
         }
         .onAppear {
-            if store.exportProgress == nil {
-                Self.activeJob = nil
-            }
-            if !didAppear {
-                didAppear = true
-                if let existing = store.exportProgress {
-                    if let err = existing.errorMessage {
-                        handledErrorToken = exportRunToken
-                        lastHandledError = err
-                        lastHandledProgress = existing
-                    } else if existing.isDone {
-                        handledSuccessToken = exportRunToken
-                        lastHandledURL = existing.outputURL
-                        lastHandledSavedToPhotos = existing.savedToPhotos
-                        lastHandledProgress = existing
-                    }
-                }
-            }
+            if store.exportProgress == nil { Self.activeJob = nil }
             store.backend?.refreshStorageTargets()
         }
         .onDisappear {
-            clearFinishedExportProgress()
+            if let progress = store.exportProgress, isFinished(progress) { clearProgress() }
+        }
+        .onChange(of: ProgressEvent(token: runToken, progress: store.exportProgress)) { _, event in
+            handle(event.progress)
         }
     }
 
-    private func clearFinishedExportProgress() {
-        if let progress = store.exportProgress, progress.isDone || progress.errorMessage != nil {
-            store.exportProgress = nil
-            Self.activeJob = nil
-        } else if store.exportProgress == nil {
-            Self.activeJob = nil
-        }
-    }
+    private var displayTitle: String { bundle.displayTitle(for: store.setupMode) }
+    private var subtitle: String { "\(displayTitle) · \(Formatters.bytes(bundle.sizeBytes))" }
 
-    // MARK: - Live Progress Section
-
-    private func progressSection(_ p: ExportProgress) -> some View {
-        let clamped = p.fraction.isFinite ? min(max(p.fraction, 0), 1) : 0
-        let errorText = p.errorMessage.map { $0.isEmpty ? "Export failed." : $0 }
-        let belongsHere = isProgressForThisBundle
-        let isStorageCopy = isCurrentJobStorageCopy
-        let heading: String = {
-            if belongsHere {
-                return isStorageCopy ? "Copy to External Drive" : p.format.label
-            }
-            let otherName = Self.activeJob?.bundleName ?? "Another bundle"
-            return "\(isStorageCopy ? "Copying" : p.format.label) · \(otherName)"
-        }()
-
-        return WitnessSection {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(heading)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                        if !p.label.isEmpty, p.label != errorText {
-                            Text(p.label)
-                                .font(.system(size: 12.5).monospacedDigit())
-                                .foregroundStyle(WT.inkSecondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Text(WT.percentString(p.fraction))
-                        .font(WT.mono(14, weight: .semibold))
-                        .foregroundStyle(errorText != nil ? WT.inkTertiary : WT.ink)
-                        .accessibilityIdentifier("export.progress.percent")
-                }
-
-                ProgressView(value: clamped)
-                    .progressViewStyle(.linear)
-                    .tint(WT.ink)
-                    .accessibilityLabel("\(p.format.label) progress")
-                    .accessibilityValue(WT.percentString(p.fraction))
-                    .accessibilityIdentifier("export.progress.bar")
-
-                if let err = errorText {
-                    HStack(alignment: .center, spacing: 10) {
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(WT.tally)
-                                .padding(.top, 1.5)
-                            Text(err)
-                                .font(.system(size: 13))
-                                .foregroundStyle(WT.tally)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("export.progress.error")
-
-                        dismissProgressButton
-                    }
-                } else if !p.isDone {
-                    Button {
-                        WT.hapticLight()
-                        Self.activeJob = nil
-                        store.backend?.cancelExport()
-                    } label: {
-                        Text("Cancel")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(WT.ink)
-                            .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                            .background(WT.elevated, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WitnessPressStyle(pressedScale: 0.98))
-                    .accessibilityLabel("Cancel export")
-                    .accessibilityIdentifier("export.cancel")
-                } else if belongsHere && p.savedToPhotos {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            statusCheckLabel("Saved to Photos")
-                            Spacer(minLength: 8)
-                            dismissProgressButton
-                        }
-                        if let url = p.outputURL, !isStorageCopy {
-                            HStack {
-                                Spacer()
-                                shareAgainButton(url: url)
-                            }
-                        }
-                    }
-                } else if belongsHere && isStorageCopy {
-                    HStack(spacing: 10) {
-                        statusCheckLabel("Copied to drive")
-                        Spacer(minLength: 8)
-                        dismissProgressButton
-                    }
-                } else if belongsHere, let url = p.outputURL {
-                    HStack(spacing: 10) {
-                        statusCheckLabel("Ready to share")
-                        Spacer(minLength: 8)
-                        shareAgainButton(url: url)
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        statusCheckLabel("Complete")
-                        Spacer(minLength: 8)
-                        dismissProgressButton
-                    }
+    @ViewBuilder
+    private var toast: some View {
+        if let message = store.statusToast, !message.isEmpty {
+            TimedToastView(message: message) {
+                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
+                    if store.statusToast == message { store.statusToast = nil }
                 }
             }
-            .padding(14)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("export.progress")
-    }
-
-    private func statusCheckLabel(_ text: String) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(WT.ok)
-            Text(text)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+            .transition(.opacity)
         }
     }
 
-    private var dismissProgressButton: some View {
-        Button {
-            WT.hapticLight()
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                store.exportProgress = nil
-                Self.activeJob = nil
-            }
-        } label: {
-            Text("Dismiss")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(WT.ink)
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-                .background(WT.elevated, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-                .frame(minHeight: WT.hitMin)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-        .accessibilityLabel("Dismiss export status")
-        .accessibilityIdentifier("export.dismiss")
-    }
+    // MARK: - Sections
 
-    private func shareAgainButton(url: URL) -> some View {
-        Button {
-            WT.hapticLight()
-            presentShare(url)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 12.5, weight: .semibold))
-                Text("Share Again")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(WT.base)
-            .padding(.horizontal, 14)
-            .frame(height: 34)
-            .background(WT.ink, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-            .frame(minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-        .accessibilityLabel("Share Again")
-        .accessibilityIdentifier("export.share_again")
-    }
-
-    // MARK: - Format Sections
-
-    private func formatSection(title: String, formats: [ExportFormat]) -> some View {
-        WitnessSection(title: title) {
-            VStack(spacing: 0) {
-                ForEach(Array(formats.enumerated()), id: \.element.id) { index, format in
-                    if index > 0 {
-                        WitnessDivider()
-                    }
-                    formatRow(format)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        }
-    }
-
-    private func formatRow(_ format: ExportFormat) -> some View {
-        let state = availability(for: format)
-        let isThisRunning = isExportRunning && isProgressForThisBundle && !isCurrentJobStorageCopy && store.exportProgress?.format == format
-        let isBlockedByOther = isExportRunning && !isThisRunning
-        let isDisabled = !state.isAvailable || isExportRunning
-        let detail = state.isAvailable ? subtitle(for: format) : (state.reason ?? "Unavailable")
-
-        let titleColor: Color = {
-            if !state.isAvailable { return WT.inkTertiary }
-            if isBlockedByOther { return WT.ink.opacity(0.45) }
-            return WT.ink
-        }()
-
-        let detailColor: Color = {
-            if !state.isAvailable { return WT.inkTertiary }
-            if isBlockedByOther { return WT.inkTertiary.opacity(0.75) }
-            return WT.inkSecondary
-        }()
-
-        return Button {
-            beginExport(format)
-        } label: {
+    private var loadingSection: some View {
+        Section {
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(format.label)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(titleColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.92)
-                    Text(detail)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(detailColor)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isThisRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(WT.ink)
-                        .frame(width: 20, height: 20)
-                } else if state.isAvailable {
-                    Image(systemName: isPhotosFormat(format) ? "arrow.down.to.line" : "arrow.up.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isBlockedByOther ? WT.inkTertiary.opacity(0.35) : WT.inkTertiary)
-                        .frame(width: 20, height: 20)
-                }
+                ProgressView()
+                Text("Checking this recording…")
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(minHeight: 54)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(ExportRowPressStyle())
-        .disabled(isDisabled)
-        .accessibilityIdentifier("export.format.\(format.rawValue)")
-        .accessibilityLabel(format.label)
-        .accessibilityValue(
-            state.isAvailable
-                ? (isThisRunning ? "Exporting" : detail)
-                : "Unavailable, \(detail)"
-        )
-        .accessibilityHint(
-            isDisabled
-                ? ""
-                : (isPhotosFormat(format) ? "Exports and saves to Photos" : "Exports and opens the share sheet")
-        )
-    }
-
-    // MARK: - Export Options
-
-    private var optionsSection: some View {
-        WitnessSection(title: "Export Options") {
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Text("PLY Encoding")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    WitnessSegmentedBar(
-                        items: [false, true],
-                        selection: $options.plyASCII,
-                        label: { $0 ? "ASCII" : "Binary" },
-                        idPrefix: "export.ply",
-                        compact: true
-                    )
-                    .frame(width: 148)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .frame(minHeight: 50)
-
-                WitnessDivider()
-
-                Button {
-                    WT.hapticSelect()
-                    withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                        showColmapOptions.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Text("COLMAP / 3DGS Options")
-                            .font(.system(size: 15))
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                        Spacer(minLength: 6)
-                        if !showColmapOptions {
-                            Text("\(options.colmapMaxFrames) max")
-                                .font(.system(size: 13).monospacedDigit())
-                                .foregroundStyle(WT.inkTertiary)
-                                .lineLimit(1)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(WT.inkTertiary)
-                            .rotationEffect(.degrees(showColmapOptions ? 90 : 0))
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: WT.rowHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(ExportRowPressStyle())
-                .accessibilityLabel("COLMAP / 3DGS Options")
-                .accessibilityValue(showColmapOptions ? "Expanded" : "Collapsed")
-                .accessibilityIdentifier("export.colmap.disclosure")
-
-                if showColmapOptions {
-                    VStack(spacing: 0) {
-                        WitnessDivider()
-                        WitnessSliderRow(
-                            title: "Min Spacing",
-                            valueText: String(format: "%.2f m", options.colmapMinSpacingM),
-                            value: $options.colmapMinSpacingM,
-                            range: 0.05...1.0,
-                            step: 0.05,
-                            accessibilityID: "export.colmap.min_spacing"
-                        )
-
-                        WitnessDivider()
-                        WitnessSliderRow(
-                            title: "Min Angle",
-                            valueText: "\(Int(options.colmapMinAngleDeg.rounded()))°",
-                            value: $options.colmapMinAngleDeg,
-                            range: 5...45,
-                            step: 1,
-                            accessibilityID: "export.colmap.min_angle"
-                        )
-
-                        WitnessDivider()
-                        WitnessSliderRow(
-                            title: "Max Frames",
-                            valueText: "\(options.colmapMaxFrames)",
-                            value: maxFramesBinding,
-                            range: 20...400,
-                            step: 10,
-                            accessibilityID: "export.colmap.max_frames"
-                        )
-
-                        WitnessDivider()
-                        WitnessSliderRow(
-                            title: "Sharpness Cutoff",
-                            valueText: WT.percentString(options.colmapSharpnessPercentile),
-                            value: $options.colmapSharpnessPercentile,
-                            range: 0.1...0.9,
-                            step: 0.05,
-                            accessibilityID: "export.colmap.sharpness"
-                        )
-
-                        WitnessDivider()
-                        Toggle(isOn: $options.includeDepthInColmap) {
-                            Text("Include Depth")
-                                .font(.system(size: 15))
-                        }
-                        .toggleStyle(.witness)
-                        .padding(.horizontal, 14)
-                        .accessibilityIdentifier("export.colmap.include_depth")
-                    }
-                    .transition(.opacity)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
+            .frame(minHeight: WT.hitMin)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("export.loading")
         }
     }
 
-    // MARK: - Copy to USB-C SSD
-
-    private var externalStorageSection: some View {
-        WitnessSection(title: "Copy to USB-C SSD") {
-            VStack(spacing: 0) {
-                ForEach(Array(externalTargets.enumerated()), id: \.element.id) { index, target in
-                    if index > 0 {
-                        WitnessDivider()
-                    }
-                    externalStorageRow(target)
-                }
+    private func topSection(_ availability: ExportAvailability) -> some View {
+        Section("Export for") {
+            ForEach(availability.topPicks(for: store.setupMode, isScan: bundle.isScan)) { format in
+                formatRow(format, availability)
             }
-            .clipShape(RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
         }
     }
 
-    private func externalStorageRow(_ target: StorageTarget) -> some View {
-        let insufficient = target.totalBytes > 0 && target.freeBytes < bundle.sizeBytes
-        let canCopy = !isExportRunning && !insufficient
-        let detail = storageSubtitle(for: target, insufficient: insufficient)
-        let hasWarning = insufficient || !target.warnings.isEmpty
-
-        return HStack(spacing: 12) {
-            Image(systemName: "externaldrive")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
-                .frame(width: 22)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(target.name)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                Text(detail)
-                    .font(.system(size: 12.5).monospacedDigit())
-                    .foregroundStyle(hasWarning ? WT.caution : WT.inkSecondary)
-                    .lineLimit(2)
+    private func quickSection(_ availability: ExportAvailability) -> some View {
+        Section {
+            if availability.allows(.photosRec709) {
+                formatRow(.photosRec709, availability)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                copyToStorage(target)
-            } label: {
-                Text("Copy")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(canCopy ? WT.base : WT.inkTertiary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
-                    .background(
-                        canCopy ? WT.ink : WT.elevated,
-                        in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                    )
-                    .frame(minWidth: 64, minHeight: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle(pressedScale: 0.96))
-            .disabled(!canCopy)
-            .accessibilityLabel("Copy to \(target.name)")
-            .accessibilityValue(detail)
-            .accessibilityIdentifier("export.copy.\(target.id)")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .frame(minHeight: 54)
-    }
-
-    private func storageSubtitle(for target: StorageTarget, insufficient: Bool) -> String {
-        let free = "\(Formatters.bytes(target.freeBytes)) free"
-        if insufficient {
-            return "\(free) · Not enough space"
-        }
-        var parts = [free]
-        if let mbps = target.measuredWriteMBps, mbps.isFinite, mbps > 0 {
-            parts.append("\(Int(mbps.rounded())) MB/s")
-        }
-        if let warning = target.warnings.first, !warning.isEmpty {
-            parts.append(warning)
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    // MARK: - Wi-Fi Offload
-
-    private var offloadSection: some View {
-        WitnessSection(title: "Network") {
             Button {
                 WT.hapticLight()
-                presentedModal = .offload
+                router.openOffload(bundle)
+            } label: {
+                ExportRowLabel(
+                    badge: .symbol("laptopcomputer.and.iphone"),
+                    title: "Send to Mac",
+                    subtitle: "Over the same Wi-Fi",
+                    trailing: .symbol("chevron.right")
+                )
+            }
+            .accessibilityIdentifier("export.offload")
+
+            ForEach(drives) { drive in
+                driveRow(drive, isOnly: drives.count == 1)
+            }
+        }
+    }
+
+    private var locationSection: some View {
+        Section {
+            Toggle("Include Location", isOn: $includeLocation)
+                .witnessSwitch()
+                .disabled(isRunning)
+                .accessibilityIdentifier("export.include_location")
+        } footer: {
+            Text("Adds where this was filmed. Send to Mac and Copy to Drive always keep it.")
+        }
+    }
+
+    @ViewBuilder
+    private func moreSection(_ availability: ExportAvailability) -> some View {
+        Section {
+            Button {
+                WT.hapticSelect()
+                router.exportExpanded.toggle()
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
-                        .frame(width: 22)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Wi-Fi Offload")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                        Text(offloadSubtitle)
-                            .font(.system(size: 12.5).monospacedDigit())
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if store.offload.isRunning {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(WT.ok)
-                                .frame(width: 6, height: 6)
-                            Text("Live")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(WT.inkSecondary)
-                        }
-                    }
-
+                    Text("More Apps & Formats")
+                        .foregroundStyle(Color.primary)
+                    Spacer(minLength: 8)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(WT.inkTertiary)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                        .rotationEffect(.degrees(router.exportExpanded ? 90 : 0))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .frame(minHeight: 54)
+                .frame(minHeight: WT.hitMin)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(ExportRowPressStyle())
-            .clipShape(RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-            .accessibilityIdentifier("export.offload")
-            .accessibilityLabel("Wi-Fi Offload")
-            .accessibilityValue(store.offload.isRunning ? "Server running" : "Browser download over local Wi-Fi")
+            .id(Anchor.more)
+            .accessibilityValue(router.exportExpanded ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("export.more")
         }
-    }
 
-    // MARK: - Availability & Actions
+        if router.exportExpanded {
+            ForEach(moreGroups(availability)) { group in
+                Section(group.title) {
+                    ForEach(group.formats) { format in
+                        formatRow(format, availability)
+                    }
+                }
+            }
 
-    private func availability(for format: ExportFormat) -> FormatAvailability {
-        switch format {
-        case .witnessBundle:
-            return .available
-        case .vfxPackZip:
-            return (bundle.hasVideo && bundle.primaryVideoURL != nil)
-                ? .available
-                : .unavailable("Requires video in bundle")
-        case .photosRec709, .photosAgX:
-            return bundle.hasVideo
-                ? .available
-                : .unavailable("No video")
-        case .photosHDR:
-            guard bundle.hasVideo else { return .unavailable("No video") }
-            return bundle.primaryColorSpace == .hlgBT2020
-                ? .available
-                : .unavailable("Requires HDR/HLG take")
-        case .meshUSDZ:
-            return (bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan)
-                ? .available
-                : .unavailable("No 3D scan in bundle")
-        case .meshGLB, .meshPLY, .meshOBJ:
-            return bundle.hasMesh
-                ? .available
-                : .unavailable("No 3D mesh in bundle")
-        case .colmap3DGS:
-            return (bundle.hasMesh || bundle.hasVideo)
-                ? .available
-                : .unavailable("No video or 3D mesh in bundle")
-        case .hdriEXR:
-            return hasNonEmptyBundleFile(["hdri/env.exr", "hdri/probe.exr"])
-                ? .available
-                : .unavailable(bundle.hasHDRI ? "No .exr HDRI in bundle" : "No HDRI in bundle")
-        case .hdriHDR:
-            return hasNonEmptyBundleFile(["hdri/env.hdr", "hdri/probe.hdr"])
-                ? .available
-                : .unavailable(bundle.hasHDRI ? "No .hdr HDRI in bundle" : "No HDRI in bundle")
-        case .audioStems:
-            return (bundle.hasVideo || bundle.hasRoomTone || bundle.hasIR || LibraryView.hasAudioStems(in: bundle))
-                ? .available
-                : .unavailable("No audio in bundle")
-        }
-    }
-
-    private func hasNonEmptyBundleFile(_ relPaths: [String]) -> Bool {
-        let fm = FileManager.default
-        for rel in relPaths {
-            let url = bundle.url.appending(path: rel)
-            if let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
-               size > 0 {
-                return true
+            Section("Original") {
+                formatRow(.witnessBundle, availability)
+                Button {
+                    WT.hapticLight()
+                    router.openFiles(bundle)
+                } label: {
+                    ExportRowLabel(
+                        badge: .symbol("folder"),
+                        title: "Browse Files",
+                        subtitle: "Open or share a single file",
+                        trailing: .symbol("chevron.right")
+                    )
+                }
+                .accessibilityIdentifier("export.browse_files")
             }
         }
-        return false
     }
 
-    private func subtitle(for format: ExportFormat) -> String {
-        if format == .meshPLY && options.plyASCII {
-            return "ASCII with normals, RGB, confidence"
+    /// Everything else this recording can make, without repeating a row from the top.
+    private func moreGroups(_ availability: ExportAvailability) -> [FormatGroup] {
+        let shown = Set(availability.topPicks(for: store.setupMode, isScan: bundle.isScan))
+        let all: [FormatGroup] = [
+            FormatGroup(title: "Edit and grade", formats: [.resolveZip, .finalCutZip, .photosAgX, .photosHDR]),
+            FormatGroup(title: "3D", formats: [.openUSDZip, .nukeZip, .meshUSDZ, .meshGLB, .meshOBJ, .meshPLY, .colmap3DGS]),
+            FormatGroup(title: "On set", formats: [.setReportPDF, .setReportCSV, .floorPlanPDF, .floorPlanSVG, .liveLinkFaceCSV]),
+            FormatGroup(title: "Light and sound", formats: [.hdriEXR, .hdriHDR, .audioStems]),
+        ]
+        return all.compactMap { group in
+            let formats = group.formats.filter { availability.allows($0) && !shown.contains($0) }
+            return formats.isEmpty ? nil : FormatGroup(title: group.title, formats: formats)
         }
-        return format.subtitle
     }
 
-    private func isPhotosFormat(_ format: ExportFormat) -> Bool {
+    // MARK: - Rows
+
+    private func formatRow(_ format: ExportFormat, _ availability: ExportAvailability) -> some View {
+        let isActive = isRunning && isThisRecording && Self.activeJob?.driveName == nil
+            && store.exportProgress?.format == format
+        return Button {
+            begin(format)
+        } label: {
+            ExportRowLabel(
+                badge: format.exportBadge,
+                title: availability.title(for: format),
+                subtitle: contents(of: format, availability),
+                trailing: isActive ? .spinner : .symbol(format.savesToPhotos ? "arrow.down.to.line" : "arrow.up.right")
+            )
+        }
+        .disabled(isRunning)
+        .accessibilityHint(format.savesToPhotos ? "Saves to Photos" : "Opens the share sheet when it is ready")
+        .accessibilityIdentifier("export.format.\(format.rawValue)")
+    }
+
+    private func driveRow(_ drive: StorageTarget, isOnly: Bool) -> some View {
+        // A drive that does not report its size is still worth trying.
+        let isTooSmall = drive.totalBytes > 0 && drive.freeBytes < bundle.sizeBytes
+        let free = Formatters.bytes(drive.freeBytes)
+        let space = isTooSmall
+            ? "Needs \(Formatters.bytes(bundle.sizeBytes)) free. \(free) available."
+            : "\(free) free"
+        return Button {
+            copy(to: drive)
+        } label: {
+            ExportRowLabel(
+                badge: .symbol("externaldrive"),
+                title: isOnly ? "Copy to Drive" : "Copy to \(drive.name)",
+                subtitle: isOnly && !isTooSmall ? "\(drive.name) · \(space)" : space,
+                trailing: .symbol("arrow.down.to.line")
+            )
+        }
+        .disabled(isRunning || isTooSmall)
+        .accessibilityIdentifier("export.copy.\(drive.id)")
+    }
+
+    /// Connected drives with a folder to write to, except the one this recording is already on.
+    private var drives: [StorageTarget] {
+        store.storageTargets.filter { target in
+            guard target.kind != .internalDisk, target.isConnected, let root = target.url else { return false }
+            let rootPath = root.standardizedFileURL.path
+            return !bundle.url.standardizedFileURL.path.hasPrefix(rootPath + "/")
+        }
+    }
+
+    /// What is really inside. App packs name only the parts this recording has, then the camera data.
+    private func contents(of format: ExportFormat, _ availability: ExportAvailability) -> String {
+        if availability.floorPlan == .slice {
+            switch format {
+            case .floorPlanPDF: return "Outline cut from the 3D scan, with overall size"
+            case .floorPlanSVG: return "Editable outline for design apps"
+            default: break
+            }
+        }
+
+        let video = availability.hasVideo ? "video" : nil
+        let scan = availability.hasMesh ? "3D scan" : nil
+        let light = availability.hasEXR || availability.hasRadiance ? "lighting" : nil
+        let sound = availability.hasAudio ? "sound" : nil
+
+        let parts: [String?]
+        var ending = ""
         switch format {
-        case .photosRec709, .photosAgX, .photosHDR:
-            return true
-        case .witnessBundle, .vfxPackZip, .meshUSDZ, .meshGLB, .meshPLY, .meshOBJ, .colmap3DGS, .hdriEXR, .hdriHDR, .audioStems:
-            return false
+        case .blenderZip:
+            parts = [video, scan, light, sound]
+        case .afterEffectsZip:
+            parts = [video, sound]
+            ending = ", with a setup script"
+        case .houdiniZip, .openUSDZip:
+            parts = [video, scan, light]
+        case .nukeZip:
+            parts = [video, light]
+        case .resolveZip:
+            return [format.subtitle, availability.cameraLine].compactMap(\.self).joined(separator: "\n")
+        default:
+            return format.subtitle
+        }
+
+        let list = parts.compactMap(\.self).formatted(.list(type: .and).locale(Locale(identifier: "en_GB")))
+        guard let first = list.first else { return format.subtitle }
+        let sentence = first.uppercased() + list.dropFirst() + ending
+        return [sentence, availability.cameraLine].compactMap(\.self).joined(separator: "\n")
+    }
+
+    // MARK: - Progress
+
+    private var isRunning: Bool {
+        guard let progress = store.exportProgress else { return false }
+        return !isFinished(progress)
+    }
+
+    private var isThisRecording: Bool { Self.activeJob?.bundleID == bundle.id }
+
+    private func isFinished(_ progress: ExportProgress) -> Bool {
+        progress.isDone || progress.errorMessage != nil
+    }
+
+    /// Another recording's export shows only while it runs, to explain why the rows are waiting.
+    private var visibleProgress: ExportProgress? {
+        guard let progress = store.exportProgress else { return nil }
+        return isThisRecording || !isFinished(progress) ? progress : nil
+    }
+
+    private func progressSection(_ progress: ExportProgress) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                if let error = progress.errorMessage {
+                    status(
+                        error.isEmpty ? "Couldn’t export. Try again." : error,
+                        symbol: "exclamationmark.triangle.fill",
+                        color: WT.caution
+                    )
+                    .accessibilityIdentifier("export.progress.error")
+                    HStack {
+                        Spacer()
+                        Button("Dismiss", action: clearProgress)
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .accessibilityIdentifier("export.dismiss")
+                    }
+                } else if progress.isDone {
+                    finishedContent(progress)
+                } else {
+                    runningContent(progress)
+                }
+            }
+            .padding(.vertical, 6)
+            .id(Anchor.progress)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("export.progress")
         }
     }
 
-    private func beginExport(_ format: ExportFormat) {
-        guard !isExportRunning, availability(for: format).isAvailable else { return }
+    @ViewBuilder
+    private func runningContent(_ progress: ExportProgress) -> some View {
+        let fraction = progress.fraction.isFinite ? min(max(progress.fraction, 0), 1) : 0
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(jobTitle(progress))
+                    .font(.headline)
+                if !progress.label.isEmpty {
+                    Text(progress.label)
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 8)
+            Text(WT.percentString(fraction))
+                .font(.headline)
+                .monospacedDigit()
+                .accessibilityIdentifier("export.progress.percent")
+        }
+        ProgressView(value: fraction)
+            .accessibilityLabel(jobTitle(progress))
+            .accessibilityIdentifier("export.progress.bar")
+        HStack {
+            Spacer()
+            Button("Cancel") {
+                WT.hapticLight()
+                Self.activeJob = nil
+                store.backend?.cancelExport()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .accessibilityIdentifier("export.cancel")
+        }
+    }
+
+    @ViewBuilder
+    private func finishedContent(_ progress: ExportProgress) -> some View {
+        let driveName = Self.activeJob?.driveName
+        let message = progress.savedToPhotos
+            ? "Saved to Photos"
+            : driveName.map { "Copied to \($0)" } ?? "\(jobTitle(progress)) is ready"
+        status(message, symbol: "checkmark.circle.fill", color: WT.ok)
+        HStack(spacing: 10) {
+            Spacer()
+            if let url = progress.outputURL, !progress.savedToPhotos, driveName == nil {
+                Button("Share Again") {
+                    WT.hapticLight()
+                    shareItem = ShareItem(url: url)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .accessibilityIdentifier("export.share_again")
+            }
+            Button("Done", action: clearProgress)
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .accessibilityIdentifier("export.done")
+        }
+    }
+
+    private func status(_ message: String, symbol: String, color: Color) -> some View {
+        Label {
+            Text(message)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(color)
+        }
+    }
+
+    private func jobTitle(_ progress: ExportProgress) -> String {
+        let job = Self.activeJob
+        let action = job?.driveName.map { "Copy to \($0)" }
+            ?? availability?.title(for: progress.format) ?? progress.format.label
+        guard let job, job.bundleID != bundle.id else { return action }
+        return "\(action) · \(job.title)"
+    }
+
+    // MARK: - Actions
+
+    private func begin(_ format: ExportFormat) {
+        guard !isRunning, availability?.allows(format) == true else { return }
+        start(driveName: nil) {
+            var options = ExportOptions()
+            options.includeLocation = includeLocation && availability?.hasLocationData == true
+            store.backend?.startExport(bundle: bundle, format: format, options: options)
+        }
+    }
+
+    private func copy(to drive: StorageTarget) {
+        guard !isRunning else { return }
+        start(driveName: drive.name) {
+            store.backend?.copyBundleToStorage(bundle: bundle, targetID: drive.id)
+        }
+    }
+
+    private func start(driveName: String?, _ work: () -> Void) {
         WT.hapticLight()
-        let token = exportRunToken &+ 1
-        exportRunToken = token
-        copyRunToken = nil
-        lastHandledProgress = nil
-        pendingShareURL = nil
-        localToast = nil
-        if store.exportProgress?.isDone == true || store.exportProgress?.errorMessage != nil {
-            store.exportProgress = nil
-        }
-        Self.activeJob = ActiveExportJob(bundleID: bundle.id, bundleName: bundleTitle, isStorageCopy: false)
-        store.backend?.startExport(bundle: bundle, format: format, options: options)
-        if let immediate = store.exportProgress, immediate.isDone || immediate.errorMessage != nil {
-            handleProgressOutcome(immediate, token: token)
-        }
+        store.exportProgress = nil
+        Self.activeJob = ActiveJob(bundleID: bundle.id, title: displayTitle, driveName: driveName)
+        work()
+        runToken += 1
     }
 
-    private func copyToStorage(_ target: StorageTarget) {
-        guard !isExportRunning, target.kind != .avExternal || target.url != nil else { return }
-        WT.hapticLight()
-        let token = exportRunToken &+ 1
-        exportRunToken = token
-        copyRunToken = token
-        lastHandledProgress = nil
-        pendingShareURL = nil
-        localToast = nil
-        if store.exportProgress?.isDone == true || store.exportProgress?.errorMessage != nil {
-            store.exportProgress = nil
-        }
-        Self.activeJob = ActiveExportJob(bundleID: bundle.id, bundleName: bundleTitle, isStorageCopy: true)
-        let before = store.exportProgress
-        store.backend?.copyBundleToStorage(bundle: bundle, targetID: target.id)
-        let message = "Copying to \(target.name)"
-        store.showToast(message)
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            localToast = message
-        }
-        if let immediate = store.exportProgress, immediate != before, (immediate.isDone || immediate.errorMessage != nil) {
-            handleProgressOutcome(immediate, token: token)
-        }
-    }
-
-    private func handleProgressChange(old: ExportProgress?, new: ExportProgress?, scrollProxy: ScrollViewProxy) {
-        guard let new else {
-            pendingShareURL = nil
-            lastHandledProgress = nil
+    private func handle(_ progress: ExportProgress?) {
+        guard let progress else {
             Self.activeJob = nil
             return
         }
-
-        let isNewAppearance = old == nil
-            || (old?.isDone == true && !new.isDone)
-            || (old?.errorMessage != nil && new.errorMessage == nil && !new.isDone)
-            || old?.format != new.format
-
-        if isNewAppearance {
-            withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                scrollProxy.scrollTo("export.top", anchor: .top)
-            }
-        }
-
-        if new == lastHandledProgress {
-            return
-        }
-
-        var token = exportRunToken
-        let transitionedFromIdleOrRunning = old == nil || old?.isDone != true || old?.format != new.format
-        if transitionedFromIdleOrRunning && (handledSuccessToken == token || handledErrorToken == token) {
-            token &+= 1
-            exportRunToken = token
-        }
-
-        if new.isDone || new.errorMessage != nil {
-            handleProgressOutcome(new, token: token)
-        }
-    }
-
-    private func handleProgressOutcome(_ progress: ExportProgress, token: Int) {
-        guard isProgressForThisBundle else {
-            lastHandledProgress = progress
-            return
-        }
-        if let err = progress.errorMessage {
-            guard handledErrorToken != token || lastHandledError != err else { return }
-            handledErrorToken = token
-            lastHandledError = err
-            lastHandledProgress = progress
-            if copyRunToken == token { copyRunToken = nil }
+        guard isThisRecording, isFinished(progress) else { return }
+        if progress.errorMessage != nil {
             WT.hapticNotify(.error)
             return
         }
-
-        guard progress.isDone else { return }
-        let succeeded = progress.savedToPhotos || progress.outputURL != nil
-        guard succeeded else {
-            lastHandledProgress = progress
-            return
-        }
-
-        let alreadyHandled = handledSuccessToken == token
-            && lastHandledURL == progress.outputURL
-            && lastHandledSavedToPhotos == progress.savedToPhotos
-        guard !alreadyHandled else { return }
-
-        handledSuccessToken = token
-        lastHandledURL = progress.outputURL
-        lastHandledSavedToPhotos = progress.savedToPhotos
-        lastHandledProgress = progress
-
-        let isStorageCopy = (copyRunToken == token) || (Self.activeJob?.isStorageCopy == true)
-        if copyRunToken == token { copyRunToken = nil }
         WT.hapticNotify(.success)
-        if let url = progress.outputURL, !progress.savedToPhotos, !isStorageCopy {
-            presentShare(url)
+        if let url = progress.outputURL, !progress.savedToPhotos, Self.activeJob?.driveName == nil {
+            shareItem = ShareItem(url: url)
         }
     }
 
-    private func presentShare(_ url: URL) {
-        switch presentedModal {
-        case .none:
-            presentedModal = .share(url)
-        case .offload:
-            pendingShareURL = url
-        case .share(let current):
-            if current != url {
-                pendingShareURL = url
-                presentedModal = nil
-            }
-        }
-    }
-
-    private func handleModalDismissed() {
-        guard let next = pendingShareURL else { return }
-        pendingShareURL = nil
-        if let progress = store.exportProgress,
-           isProgressForThisBundle,
-           !isCurrentJobStorageCopy,
-           progress.isDone,
-           progress.errorMessage == nil,
-           !progress.savedToPhotos,
-           progress.outputURL == next {
-            presentedModal = .share(next)
+    private func clearProgress() {
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
+            store.exportProgress = nil
+            Self.activeJob = nil
         }
     }
 }
 
-private struct ExportRowPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(configuration.isPressed ? WT.elevated.opacity(0.85) : Color.clear)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+// MARK: - Row
+
+/// Letters for apps, symbols for files. Never a logo.
+private enum ExportBadge {
+    case letters(String)
+    case symbol(String)
+}
+
+private struct ExportRowLabel: View {
+    enum Trailing: Equatable {
+        case symbol(String)
+        case spinner
+    }
+
+    let badge: ExportBadge
+    let title: String
+    let subtitle: String
+    let trailing: Trailing
+
+    @Environment(\.isEnabled) private var isEnabled
+    @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 34
+
+    var body: some View {
+        HStack(spacing: 12) {
+            badgeView
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(Color.primary)
+                Text(subtitle)
+                    .font(.footnote)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            switch trailing {
+            case .symbol(let name):
+                Image(systemName: name)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                    .accessibilityHidden(true)
+            case .spinner:
+                ProgressView()
+            }
+        }
+        .frame(minHeight: WT.hitMin)
+        .contentShape(Rectangle())
+        // Waiting rows fade; the one being made stays bright beside its spinner.
+        .opacity(isEnabled || trailing == .spinner ? 1 : 0.4)
+    }
+
+    private var badgeView: some View {
+        RoundedRectangle(cornerRadius: badgeSize * 0.26, style: .continuous)
+            .fill(Color.white.opacity(0.10))
+            .frame(width: badgeSize, height: badgeSize)
+            .overlay {
+                switch badge {
+                case .letters(let letters):
+                    Text(letters)
+                        .font(.system(size: badgeSize * 0.44, weight: .semibold))
+                case .symbol(let name):
+                    Image(systemName: name)
+                        .font(.system(size: badgeSize * 0.44, weight: .medium))
+                }
+            }
+            .foregroundStyle(Color.primary)
+            .accessibilityHidden(true)
+    }
+}
+
+private extension ExportFormat {
+    var savesToPhotos: Bool {
+        switch self {
+        case .photosRec709, .photosAgX, .photosHDR: true
+        default: false
+        }
+    }
+
+    var exportBadge: ExportBadge {
+        switch self {
+        case .blenderZip: .letters("Bl")
+        case .afterEffectsZip: .letters("Ae")
+        case .premiereZip: .letters("Pr")
+        case .houdiniZip: .letters("H")
+        case .resolveZip: .letters("DR")
+        case .finalCutZip: .letters("FC")
+        case .openUSDZip: .letters("3D")
+        case .nukeZip: .letters("Nk")
+        case .witnessBundle: .symbol("film")
+        case .rawZip, .vfxPackZip: .symbol("doc.zipper")
+        case .photosRec709, .photosAgX, .photosHDR: .symbol("photo")
+        case .meshUSDZ, .meshGLB, .meshPLY, .meshOBJ: .symbol("cube")
+        case .colmap3DGS: .symbol("circle.hexagongrid")
+        case .hdriEXR, .hdriHDR: .symbol("sun.max")
+        case .audioStems: .symbol("waveform")
+        case .floorPlanPDF, .floorPlanSVG: .symbol("square.split.bottomrightquarter")
+        case .setReportPDF: .symbol("doc.text")
+        case .setReportCSV: .symbol("tablecells")
+        case .liveLinkFaceCSV: .symbol("face.smiling")
+        }
     }
 }

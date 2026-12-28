@@ -93,7 +93,7 @@ struct Gear: Codable, Equatable, Sendable {
     }
 
     func formats(_ s: Setup, _ c: KeyPath<Setup, Setup.Camera>) -> [Format] {
-        if c == \Setup.back && s.live && !live.isEmpty { return live }
+        if c == \Setup.back && s.live && s.back.lens == "wide" && !live.isEmpty { return live }
         return lens(front: c == \Setup.face, s[keyPath: c].lens)?.formats ?? []
     }
 
@@ -163,7 +163,7 @@ struct Gear: Codable, Equatable, Sendable {
     }
 
     func tracks(_ s: Setup, front: Bool) -> Bool {
-        !s.beside && !front && s.live && !live.isEmpty
+        !s.beside && !front && s.live && s.back.lens == "wide" && !live.isEmpty
     }
 
     struct Clash: Sendable {

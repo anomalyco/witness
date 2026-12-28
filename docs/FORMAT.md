@@ -19,7 +19,7 @@ The root `info.json` identifies the format. Version 2.1 uses an integer major ve
 
 - `bundle_id` is a UUID. `date`, `mode`, `parts`, `seconds`, `take_seconds`, `scan` and `scan_shares_space` describe the recording and how its parts relate.
 - `health` is `CLEAN`, `WARN` or `DROPS`. `health_issues`, `drops_by_stream` and `recovered` describe recording problems and recovery.
-- `storage_kind` is `internal` or `external`. `is_simulated: true` identifies synthetic data. `flagged`, `notes`, `sun` and `slate` carry library and production metadata.
+- `storage_kind` is `internal` or `external`. `is_simulated: true` identifies synthetic data. Optional `title` (user-assigned display name), `flagged`, `notes`, `sun` and `slate` carry library and production metadata.
 - Presence flags include `has_hdri`, `has_room_tone`, `has_ir`, `has_clean_plate`, `has_survey`, `has_object_scan`, `has_room_plan` and `has_face_scan`.
 
 `journal.jsonl` is an append-only recovery log. Its events include `begin`, `part_start`, `checkpoint`, `marker`, `drop`, `part_end`, `finalize_start` and `committed`. The optional `manifest.sha256.json` contains `schema: 1`, `created_at`, `total_bytes` and `files` entries with `path`, `bytes` and `sha256`. It excludes itself, `.DS_Store` and unfinished `.part` files.

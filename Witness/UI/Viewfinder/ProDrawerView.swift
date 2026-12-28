@@ -1,1493 +1,973 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Pro Controls drawer: presented as a `.medium`/`.large` interactive sheet in portrait
-/// (with the live preview shrunk cleanly above it) and docked as a trailing side inspector
-/// in landscape. Flat-dark `WT.sheet` — never muddy translucent glass over busy video.
+/// Controls: one short page for filming, with everything manual on the pushed Pro page.
+/// A sheet in portrait and a floating glass panel in landscape. Both hosts supply the glass.
 struct ProDrawerView: View {
     let store: WitnessStore
-    let router: WitnessRouter
+    @Bindable var router: WitnessRouter
     var isDockedSideInspector: Bool = false
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showSavePreset = false
-    @State private var newPresetName = ""
-    @State private var showLUTImporter = false
-    @State private var lutError: String?
-    @State private var shutterByAngle = true
-
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            tabBar
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-
-            Rectangle()
-                .fill(WT.hairlineSoft)
-                .frame(height: WT.hairlineWidth)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let clash = store.vfCurrentClash {
-                        clashBar(clash)
-                    }
-                    if let note = store.telemetry.activeFallbackNote, !note.isEmpty {
-                        fallbackLine(note)
-                    }
-                    if store.ways.now.changed {
-                        changedBar
-                    }
-
-                    switch router.proTab {
-                    case .camera:
-                        cameraTab
-                    case .exposure:
-                        exposureTab
-                    case .monitor:
-                        monitorTab
-                    case .audio:
-                        ProDrawerAudioTab(store: store, router: router)
-                    case .scan:
-                        ProDrawerScanTab(store: store)
-                    case .files:
-                        ProDrawerFilesTab(store: store, router: router)
+        NavigationStack(path: $router.controlsPath) {
+            ControlsPageView(store: store)
+                .navigationTitle("Controls")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { closeItem }
+                .containerBackground(.clear, for: .navigation)
+                .navigationDestination(for: ControlsPage.self) { page in
+                    switch page {
+                    case .pro:
+                        ProPageView(store: store)
+                            .navigationTitle("Pro")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar { closeItem }
+                            .containerBackground(.clear, for: .navigation)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
-            }
-            .scrollIndicators(.hidden)
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .scrollDismissesKeyboard(.interactively)
         }
-        .background(WT.sheet.ignoresSafeArea())
         .tint(WT.ink)
-        .onAppear {
-            shutterByAngle = store.setup.light.speed == 0
-            store.backend?.refreshLUTs()
-            store.backend?.refreshAudioRoute()
-            store.backend?.refreshStorageTargets()
-        }
-        .onChange(of: store.setup.light.speed) { _, speed in
-            shutterByAngle = speed == 0
-        }
-        .fileImporter(
-            isPresented: $showLUTImporter,
-            allowedContentTypes: [.witnessCubeLUT, .plainText, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                let accessed = url.startAccessingSecurityScopedResource()
-                Task { @MainActor in
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let item = try await store.backend?.importLUT(from: url)
-                        if let item {
-                            if applySelectedLUT(filename: item.filename, title: item.title) {
-                                WT.hapticNotify(.success)
-                                store.showToast("Imported \(item.title)")
-                            }
-                        }
-                    } catch {
-                        lutError = error.localizedDescription
-                        WT.hapticNotify(.error)
-                    }
-                }
-            case .failure(let err):
-                lutError = err.localizedDescription
-            }
+        .onChange(of: store.viewfinderMode) { _, mode in
+            if mode != .capture { router.controlsPath = [] }
         }
         .accessibilityIdentifier("pro.drawer")
     }
 
-    // MARK: - Header & Tab Strip
+    /// In landscape the panel is already glass, so the button drops its own.
+    private var closeItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Close", systemImage: "xmark") { router.closeControls() }
+                .accessibilityIdentifier("pro.close")
+        }
+        .sharedBackgroundVisibility(isDockedSideInspector ? .hidden : .automatic)
+    }
+}
 
-    private var header: some View {
-        let estMB = store.gear.estimatedMBps(store.vfEffectiveSetup, front: store.vfEffectiveIsFront)
-        let rem = store.telemetry.remainingSeconds
-        let subtitle = "\(store.ways.now.name) · \(String(format: "%.0f MB/s", estMB)) · \(Formatters.duration(rem)) left"
+// MARK: - Controls
 
-        return WitnessSheetHeader(
-            title: router.proTab.label,
-            subtitle: subtitle,
-            onClose: { router.closePro() },
-            closeID: "pro.close"
+private struct ControlsPageView: View {
+    let store: WitnessStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var light: Setup.Light { store.setup.light }
+    private var isCapture: Bool { store.viewfinderMode == .capture }
+
+    var body: some View {
+        Form {
+            if isCapture, let clash = store.currentClash {
+                ClashSection(store: store, clash: clash)
+            }
+
+            Section {
+                if isCapture { lockRow }
+                brightnessRow
+                focusRow
+                if light.focus == .fixed { focusDistanceRow }
+            }
+
+            if isCapture {
+                Section {
+                    QualityRow(store: store)
+                        .disabled(store.phase.isBusy)
+                } footer: {
+                    Text(qualityFooter)
+                        .monospacedDigit()
+                }
+            }
+
+            Section {
+                Toggle("Grid", isOn: store.screenBinding(\.grid))
+                    .witnessSwitch()
+                    .accessibilityIdentifier("pro.grid")
+                Toggle("Level", isOn: store.screenBinding(\.level))
+                    .witnessSwitch()
+                    .accessibilityIdentifier("pro.level")
+                if isCapture {
+                    Toggle("Scopes", isOn: scopesBinding)
+                        .witnessSwitch()
+                        .accessibilityIdentifier("pro.scope")
+                    Picker("Timer", selection: store.screenBinding(\.countdown)) {
+                        Text("Off").tag(0)
+                        ForEach([3, 5, 10], id: \.self) { Text("\($0) seconds").tag($0) }
+                    }
+                    .tint(.secondary)
+                    .accessibilityIdentifier("pro.countdown")
+                }
+            }
+
+            if isCapture {
+                Section {
+                    NavigationLink(value: ControlsPage.pro) {
+                        LabeledContent("Pro", value: isManual ? "Manual" : "Exposure, format, monitor")
+                    }
+                    .accessibilityIdentifier("controls.pro")
+                }
+            }
+        }
+        .witnessSheetForm()
+        .contentMargins(.top, 8, for: .scrollContent)
+        .listSectionSpacing(.compact)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.focus)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isCapture)
+    }
+
+    // MARK: Lock for VFX
+
+    private var isHeldByHand: Bool {
+        light.way == .hand && light.focus == .fixed && light.whiteByHand
+    }
+
+    private var isManual: Bool {
+        light.way == .hand || light.focus == .fixed || light.whiteByHand
+    }
+
+    private var lockDetail: String {
+        if isHeldByHand { return "Held by your manual settings." }
+        let reading = store.reading
+        if light.way == .held, !reading.aeLocked, !reading.afLocked, !reading.awbLocked {
+            return "Locks when you record."
+        }
+        return "Holds exposure, focus, and white balance"
+    }
+
+    private var lockRow: some View {
+        Toggle(isOn: Binding(
+            get: { store.vfxLock.isOn },
+            set: { store.backend?.setVFXLock($0) }
+        )) {
+            Text("Lock for VFX")
+            Text(lockDetail)
+        }
+        .witnessSwitch()
+        .disabled(isHeldByHand)
+        .accessibilityIdentifier("controls.vfx_lock")
+    }
+
+    // MARK: Brightness & Focus
+
+    /// ISO and shutter set the brightness by hand, so the camera ignores this slider then.
+    private var brightnessRow: some View {
+        let isByHand = light.way == .hand
+        return SliderRow(
+            title: "Brightness",
+            valueText: isByHand ? "Set in Pro" : Self.signed(light.evBias),
+            value: Binding(
+                get: { min(max(light.evBias, -2), 2) },
+                set: { next in
+                    let rounded = (next * 10).rounded() / 10
+                    guard rounded != light.evBias else { return }
+                    store.backend?.setEVBias(rounded)
+                }
+            ),
+            range: -2...2,
+            neutral: 0,
+            id: "pro.ev"
         )
-        .padding(.top, isDockedSideInspector ? 2 : 4)
+        .disabled(isByHand)
     }
 
-    private var tabBar: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(ProDrawerTab.allCases) { tab in
-                        let isOn = router.proTab == tab
-                        Button {
-                            guard !isOn else { return }
-                            WT.hapticSelect()
-                            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                                router.proTab = tab
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.symbol)
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(tab.shortLabel)
-                                    .font(.system(size: 12.5, weight: isOn ? .semibold : .medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(isOn ? WT.base : WT.inkSecondary)
-                            .padding(.horizontal, 11)
-                            .frame(height: 32)
-                            .background(
-                                isOn ? WT.ink : WT.row,
-                                in: Capsule()
-                            )
-                            .frame(minHeight: WT.hitMin)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .id(tab)
-                        .accessibilityAddTraits(isOn ? .isSelected : [])
-                        .accessibilityIdentifier("pro.tab.\(tab.rawValue)")
+    private var focusRow: some View {
+        SegmentRow(title: "Focus", id: "pro.focus", selection: Binding(
+            get: { light.focus == .fixed },
+            set: { manual in
+                let position = store.reading.lensPosition
+                store.updateSetup { setup in
+                    if manual, setup.light.focus != .fixed, position.isFinite {
+                        setup.light.distance = min(max(position, 0), 1)
+                    }
+                    setup.light.focus = manual ? .fixed : .auto
+                }
+            }
+        ))
+    }
+
+    private var focusDistanceRow: some View {
+        Slider(
+            value: Binding(
+                get: { light.distance },
+                set: { next in store.updateSetup { $0.light.distance = next } }
+            ),
+            in: 0...1
+        ) {
+            Text("Focus distance")
+        } minimumValueLabel: {
+            Text("Near").font(.footnote).foregroundStyle(.secondary)
+        } maximumValueLabel: {
+            Text("Far").font(.footnote).foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("pro.focus_pos")
+    }
+
+    // MARK: Quality & Scopes
+
+    private var qualityFooter: String {
+        var lines: [String] = []
+        if store.captureCameras == .both { lines.append("Uses 4K 30 with two cameras.") }
+        if let note = store.telemetry.activeFallbackNote, !note.isEmpty { lines.append(note) }
+        if let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
+        return lines.joined(separator: "\n")
+    }
+
+    private var scopesBinding: Binding<Bool> {
+        Binding(
+            get: { store.setup.screen.scope != .off },
+            set: { on in
+                store.updateSetup { setup in
+                    if !on {
+                        setup.screen.scope = .off
+                    } else if setup.screen.scope == .off {
+                        setup.screen.scope = .waveform
                     }
                 }
-                .padding(.horizontal, 2)
             }
-            .scrollIndicators(.hidden)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .mask(EdgeFadeMask(leading: 6, trailing: 18))
-            .onAppear { proxy.scrollTo(router.proTab, anchor: .center) }
-            .onChange(of: router.proTab) { _, next in
-                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                    proxy.scrollTo(next, anchor: .center)
+        )
+    }
+
+    // MARK: Formatting
+
+    private static func signed(_ value: Double) -> String {
+        guard value.isFinite, abs(value) >= 0.05 else { return "0.0" }
+        return String(format: "%+.1f", value)
+    }
+
+    private static func timeLeft(_ seconds: Double) -> String? {
+        guard seconds.isFinite, seconds > 0, seconds < 1_000_000_000 else { return nil }
+        let minutes = Int(seconds / 60)
+        guard minutes > 0 else { return "Less than a minute left" }
+        let hours = minutes / 60, rest = minutes % 60
+        if hours == 0 { return "\(rest) min left" }
+        return rest == 0 ? "\(hours) hr left" : "\(hours) hr \(rest) min left"
+    }
+}
+
+/// The shared Quality menu, plus the person's own saved settings once they have some.
+private struct QualityRow: View {
+    let store: WitnessStore
+
+    private var saved: [Way] { store.ways.all.filter(\.own) }
+
+    private var title: String {
+        let now = store.ways.now
+        if now.own, !store.hasProChanges { return now.name }
+        return store.videoQuality?.label ?? "Custom"
+    }
+
+    var body: some View {
+        if saved.isEmpty {
+            VideoQualityMenu(store: store)
+                .foregroundStyle(.primary)
+        } else {
+            Menu {
+                Section {
+                    ForEach(VideoQualityPreset.allCases) { preset in
+                        Button {
+                            store.updateSetup { preset.apply(to: &$0, gear: store.gear) }
+                        } label: {
+                            if title == preset.label { Image(systemName: "checkmark") }
+                            Text(preset.label)
+                            Text(preset.detail(tracked: !store.setup.beside))
+                        }
+                    }
+                }
+                Section("Saved") {
+                    ForEach(saved) { way in
+                        Button {
+                            open(way)
+                        } label: {
+                            if way.id == store.ways.chosen, !store.hasProChanges { Image(systemName: "checkmark") }
+                            Text(way.name)
+                        }
+                    }
+                }
+                Menu("Delete Saved Settings", systemImage: "trash") {
+                    ForEach(saved) { way in
+                        Button(way.name, role: .destructive) { delete(way) }
+                    }
+                }
+            } label: {
+                LabeledContent("Quality") {
+                    HStack(spacing: 4) {
+                        Text(title).lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                    }
                 }
             }
+            .foregroundStyle(.primary)
         }
     }
 
-    // MARK: - Inline Clash, Fallback & Changed Bars
+    /// Always opens the settings as they were saved, dropping later edits.
+    private func open(_ way: Way) {
+        guard move(to: way.id), store.hasProChanges else { return }
+        store.resetProChanges()
+    }
 
-    private func clashBar(_ clash: Gear.Clash) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(WT.warn).frame(width: 6, height: 6)
+    private func delete(_ way: Way) {
+        if way.id == store.ways.chosen, !move(to: store.setupMode.wayID) { return }
+        store.ways.remove(way.id)
+    }
+
+    /// Storage, script, and everyday screen choices belong to the person, so they come along.
+    private func move(to id: String) -> Bool {
+        guard id != store.ways.chosen else { return true }
+        let old = store.setup
+        store.backend?.selectWay(id)
+        guard id == store.ways.chosen else { return false }
+        store.updateSetup { $0.adoptPreferences(from: old) }
+        return true
+    }
+}
+
+private struct ClashSection: View {
+    let store: WitnessStore
+    let clash: Gear.Clash
+
+    var body: some View {
+        Section {
+            Label {
                 Text(clash.line)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(WT.warn)
             }
-            if !clash.ways.isEmpty {
-                let isRecording = store.phase.isActivelyRecording
-                VStack(spacing: 6) {
-                    ForEach(clash.ways) { fix in
-                        Button {
-                            guard !store.phase.isActivelyRecording else { return }
-                            WT.hapticLight()
-                            let exitsDual = store.mode == .dual && (fix.setup.beside ? !fix.setup.face.on : !fix.setup.room.on)
-                            if exitsDual {
-                                if let backend = store.backend {
-                                    backend.selectMode(.take)
-                                    guard store.mode == .take else { return }
-                                } else {
-                                    store.mode = .take
-                                }
-                            }
-                            store.setup = fix.setup
-                        } label: {
-                            HStack {
-                                Text(fix.title)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(WT.base)
-                                Spacer()
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundStyle(WT.base)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: WT.hitMin)
-                            .background(WT.ink, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(WitnessPressStyle())
-                        .disabled(isRecording)
-                        .opacity(isRecording ? 0.45 : 1.0)
-                    }
-                }
+            ForEach(clash.ways) { fix in
+                Button(fix.title) { apply(fix) }
+                    .fontWeight(.medium)
             }
         }
-        .padding(12)
-        .background(WT.warn.opacity(0.08), in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                .strokeBorder(WT.warn.opacity(0.28), lineWidth: 0.75)
-        }
+        .disabled(store.phase.isBusy)
         .accessibilityIdentifier("pro.clash")
     }
 
-    private func fallbackLine(_ note: String) -> some View {
-        HStack(spacing: 7) {
-            Circle().fill(WT.caution).frame(width: 6, height: 6)
-            Text(note)
-                .font(.system(size: 12.5))
-                .foregroundStyle(WT.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private func apply(_ fix: Gear.Clash.Fix) {
+        guard !store.phase.isBusy else { return }
+        let leavesTwoCameras = store.mode == .dual
+            && (fix.setup.beside ? !fix.setup.face.on : !fix.setup.room.on)
+        if leavesTwoCameras {
+            store.backend?.selectMode(.take)
+            guard store.mode == .take else { return }
         }
-        .padding(.horizontal, 4)
-        .accessibilityIdentifier("pro.fallback_note")
+        // Fixes start from what two cameras can run, where tracking is always off. Keep the person's choice.
+        let live = store.setup.live
+        store.setup = fix.setup.with { $0.live = live }
+        WT.hapticLight()
+    }
+}
+
+// MARK: - Pro
+
+private struct ProPageView: View {
+    let store: WitnessStore
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isImportingLUT = false
+    @State private var importError: String?
+    @State private var isNaming = false
+    @State private var newName = ""
+
+    private var light: Setup.Light { store.setup.light }
+
+    var body: some View {
+        let lead = LeadFormat(store: store)
+
+        Form {
+            exposureSection(lead)
+            formatSection(lead)
+            monitorSection
+            if store.hasProChanges { changesSection }
+        }
+        .witnessSheetForm()
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.way)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.whiteByHand)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.hasProChanges)
+        .onAppear { store.backend?.refreshLUTs() }
+        .fileImporter(
+            isPresented: $isImportingLUT,
+            allowedContentTypes: [.witnessCubeLUT, .plainText, .data],
+            allowsMultipleSelection: false,
+            onCompletion: importLUT
+        )
+        .alert("Couldn’t import this look", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importError ?? "")
+        }
+        .alert("Save these settings", isPresented: $isNaming) {
+            TextField("Name", text: $newName)
+                .accessibilityIdentifier("pro.preset_name")
+            Button("Save", action: saveSettings)
+                .disabled(trimmedName.isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Find them later under Quality.")
+        }
     }
 
-    private var changedBar: some View {
-        let way = store.ways.now
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("Edited")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(WT.inkSecondary)
-                Spacer(minLength: 4)
+    // MARK: Exposure
 
-                let isRecording = store.phase.isActivelyRecording
-                Button {
-                    guard !store.phase.isActivelyRecording else { return }
-                    WT.hapticLight()
-                    let old = store.setup
-                    store.ways.reset()
-                    store.backend?.applySetup(store.ways.setup, previous: old)
-                    showSavePreset = false
-                    newPresetName = ""
-                } label: {
-                    Text("Reset")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
-                        .background(WT.elevated, in: .capsule)
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .disabled(isRecording)
-                .opacity(isRecording ? 0.45 : 1.0)
-                .accessibilityIdentifier("pro.changed.reset")
+    @ViewBuilder
+    private func exposureSection(_ lead: LeadFormat) -> some View {
+        Section("Exposure") {
+            Toggle("Manual Exposure", isOn: Binding(
+                get: { light.way == .hand },
+                set: { setManualExposure($0, lead: lead) }
+            ))
+            .witnessSwitch()
+            .accessibilityIdentifier("pro.manual_exposure")
 
-                if way.own {
-                    Button {
-                        WT.hapticNotify(.success)
-                        store.ways.settle()
-                        showSavePreset = false
-                        newPresetName = ""
-                        store.showToast("Updated \(way.name)")
-                    } label: {
-                        Text("Keep")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(WT.base)
-                            .padding(.horizontal, 11)
-                            .frame(minHeight: 32)
-                            .background(WT.ink, in: .capsule)
-                            .frame(minHeight: WT.hitMin)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WitnessPressStyle())
-                    .accessibilityIdentifier("pro.changed.keep")
-                }
-
-                Button {
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        showSavePreset.toggle()
-                    }
-                } label: {
-                    Text("Save preset")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(way.own ? WT.ink : WT.base)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 32)
-                        .background(way.own ? WT.elevated : WT.ink, in: .capsule)
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .accessibilityIdentifier("pro.changed.save")
+            if light.way == .hand {
+                shutterRow(lead)
+                isoRow(lead)
+                if lead.apertures.count > 1 { apertureRow(lead) }
             }
 
-            if showSavePreset {
-                HStack(spacing: 8) {
-                    TextField("Preset name", text: $newPresetName)
-                        .font(.system(size: 14))
-                        .foregroundStyle(WT.ink)
-                        .padding(.horizontal, 12)
-                        .frame(height: 40)
-                        .background(WT.base, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .accessibilityIdentifier("pro.preset_name")
+            SegmentRow(title: "White Balance", id: "pro.wb_manual", selection: Binding(
+                get: { light.whiteByHand },
+                set: setManualWhiteBalance
+            ))
 
-                    Button {
-                        let name = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !name.isEmpty else { return }
-                        store.ways.keep(as: name)
-                        newPresetName = ""
-                        showSavePreset = false
-                        WT.hapticNotify(.success)
-                        store.showToast("Saved \"\(name)\"")
-                    } label: {
-                        Text("Save")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(WT.base)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: WT.hitMin)
-                            .background(WT.ink, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(WitnessPressStyle())
-                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-        }
-        .accessibilityIdentifier("pro.changed_bar")
-    }
-
-    // MARK: - 1. Camera Tab
-
-    private var cameraTab: some View {
-        let s = store.vfEffectiveSetup
-        let effFront = store.vfEffectiveIsFront
-        let isDualMode = store.mode == .dual
-        let isARFilm = store.vfIsARFilmActive
-        let leadKP = s.lead(front: effFront)
-        let cam = s[keyPath: leadKP]
-        let isLeadFront = leadKP == \Setup.face
-        let fmts = store.gear.formats(s, leadKP)
-        let sizes = Gear.sizes(fmts)
-        let rates = Gear.rates(fmts, cam)
-        let colours = Gear.colours(fmts, cam)
-        let stabs = Gear.steadying(fmts, cam)
-        let lensObj = store.gear.lens(front: isLeadFront, cam.lens)
-        let lensNames = store.gear.names(front: isLeadFront)
-        let usedCams = store.gear.cameras(s, front: effFront)
-        let hasLaser = s.lidar && store.gear.laser
-        let sameLaser = hasLaser && ((!s.beside && !effFront && cam.lens == "wide") || ((s.beside || s.room.on) && s.room.lens == "wide"))
-        let isMultiCam = !store.gear.tracks(s, front: effFront) && (usedCams.count + (hasLaser && !sameLaser ? 1 : 0) > 1)
-        let activeFmt = Gear.format(fmts, cam, beside: isMultiCam)
-        let isRecording = store.phase.isActivelyRecording
-        let showLiveRow = !s.beside && !effFront && !store.gear.live.isEmpty
-        let showSecondaryRow = store.gear.supportsMultiCam
-        let showLidarRow = store.gear.laser
-        let showTrueDepthRow = store.gear.trueDepth
-
-        return VStack(alignment: .leading, spacing: 14) {
-            WitnessSection(title: "Role") {
-                HStack {
-                    Text("Main Camera")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                    Spacer()
-                    WitnessSegmentedBar(
-                        items: Setup.Main.allCases,
-                        selection: Binding(
-                            get: { store.setup.main },
-                            set: { v in store.updateSetup { $0.main = v } }
-                        ),
-                        label: { $0 == .phone ? "iPhone" : "A-Cam" },
-                        idPrefix: "pro.main",
-                        compact: true
-                    )
-                    .frame(width: 164)
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 48)
-
-                if lensNames.count > 1 {
-                    WitnessDivider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Lens")
-                            .font(.system(size: 13))
-                            .foregroundStyle(WT.inkSecondary)
-                        WitnessSegmentedBar(
-                            items: lensNames,
-                            selection: Binding(
-                                get: { cam.lens },
-                                set: { next in
-                                    if !isLeadFront && !s.beside {
-                                        if next == "wide" && s.live && cam.lens == "wide" { return }
-                                        store.backend?.selectBackLens(next)
-                                    } else {
-                                        store.updateSetup { u in
-                                            u[keyPath: leadKP].lens = next
-                                            var effU = u
-                                            if isDualMode { effU.live = false }
-                                            u[keyPath: leadKP] = Gear.nearest(store.gear.formats(effU, leadKP), u[keyPath: leadKP])
-                                        }
-                                    }
-                                }
-                            ),
-                            label: { name in
-                                if let f = store.gear.focalLabel(front: isLeadFront, name) {
-                                    return "\(store.gear.zoom(name) ?? WT.lensDisplayName(name)) \(f)"
-                                }
-                                return WT.lensDisplayName(name)
-                            },
-                            idPrefix: "pro.lens",
-                            compact: true
-                        )
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                }
-            }
-
-            WitnessSection(title: "Format") {
-                if !sizes.isEmpty {
-                    let sizeKeys = sizes.map { "\($0[0])x\($0[1])" }
-                    let curKey = "\(cam.width)x\(cam.height)"
-                    proPickerRow(title: "Resolution", items: sizeKeys, selected: curKey, scrollable: sizeKeys.count > 4, idPrefix: "pro.res") { key in
-                        let p = key.split(separator: "x").compactMap { Int($0) }
-                        return p.count == 2 ? Setup.Camera.size(p[0], p[1]) : key
-                    } onSelect: { key in
-                        let p = key.split(separator: "x").compactMap { Int($0) }
-                        guard p.count == 2 else { return }
-                        store.updateSetup { u in
-                            u[keyPath: leadKP].width = p[0]
-                            u[keyPath: leadKP].height = p[1]
-                            var effU = u; if isDualMode { effU.live = false }
-                            u[keyPath: leadKP] = Gear.nearest(store.gear.formats(effU, leadKP), u[keyPath: leadKP], keep: .size)
-                        }
-                    }
-                    WitnessDivider()
-                }
-
-                let availRates = rates.isEmpty ? [24.0, 30.0, 60.0] : rates
-                proPickerRow(title: "Frame Rate", items: availRates, selected: cam.fps, scrollable: availRates.count > 5, idPrefix: "pro.fps") {
-                    Setup.Camera.formatFPS($0)
-                } onSelect: { r in
-                    store.updateSetup { u in
-                        u[keyPath: leadKP].fps = r
-                        var effU = u; if isDualMode { effU.live = false }
-                        u[keyPath: leadKP] = Gear.nearest(store.gear.formats(effU, leadKP), u[keyPath: leadKP], keep: .rate)
-                    }
-                }
-                WitnessDivider()
-
-                let availColours = colours.isEmpty ? Setup.Colour.allCases : colours
-                let orderedColours = [Setup.Colour.log2, .log, .hlg, .normal].filter { availColours.contains($0) }
-                proPickerRow(title: "Color Space", items: orderedColours.isEmpty ? Setup.Colour.allCases : orderedColours, selected: cam.colour, scrollable: false, idPrefix: "pro.color") {
-                    $0.name
-                } onSelect: { c in
-                    store.updateSetup { u in
-                        u[keyPath: leadKP].colour = c
-                    }
-                }
-                WitnessDivider()
-
-                let codecs: [Setup.Codec] = store.gear.proRes ? Setup.Codec.allCases : [.hevc]
-                HStack {
-                    Text("Codec")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                    Spacer()
-                    Menu {
-                        ForEach(codecs, id: \.self) { codec in
-                            Button {
-                                store.updateSetup { $0[keyPath: leadKP].codec = codec }
-                            } label: {
-                                HStack {
-                                    Text(codec.name)
-                                    if cam.codec == codec { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(cam.codec.name)
-                                .font(.system(size: 14, weight: .medium))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(WT.inkSecondary)
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("pro.codec")
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: WT.rowHeight)
-
-                if cam.codec == .hevc {
-                    WitnessDivider()
-                    let bitrateOptions = [0, 40, 60, 90, 130, 180, 240]
-                    HStack {
-                        Text("HEVC Bitrate")
-                            .font(.system(size: 15))
-                            .foregroundStyle(WT.ink)
-                        Spacer()
-                        Menu {
-                            ForEach(bitrateOptions, id: \.self) { mb in
-                                Button {
-                                    store.updateSetup { $0[keyPath: leadKP].megabits = mb }
-                                } label: {
-                                    let txt = mb == 0 ? "Auto (\(cam.suits) Mb/s)" : "\(mb) Mb/s"
-                                    if cam.megabits == mb {
-                                        Label(txt, systemImage: "checkmark")
-                                    } else {
-                                        Text(txt)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(cam.megabits == 0 ? "Auto · \(cam.suits) Mb/s" : "\(cam.megabits) Mb/s")
-                                    .font(.system(size: 14, weight: .medium).monospacedDigit())
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(WT.inkSecondary)
-                            .frame(minHeight: WT.hitMin)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: WT.rowHeight)
-                } else {
-                    WitnessDivider()
-                    WitnessValueRow(title: "Data Rate", value: "~\(cam.rate) Mb/s")
-                }
-            }
-
-            if showLiveRow || showSecondaryRow || showLidarRow || showTrueDepthRow {
-                WitnessSection(
-                    title: "Tracking & Depth",
-                    footer: isARFilm
-                        ? "ARKit owns capture while Live ARKit Tracking is on: LiDAR depth stays active, and secondary camera and TrueDepth are unavailable."
-                        : nil
-                ) {
-                    if showLiveRow {
-                        Toggle(isOn: Binding(
-                            get: { s.live },
-                            set: { v in
-                                guard !isDualMode else { return }
-                                store.updateSetup { u in
-                                    u.live = v
-                                    if v {
-                                        u.back.lens = "wide"
-                                        u.back = Gear.nearest(store.gear.live, u.back)
-                                    }
-                                }
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Live ARKit Tracking").font(.system(size: 15))
-                                Text(isDualMode ? "Unavailable in Dual mode" : "Logs 6-DoF pose and room mesh while filming")
-                                    .font(.system(size: 12)).foregroundStyle(WT.inkTertiary)
-                            }
-                        }
-                        .toggleStyle(.witness)
-                        .padding(.horizontal, 14)
-                        .disabled(isDualMode)
-                        .opacity(isDualMode ? 0.5 : 1.0)
-                        .accessibilityIdentifier("pro.live_arkit")
-                        if showSecondaryRow || showLidarRow || showTrueDepthRow {
-                            WitnessDivider()
-                        }
-                    }
-
-                    if showSecondaryRow {
-                        let secTitle = s.beside ? "Front Face Camera" : "Secondary Room Camera"
-                        let secKP: WritableKeyPath<Setup, Setup.Camera> = s.beside ? \.face : \.room
-                        let secDisabled = isDualMode || isARFilm
-                        let secSubtitle = isDualMode
-                            ? "Required in Dual mode · \(s[keyPath: secKP].picture)"
-                            : (isARFilm ? "Unavailable during Live ARKit Tracking" : s[keyPath: secKP].picture)
-                        Toggle(isOn: Binding(
-                            get: { isARFilm ? false : s[keyPath: secKP].on },
-                            set: { v in
-                                guard !secDisabled else { return }
-                                store.updateSetup { $0[keyPath: secKP].on = v }
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(secTitle).font(.system(size: 15))
-                                Text(secSubtitle)
-                                    .font(.system(size: 12).monospacedDigit())
-                                    .foregroundStyle(WT.inkTertiary)
-                            }
-                        }
-                        .toggleStyle(.witness)
-                        .padding(.horizontal, 14)
-                        .disabled(secDisabled)
-                        .opacity(secDisabled ? 0.5 : 1.0)
-                        .accessibilityIdentifier("pro.secondary_cam")
-                        if showLidarRow || showTrueDepthRow {
-                            WitnessDivider()
-                        }
-                    }
-
-                    if showLidarRow {
-                        Toggle("LiDAR Depth", isOn: Binding(
-                            get: { isARFilm ? true : store.setup.lidar },
-                            set: { v in
-                                guard !isARFilm else { return }
-                                store.updateSetup { $0.lidar = v }
-                            }
-                        ))
-                        .toggleStyle(.witness)
-                        .padding(.horizontal, 14)
-                        .disabled(isARFilm)
-                        .opacity(isARFilm ? 0.5 : 1.0)
-                        .accessibilityIdentifier("pro.lidar")
-                        if showTrueDepthRow {
-                            WitnessDivider()
-                        }
-                    }
-
-                    if showTrueDepthRow {
-                        Toggle("TrueDepth Face Depth", isOn: Binding(
-                            get: { isARFilm ? false : store.setup.depth },
-                            set: { v in
-                                guard !isARFilm else { return }
-                                store.updateSetup { $0.depth = v }
-                            }
-                        ))
-                        .toggleStyle(.witness)
-                        .padding(.horizontal, 14)
-                        .disabled(isARFilm)
-                        .opacity(isARFilm ? 0.5 : 1.0)
-                        .accessibilityIdentifier("pro.truedepth")
-                    }
-                }
-            }
-
-            WitnessSection(
-                title: "Sensor & Optics",
-                footer: "Stabilization: Off recommended for VFX tracking. Distortion correction stays off so raw calibration LUTs match."
-            ) {
-                let stabList = stabs.isEmpty ? [0] : stabs
-                HStack {
-                    Text("Stabilization")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                    Spacer()
-                    Menu {
-                        ForEach(stabList, id: \.self) { raw in
-                            Button {
-                                store.updateSetup { $0[keyPath: leadKP].stabilisation = raw }
-                            } label: {
-                                let name = WT.stabilizationLabel(raw)
-                                if cam.stabilisation == raw {
-                                    Label(name, systemImage: "checkmark")
-                                } else {
-                                    Text(name)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(WT.stabilizationLabel(cam.stabilisation))
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(cam.stabilisation == 0 ? WT.inkSecondary : WT.warn)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(WT.inkSecondary)
-                        }
-                        .frame(minHeight: WT.hitMin)
-                    }
-                    .accessibilityIdentifier("pro.stabilization")
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: WT.rowHeight)
-
-                if lensObj?.straightens == true {
-                    WitnessDivider()
-                    Toggle("Distortion Correction", isOn: Binding(
-                        get: { cam.straightened },
-                        set: { v in store.updateSetup { $0[keyPath: leadKP].straightened = v } }
-                    ))
-                    .toggleStyle(.witness)
-                    .padding(.horizontal, 14)
-                }
-
-                if activeFmt?.supportsLowLightNR == true {
-                    WitnessDivider()
-                    Toggle("Low-Light Noise Reduction", isOn: Binding(
-                        get: { cam.lowLightNR },
-                        set: { v in store.updateSetup { $0[keyPath: leadKP].lowLightNR = v } }
-                    ))
-                    .toggleStyle(.witness)
-                    .padding(.horizontal, 14)
-                }
-
-                WitnessDivider()
-                Toggle("Lock Frame Duration", isOn: Binding(
-                    get: { cam.lockFrameDuration },
-                    set: { v in store.updateSetup { $0[keyPath: leadKP].lockFrameDuration = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-            }
-        }
-        .disabled(isRecording)
-        .opacity(isRecording ? 0.5 : 1.0)
-    }
-
-    // MARK: - 2. Exposure Tab
-
-    private var exposureTab: some View {
-        let s = store.vfEffectiveSetup
-        let effFront = store.vfEffectiveIsFront
-        let l = s.light
-        let leadKP = s.lead(front: effFront)
-        let cam = s[keyPath: leadKP]
-        let r = store.reading
-        let lensObj = store.gear.lens(front: leadKP == \Setup.face, cam.lens)
-        let minISO = max(20, lensObj?.iso.first ?? 25)
-        let maxISO = max(minISO + 100, lensObj?.iso.last ?? 6400)
-        let apertures = lensObj?.apertures ?? []
-
-        return VStack(alignment: .leading, spacing: 14) {
-            // Live reading strip
-            HStack(spacing: 0) {
-                liveCell("SHUTTER", r.shutterLabel)
-                liveCell("ISO", r.iso.isFinite ? "\(Int(r.iso.rounded()))" : "—")
-                liveCell("IRIS", r.apertureLabel)
-                liveCell("WB", r.kelvin.isFinite ? "\(Int(r.kelvin.rounded()))K" : "—")
-            }
-            .padding(.vertical, 10)
-            .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                    .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-            }
-
-            WitnessSection(title: "Exposure") {
-                VStack(spacing: 8) {
-                    WitnessSegmentedBar(
-                        items: Setup.Light.Way.allCases,
-                        selection: Binding(
-                            get: { store.setup.light.way },
-                            set: { v in store.updateSetup { $0.light.way = v } }
-                        ),
-                        label: {
-                            switch $0 {
-                            case .follow: "Follow"
-                            case .held: "Lock"
-                            case .hand: "Manual"
-                            }
-                        },
-                        idPrefix: "pro.exp_way"
-                    )
-
-                    Button {
-                        WT.hapticLight()
-                        store.backend?.seedManualFromLiveReading()
-                        shutterByAngle = store.setup.light.speed == 0
-                        store.showToast("Matched live exposure")
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "eyedropper.halffull")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("Match live reading")
-                                .font(.system(size: 13.5, weight: .medium))
-                        }
-                        .foregroundStyle(WT.ink)
-                        .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                        .background(WT.base, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WitnessPressStyle())
-                    .accessibilityIdentifier("pro.match_live")
-                }
-                .padding(12)
-
-                if l.way == .hand {
-                    WitnessDivider()
-                    HStack {
-                        Text("Shutter Mode")
-                            .font(.system(size: 15))
-                            .foregroundStyle(WT.ink)
-                        Spacer()
-                        WitnessSegmentedBar(
-                            items: [true, false],
-                            selection: Binding(
-                                get: { shutterByAngle },
-                                set: { byAngle in
-                                    shutterByAngle = byAngle
-                                    let safeFPS = (cam.fps.isFinite && cam.fps > 0) ? cam.fps : 24
-                                    store.updateSetup { u in
-                                        if byAngle {
-                                            if u.light.degrees <= 0 {
-                                                u.light.degrees = 180
-                                            }
-                                            u.light.speed = 0
-                                        } else {
-                                            let sec = max(u.light.seconds(safeFPS), 0.0001)
-                                            let denom = u.light.speed > 0 ? u.light.speed : (1.0 / sec).rounded()
-                                            u.light.speed = max(safeFPS.rounded(), denom)
-                                            u.light.degrees = 0
-                                        }
-                                    }
-                                }
-                            ),
-                            label: { $0 ? "Angle" : "Speed" },
-                            compact: true
-                        )
-                        .frame(width: 148)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 48)
-
-                    WitnessDivider()
-                    if shutterByAngle {
-                        let angles: [Double] = [45, 90, 144, 172.8, 180, 270, 360]
-                        let curAngle = l.degrees > 0 ? l.degrees : 180
-                        proPickerRow(title: "Shutter Angle", items: angles, selected: curAngle, scrollable: true, idPrefix: "pro.angle") {
-                            $0 == $0.rounded() ? "\(Int($0))°" : String(format: "%.1f°", $0)
-                        } onSelect: { a in
-                            store.updateSetup { $0.light.degrees = a; $0.light.speed = 0 }
-                        }
-                    } else {
-                        let allSpeeds: [Double] = [24, 30, 48, 50, 60, 100, 120, 200, 240, 500, 1000, 2000]
-                        let minDenom = (cam.fps.isFinite && cam.fps > 0) ? cam.fps : 24
-                        let filteredSpeeds = allSpeeds.filter { $0 + 0.001 >= minDenom }
-                        let speeds = filteredSpeeds.isEmpty ? [allSpeeds.last ?? 2000] : filteredSpeeds
-                        let curSpeed = l.speed > 0 ? l.speed : (1.0 / max(l.seconds(cam.fps), 0.0001)).rounded()
-                        proPickerRow(title: "Shutter Speed", items: speeds, selected: curSpeed, scrollable: true, idPrefix: "pro.speed") {
-                            "1/\(Int($0))"
-                        } onSelect: { sp in
-                            store.updateSetup { $0.light.speed = sp; $0.light.degrees = 0 }
-                        }
-                    }
-
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "ISO",
-                        valueText: l.iso.isFinite ? "\(Int(l.iso.rounded()))" : "—",
-                        value: Binding(
-                            get: { log2(max(minISO, min(maxISO, l.iso.isFinite ? l.iso : minISO))) },
-                            set: { v in
-                                let minLog = log2(minISO)
-                                let maxLog = log2(maxISO)
-                                let raw = pow(2.0, v)
-                                let step: Double = raw < 100 ? 5 : 25
-                                let nextISO: Double
-                                if v <= minLog + 0.0005 || raw - minISO <= step * 0.5 {
-                                    nextISO = minISO
-                                } else if v >= maxLog - 0.0005 || maxISO - raw <= step * 0.5 {
-                                    nextISO = maxISO
-                                } else {
-                                    let snapped = (raw / step).rounded() * step
-                                    nextISO = min(maxISO, max(minISO, snapped))
-                                }
-                                store.updateSetup { $0.light.iso = nextISO }
-                            }
-                        ),
-                        range: log2(minISO)...log2(maxISO),
-                        accessibilityID: "pro.iso"
-                    )
-                }
-
-                WitnessDivider()
-                WitnessSliderRow(
-                    title: "EV Bias",
-                    valueText: String(format: "%+.1f EV", l.evBias),
+            if light.whiteByHand {
+                SliderRow(
+                    title: "Temperature",
+                    valueText: "\(Int(light.kelvin.rounded())) K",
                     value: Binding(
-                        get: { l.evBias },
-                        set: { store.backend?.setEVBias($0) }
+                        get: { min(max(light.kelvin, 2500), 9500) },
+                        set: { next in store.updateSetup { $0.light.kelvin = (next / 50).rounded() * 50 } }
                     ),
-                    range: -2.0...2.0,
-                    step: 0.1,
-                    accessibilityID: "pro.ev"
+                    range: 2500...9500,
+                    id: "pro.kelvin"
                 )
-
-                if !apertures.isEmpty {
-                    WitnessDivider()
-                    let stops = [0.0] + apertures
-                    proPickerRow(title: "Aperture", items: stops, selected: l.aperture, scrollable: stops.count > 5, idPrefix: "pro.aperture") {
-                        $0 == 0 ? "Auto" : String(format: "ƒ/%.1f", $0)
-                    } onSelect: { stop in
-                        store.updateSetup { $0.light.aperture = stop }
-                    }
-                }
-            }
-
-            WitnessSection(title: "White Balance") {
-                Toggle("Manual White Balance", isOn: Binding(
-                    get: { l.whiteByHand },
-                    set: { v in store.updateSetup { $0.light.whiteByHand = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-                .accessibilityIdentifier("pro.wb_manual")
-
-                if l.whiteByHand {
-                    WitnessDivider()
-                    let presets: [(String, Double)] = [("3200K", 3200), ("4300K", 4300), ("5600K", 5600), ("6500K", 6500), ("7500K", 7500)]
-                    HStack(spacing: 6) {
-                        ForEach(presets, id: \.0) { label, k in
-                            let on = abs(l.kelvin - k) < 50
-                            Button {
-                                WT.hapticSelect()
-                                store.updateSetup { $0.light.kelvin = k; $0.light.tint = 0 }
-                            } label: {
-                                Text(label)
-                                    .font(.system(size: 11.5, weight: on ? .semibold : .medium).monospacedDigit())
-                                    .foregroundStyle(on ? WT.base : WT.inkSecondary)
-                                    .frame(maxWidth: .infinity, minHeight: 32)
-                                    .background(on ? WT.ink : WT.base, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .frame(minHeight: WT.hitMin)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "Temperature",
-                        valueText: l.kelvin.isFinite ? "\(Int(l.kelvin.rounded())) K" : "—",
-                        value: Binding(
-                            get: { l.kelvin },
-                            set: { v in store.updateSetup { $0.light.kelvin = v } }
-                        ),
-                        range: 2500...9500,
-                        step: 50,
-                        accessibilityID: "pro.kelvin"
-                    )
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "Tint",
-                        valueText: String(format: "%+.0f", l.tint),
-                        value: Binding(
-                            get: { l.tint },
-                            set: { v in store.updateSetup { $0.light.tint = v } }
-                        ),
-                        range: -100...100,
-                        step: 1,
-                        accessibilityID: "pro.tint"
-                    )
-                }
-            }
-
-            WitnessSection(title: "Focus & Locks") {
-                HStack {
-                    Text("Focus")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.ink)
-                    Spacer()
-                    WitnessSegmentedBar(
-                        items: Setup.Light.Focus.allCases,
-                        selection: Binding(
-                            get: { l.focus },
-                            set: { v in store.updateSetup { $0.light.focus = v } }
-                        ),
-                        label: { $0 == .auto ? "Auto" : "Manual" },
-                        idPrefix: "pro.focus",
-                        compact: true
-                    )
-                    .frame(width: 152)
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 48)
-
-                if l.focus == .fixed {
-                    WitnessDivider()
-                    let posText = String(format: "%.2f", l.distance)
-                    let focusValueText = r.focusDistanceM.flatMap { $0.isFinite ? "\(posText) · \(Formatters.distance($0))" : nil } ?? posText
-                    WitnessSliderRow(
-                        title: "Lens Position",
-                        valueText: focusValueText,
-                        value: Binding(
-                            get: { l.distance },
-                            set: { v in store.updateSetup { $0.light.distance = v } }
-                        ),
-                        range: 0...1,
-                        step: 0.01,
-                        accessibilityID: "pro.focus_pos"
-                    )
-                } else if let d = r.focusDistanceM {
-                    WitnessDivider()
-                    WitnessValueRow(title: "Focus Distance", value: Formatters.distance(d), subtitle: r.focusDistanceSource.capitalized)
-                }
-
-                let isManualExposure = l.way == .hand
-                let isManualFocus = l.focus == .fixed
-                let aeafManualLocked = isManualExposure && isManualFocus
-                // In Manual exposure, AVCaptureEngine reports `reading.aeLocked == true` for `.custom`
-                // even when its `aeafLocked` toggle is false; track `store.focusLocked` so toggling
-                // never inverts the underlying hardware lock.
-                let aeafDisplayLocked = aeafManualLocked ? true : (isManualExposure ? store.focusLocked : (r.aeLocked || store.focusLocked))
-                WitnessDivider()
-                Toggle(isOn: Binding(
-                    get: { aeafDisplayLocked },
-                    set: { target in
-                        guard !aeafManualLocked else { return }
-                        let current = isManualExposure ? store.focusLocked : (store.reading.aeLocked || store.focusLocked)
-                        guard target != current else { return }
-                        store.backend?.toggleAEAFLock()
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("AE / AF Lock").font(.system(size: 15))
-                        if aeafManualLocked {
-                            Text("Fixed by Manual exposure and focus")
-                                .font(.system(size: 12)).foregroundStyle(WT.inkTertiary)
-                        } else if isManualExposure {
-                            Text("Exposure is Manual; locks focus")
-                                .font(.system(size: 12)).foregroundStyle(WT.inkTertiary)
-                        }
-                    }
-                }
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-                .disabled(aeafManualLocked)
-                .opacity(aeafManualLocked ? 0.5 : 1.0)
-                .accessibilityIdentifier("pro.aeaf_lock")
-
-                let isManualWB = l.whiteByHand
-                WitnessDivider()
-                Toggle(isOn: Binding(
-                    get: { isManualWB || r.awbLocked },
-                    set: { target in
-                        guard !isManualWB else { return }
-                        guard target != store.reading.awbLocked else { return }
-                        store.backend?.toggleAWBLock()
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("AWB Lock").font(.system(size: 15))
-                        if isManualWB {
-                            Text("Fixed by Manual white balance")
-                                .font(.system(size: 12)).foregroundStyle(WT.inkTertiary)
-                        }
-                    }
-                }
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-                .disabled(isManualWB)
-                .opacity(isManualWB ? 0.5 : 1.0)
-                .accessibilityIdentifier("pro.awb_lock")
-
-                WitnessDivider()
-                Toggle("Lock Secondary Camera", isOn: Binding(
-                    get: { l.lockSecondary },
-                    set: { v in store.updateSetup { $0.light.lockSecondary = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                WitnessDivider()
-                Toggle("Warn on Exposure Shift", isOn: Binding(
-                    get: { l.warnOnShift },
-                    set: { v in store.updateSetup { $0.light.warnOnShift = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-            }
-
-            WitnessSection(title: "Anti-Flicker") {
-                proPickerRow(title: "Mains Frequency", items: [0, 50, 60], selected: l.mains, scrollable: false, idPrefix: "pro.mains") {
-                    $0 == 0 ? "Off" : "\($0) Hz"
-                } onSelect: { hz in
-                    store.updateSetup { $0.light.mains = hz }
-                }
-                WitnessDivider()
-                Button {
-                    router.openSheet(.flicker)
-                } label: {
-                    HStack {
-                        Label("Detect Flicker", systemImage: "waveform.path.ecg")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(WT.ink)
-                        Spacer()
-                        if let hz = store.flicker.detectedHz, hz.isFinite {
-                            Text("\(Int(hz.rounded())) Hz")
-                                .font(.system(size: 13.5).monospacedDigit())
-                                .foregroundStyle(WT.inkSecondary)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(WT.inkTertiary)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: WT.rowHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .accessibilityIdentifier("pro.detect_flicker")
+                SliderRow(
+                    title: "Tint",
+                    valueText: light.tint.rounded() == 0 ? "0" : String(format: "%+.0f", light.tint),
+                    value: Binding(
+                        get: { min(max(light.tint, -100), 100) },
+                        set: { next in store.updateSetup { $0.light.tint = next.rounded() } }
+                    ),
+                    range: -100...100,
+                    neutral: 0,
+                    id: "pro.tint"
+                )
             }
         }
     }
 
-    // MARK: - 3. Monitor Tab
-
-    /// Delegates async LUT loading and resulting `screen.look` / error toast to `backend.selectLUT`.
-    @discardableResult
-    private func applySelectedLUT(filename: String, title: String? = nil) -> Bool {
-        guard let backend = store.backend else { return false }
-        lutError = nil
-        backend.selectLUT(filename: filename)
-        return true
-    }
-
-    private var monitorTab: some View {
-        let sc = store.setup.screen
-        return VStack(alignment: .leading, spacing: 14) {
-            WitnessSection(title: "Preview Look", footer: "Screen-only. Recorded files stay untouched.") {
-                proPickerRow(
-                    title: "Transform",
-                    items: Setup.Screen.PreviewLook.allCases,
-                    selected: sc.look,
-                    scrollable: false,
-                    idPrefix: "pro.look"
-                ) { Self.compactLookLabel($0) } onSelect: { look in
-                    if look == .customLUT {
-                        let validCurrent = store.luts.first { $0.filename == sc.customLUT }
-                        if let chosen = validCurrent ?? store.luts.first {
-                            applySelectedLUT(filename: chosen.filename, title: chosen.title)
-                        } else {
-                            showLUTImporter = true
-                        }
-                    } else {
-                        lutError = nil
-                        store.updateSetup { $0.screen.look = look }
-                    }
-                }
-
-                if !store.luts.isEmpty {
-                    ForEach(store.luts) { item in
-                        WitnessDivider()
-                        let isSelected = sc.look == .customLUT && sc.customLUT == item.filename
-                        HStack(spacing: 10) {
-                            Button {
-                                WT.hapticSelect()
-                                applySelectedLUT(filename: item.filename, title: item.title)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(isSelected ? WT.ink : WT.inkTertiary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.title)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(WT.ink)
-                                            .lineLimit(1)
-                                        Text(item.kind == .threeD ? "3D · \(item.size)³" : "1D · \(item.size)")
-                                            .font(.system(size: 11.5).monospacedDigit())
-                                            .foregroundStyle(WT.inkTertiary)
-                                    }
-                                    Spacer()
-                                }
-                                .frame(minHeight: WT.rowHeight)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                store.backend?.deleteLUT(item)
-                                if sc.customLUT == item.filename {
-                                    store.backend?.selectLUT(filename: nil)
-                                    store.updateSetup {
-                                        $0.screen.customLUT = ""
-                                        if $0.screen.look == .customLUT { $0.screen.look = .rec709 }
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 13.5))
-                                    .foregroundStyle(WT.tally)
-                                    .frame(width: WT.hitMin, height: WT.hitMin)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(WitnessPressStyle())
-                            .accessibilityLabel("Delete \(item.title)")
-                        }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 4)
-                    }
-                }
-
-                WitnessDivider()
-                Button {
-                    showLUTImporter = true
-                } label: {
-                    HStack {
-                        Label("Import .cube LUT", systemImage: "plus.circle")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(WT.ink)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: WT.rowHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .accessibilityIdentifier("pro.import_lut")
-
-                if let lutError {
-                    WitnessDivider()
-                    Text(lutError)
-                        .font(.system(size: 12))
-                        .foregroundStyle(WT.tally)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+    /// On copies the live shutter and ISO in the same change, so the picture does not jump.
+    private func setManualExposure(_ on: Bool, lead: LeadFormat) {
+        let reading = store.reading
+        let made = store.ways.now.made.light
+        store.updateSetup { setup in
+            guard on else {
+                setup.light.way = made.way == .hand ? .follow : made.way
+                setup.light.degrees = made.degrees
+                setup.light.speed = made.speed
+                setup.light.iso = made.iso
+                setup.light.aperture = made.aperture
+                return
+            }
+            if reading.exposureSeconds.isFinite, reading.exposureSeconds > 0 {
+                setup.light.degrees = 180
+                setup.light.speed = 0
+                let half = setup.light.seconds(lead.fps)
+                if abs(reading.exposureSeconds - half) / half > 0.03 {
+                    setup.light.degrees = 0
+                    setup.light.speed = max((1 / reading.exposureSeconds).rounded(), lead.fps.rounded())
                 }
             }
+            if reading.iso.isFinite, reading.iso > 0 {
+                // A flicker-safe shutter can differ a little from the live one. ISO makes up the difference.
+                let applied = setup.light.seconds(lead.fps)
+                let gain = reading.exposureSeconds.isFinite && reading.exposureSeconds > 0
+                    ? reading.exposureSeconds / applied : 1
+                setup.light.iso = min(max((reading.iso * gain).rounded(), lead.isoRange.lowerBound), lead.isoRange.upperBound)
+            }
+            setup.light.way = .hand
+        }
+    }
 
-            WitnessSection(title: "Exposure & Focus Assist") {
-                Toggle("False Color (IRE)", isOn: Binding(
-                    get: { sc.falseColor },
-                    set: { v in store.updateSetup { $0.screen.falseColor = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
+    private func setManualWhiteBalance(_ on: Bool) {
+        let reading = store.reading
+        let made = store.ways.now.made.light
+        store.updateSetup { setup in
+            if on, !setup.light.whiteByHand {
+                if reading.kelvin.isFinite {
+                    setup.light.kelvin = min(max((reading.kelvin / 50).rounded() * 50, 2500), 9500)
+                }
+                if reading.tint.isFinite { setup.light.tint = min(max(reading.tint.rounded(), -100), 100) }
+            } else if !on {
+                setup.light.kelvin = made.kelvin
+                setup.light.tint = made.tint
+            }
+            setup.light.whiteByHand = on
+        }
+    }
+
+    private enum Shutter: Hashable {
+        case angle(Double), speed(Double)
+    }
+
+    private func shutterRow(_ lead: LeadFormat) -> some View {
+        let current: Shutter = light.speed > 0
+            ? .speed(light.speed)
+            : .angle(light.degrees > 0 ? light.degrees : 180)
+        var angles: [Double] = [45, 90, 144, 172.8, 180, 270, 360]
+        var speeds: [Double] = [24, 25, 30, 48, 50, 60, 100, 120, 200, 240, 500, 1000, 2000]
+            .filter { $0 + 0.01 >= lead.fps }
+        switch current {
+        case .angle(let degrees): if !angles.contains(degrees) { angles = (angles + [degrees]).sorted() }
+        case .speed(let speed): if !speeds.contains(speed) { speeds = (speeds + [speed]).sorted() }
+        }
+
+        return Picker("Shutter", selection: Binding(
+            get: { current },
+            set: { next in
+                store.updateSetup { setup in
+                    switch next {
+                    case .angle(let degrees): setup.light.degrees = degrees; setup.light.speed = 0
+                    case .speed(let speed): setup.light.speed = speed; setup.light.degrees = 0
+                    }
+                }
+            }
+        )) {
+            Section("Angle") {
+                ForEach(angles, id: \.self) { Text(angleLabel($0, fps: lead.fps)).tag(Shutter.angle($0)) }
+            }
+            Section("Speed") {
+                ForEach(speeds, id: \.self) { Text("1/\(Int($0.rounded()))").tag(Shutter.speed($0)) }
+            }
+        }
+        .tint(.secondary)
+        .monospacedDigit()
+        .accessibilityIdentifier("pro.shutter")
+    }
+
+    /// "180° · 1/60", using the speed the camera really runs.
+    private func angleLabel(_ degrees: Double, fps: Double) -> String {
+        var trial = light
+        trial.degrees = degrees
+        trial.speed = 0
+        let speed = Int((1 / max(trial.seconds(fps), 0.00001)).rounded())
+        return "\(degrees.formatted(.number.precision(.fractionLength(0...1))))° · 1/\(speed)"
+    }
+
+    private func isoRow(_ lead: LeadFormat) -> some View {
+        let low = lead.isoRange.lowerBound, high = lead.isoRange.upperBound
+        let current = min(max(light.iso.isFinite ? light.iso : low, low), high)
+        return SliderRow(
+            title: "ISO",
+            valueText: "\(Int(current.rounded()))",
+            // Stops, not numbers, so the slider feels even from end to end.
+            value: Binding(
+                get: { log2(current) },
+                set: { next in
+                    let raw = pow(2, next)
+                    let step: Double = raw < 100 ? 5 : 25
+                    let snapped = raw - low <= step / 2 ? low
+                        : high - raw <= step / 2 ? high
+                        : (raw / step).rounded() * step
+                    store.updateSetup { $0.light.iso = min(max(snapped, low), high) }
+                }
+            ),
+            range: log2(low)...log2(high),
+            id: "pro.iso"
+        )
+    }
+
+    private func apertureRow(_ lead: LeadFormat) -> some View {
+        Picker("Aperture", selection: Binding(
+            get: { light.aperture },
+            set: { stop in store.updateSetup { $0.light.aperture = stop } }
+        )) {
+            Text("Auto").tag(0.0)
+            ForEach(lead.apertures, id: \.self) { Text(String(format: "ƒ/%.1f", $0)).tag($0) }
+        }
+        .tint(.secondary)
+        .monospacedDigit()
+        .accessibilityIdentifier("pro.aperture")
+    }
+
+    // MARK: Format
+
+    private func formatSection(_ lead: LeadFormat) -> some View {
+        Section("Format") {
+            if lead.canTrack {
+                Toggle(isOn: Binding(get: { lead.isTracking }, set: setTracking)) {
+                    Text("3D Tracking")
+                    if lead.hasTwoCameras { Text("Needs one camera") }
+                }
+                .witnessSwitch()
+                .disabled(lead.hasTwoCameras)
+                .accessibilityIdentifier("pro.live_arkit")
+            }
+
+            ChoiceRow(title: "Resolution", items: lead.sizes, current: [lead.camera.width, lead.camera.height], id: "pro.res") {
+                Setup.Camera.size($0[0], $0[1])
+            } onSelect: { size in
+                lead.update(store, keep: .size) { $0.width = size[0]; $0.height = size[1] }
+            }
+            ChoiceRow(title: "Frame Rate", items: lead.rates, current: lead.camera.fps, id: "pro.fps") {
+                "\(Setup.Camera.formatFPS($0)) fps"
+            } onSelect: { fps in
+                lead.update(store, keep: .rate) { $0.fps = fps }
+            }
+            ChoiceRow(title: "Color", items: lead.colours, current: lead.camera.colour, id: "pro.color") {
+                $0.name
+            } onSelect: { colour in
+                lead.update(store, keep: .colour) { $0.colour = colour }
+            }
+            ChoiceRow(title: "Codec", items: lead.codecs, current: lead.camera.codec, id: "pro.codec") {
+                $0.name
+            } onSelect: { codec in
+                store.updateSetup { $0[keyPath: lead.path].codec = codec }
+            }
+        }
+        .disabled(store.phase.isBusy)
+    }
+
+    /// Tracking only runs on the main lens, in the few formats the iPhone can track.
+    private func setTracking(_ on: Bool) {
+        store.updateSetup { setup in
+            setup.live = on
+            if on {
+                setup.back.lens = "wide"
+                setup.back = Gear.nearest(store.gear.live, setup.back)
+            }
+        }
+    }
+
+    // MARK: Monitor
+
+    private var monitorSection: some View {
+        Section {
+            lookRow
+            Toggle("False Color", isOn: store.screenBinding(\.falseColor))
+                .witnessSwitch()
                 .accessibilityIdentifier("pro.false_color")
-
-                WitnessDivider()
-                Toggle("Zebras", isOn: Binding(
-                    get: { sc.burnt },
-                    set: { v in store.updateSetup { $0.screen.burnt = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
+            Toggle("Zebras", isOn: store.screenBinding(\.burnt))
+                .witnessSwitch()
                 .accessibilityIdentifier("pro.zebras")
-
-                if sc.burnt {
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "Zebra Threshold",
-                        valueText: sc.zebraThreshold.isFinite ? "\(Int((sc.zebraThreshold * 100).rounded()))%" : "—",
-                        value: Binding(
-                            get: { sc.zebraThreshold },
-                            set: { v in store.updateSetup { $0.screen.zebraThreshold = v } }
-                        ),
-                        range: 0.70...1.00,
-                        step: 0.01,
-                        accessibilityID: "pro.zebra_threshold"
-                    )
-                    WitnessDivider()
-                    Toggle("Per-Channel RGB Clip", isOn: Binding(
-                        get: { sc.zebraRGB },
-                        set: { v in store.updateSetup { $0.screen.zebraRGB = v } }
-                    ))
-                    .toggleStyle(.witness)
-                    .padding(.horizontal, 14)
-                }
-
-                WitnessDivider()
-                Toggle("Focus Peaking", isOn: Binding(
-                    get: { sc.sharp },
-                    set: { v in store.updateSetup { $0.screen.sharp = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
+            Toggle("Focus Peaking", isOn: store.screenBinding(\.sharp))
+                .witnessSwitch()
                 .accessibilityIdentifier("pro.peaking")
-
-                if sc.sharp {
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "Peaking Sensitivity",
-                        valueText: WT.percentString(sc.peakingSensitivity),
-                        value: Binding(
-                            get: { sc.peakingSensitivity },
-                            set: { v in store.updateSetup { $0.screen.peakingSensitivity = v } }
-                        ),
-                        range: 0.1...1.0,
-                        step: 0.05,
-                        accessibilityID: "pro.peaking_sens"
-                    )
-                    WitnessDivider()
-                    HStack {
-                        Text("Peaking Color")
-                            .font(.system(size: 15))
-                            .foregroundStyle(WT.ink)
-                        Spacer()
-                        HStack(spacing: 4) {
-                            ForEach(Setup.Screen.PeakingColor.allCases, id: \.self) { c in
-                                let on = sc.peakingColor == c
-                                Button {
-                                    WT.hapticSelect()
-                                    store.updateSetup { $0.screen.peakingColor = c }
-                                } label: {
-                                    Circle()
-                                        .fill(WT.peakingSwiftUIColor(c))
-                                        .frame(width: 22, height: 22)
-                                        .overlay {
-                                            Circle()
-                                                .strokeBorder(WT.ink, lineWidth: on ? 2.5 : 0)
-                                                .padding(-3)
-                                        }
-                                        .frame(width: WT.hitMin, height: WT.hitMin)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(c.rawValue.capitalized)
-                                .accessibilityAddTraits(on ? .isSelected : [])
-                            }
-                        }
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 6)
-                    .frame(minHeight: WT.rowHeight)
-                }
-
-                WitnessDivider()
-                proPickerRow(title: "Scope", items: Setup.Screen.Scope.allCases, selected: sc.scope, scrollable: false, idPrefix: "pro.scope") {
-                    switch $0 {
-                    case .off: "Off"
-                    case .histogram: "Hist"
-                    case .waveform: "Wave"
-                    case .parade: "Parade"
-                    }
-                } onSelect: { scope in
-                    store.updateSetup { $0.screen.scope = scope }
-                }
+            Picker("Frame Guide", selection: store.screenBinding(\.frame)) {
+                ForEach(Setup.Screen.Frame.allCases, id: \.self) { Text($0 == .none ? "None" : $0.rawValue).tag($0) }
             }
-
-            WitnessSection(title: "Guides & Framing") {
-                proPickerRow(title: "Frame Guide", items: Setup.Screen.Frame.allCases, selected: sc.frame, scrollable: true, idPrefix: "pro.guide") {
-                    $0 == .none ? "Off" : $0.rawValue
-                } onSelect: { f in
-                    store.updateSetup { $0.screen.frame = f }
-                }
-
-                if sc.frame != .none {
-                    WitnessDivider()
-                    WitnessSliderRow(
-                        title: "Matte Opacity",
-                        valueText: WT.percentString(sc.matteOpacity),
-                        value: Binding(
-                            get: { sc.matteOpacity },
-                            set: { v in store.updateSetup { $0.screen.matteOpacity = v } }
-                        ),
-                        range: 0.0...0.95,
-                        step: 0.05
-                    )
-                }
-
-                WitnessDivider()
-                Toggle("Safe Areas (90% / 80%)", isOn: Binding(
-                    get: { sc.safeAreas },
-                    set: { v in store.updateSetup { $0.screen.safeAreas = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                WitnessDivider()
-                Toggle("Rule of Thirds", isOn: Binding(
-                    get: { sc.grid },
-                    set: { v in store.updateSetup { $0.screen.grid = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                WitnessDivider()
-                Toggle("Center Crosshair", isOn: Binding(
-                    get: { sc.crosshair },
-                    set: { v in store.updateSetup { $0.screen.crosshair = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                WitnessDivider()
-                Toggle("Horizon Level", isOn: Binding(
-                    get: { sc.level },
-                    set: { v in store.updateSetup { $0.screen.level = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-                .accessibilityIdentifier("pro.level")
-            }
-
-            WitnessSection(title: "Display") {
-                Toggle("Picture-in-Picture", isOn: Binding(
-                    get: { sc.pip },
-                    set: { v in store.updateSetup { $0.screen.pip = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                WitnessDivider()
-                Toggle("Show SMPTE Timecode", isOn: Binding(
-                    get: { sc.showTimecode },
-                    set: { v in store.updateSetup { $0.screen.showTimecode = v } }
-                ))
-                .toggleStyle(.witness)
-                .padding(.horizontal, 14)
-
-                if store.setup.beside {
-                    WitnessDivider()
-                    Toggle("Preview Front Camera", isOn: Binding(
-                        get: { sc.me },
-                        set: { v in store.updateSetup { $0.screen.me = v } }
-                    ))
-                    .toggleStyle(.witness)
-                    .padding(.horizontal, 14)
-                }
-
-                WitnessDivider()
-                proPickerRow(title: "Countdown", items: [0, 3, 5, 10], selected: sc.countdown, scrollable: false, idPrefix: "pro.countdown") {
-                    $0 == 0 ? "Off" : "\($0)s"
-                } onSelect: { n in
-                    store.updateSetup { $0.screen.countdown = n }
-                }
-            }
+            .tint(.secondary)
+            .accessibilityIdentifier("pro.guide")
+        } header: {
+            Text("Monitor")
+        } footer: {
+            Text("Changes the screen, not your recording.")
         }
     }
 
-    // MARK: - Helpers
-
-    private func liveCell(_ title: String, _ value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(WT.inkTertiary)
-            Text(value)
-                .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
+    private enum Look: Hashable {
+        case builtIn(Setup.Screen.PreviewLook), lut(String)
     }
 
-    private static func compactLookLabel(_ look: Setup.Screen.PreviewLook) -> String {
+    private var lookRow: some View {
+        let screen = store.setup.screen
+        let current: Look = screen.look == .customLUT ? .lut(screen.customLUT) : .builtIn(screen.look)
+        let title = screen.look == .customLUT
+            ? store.luts.first { $0.filename == screen.customLUT }?.title ?? screen.look.label
+            : screen.look.label
+
+        return Menu {
+            Picker("Look", selection: Binding(get: { current }, set: selectLook)) {
+                ForEach(Setup.Screen.PreviewLook.allCases.filter { $0 != .customLUT }, id: \.self) {
+                    Text($0.label).tag(Look.builtIn($0))
+                }
+                ForEach(store.luts) { Text($0.title).tag(Look.lut($0.filename)) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+
+            Button("Import LUT…", systemImage: "square.and.arrow.down") { isImportingLUT = true }
+                .accessibilityIdentifier("pro.import_lut")
+            if !store.luts.isEmpty {
+                Menu("Delete LUT", systemImage: "trash") {
+                    ForEach(store.luts) { item in
+                        Button(item.title, role: .destructive) { store.backend?.deleteLUT(item) }
+                    }
+                }
+            }
+        } label: {
+            LabeledContent("Look") {
+                HStack(spacing: 4) {
+                    Text(title).lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                }
+            }
+        }
+        .foregroundStyle(.primary)
+        .accessibilityIdentifier("pro.look")
+    }
+
+    private func selectLook(_ look: Look) {
         switch look {
-        case .rec709: "Rec.709"
-        case .agx: "AgX"
-        case .agxPunchy: "Punchy"
-        case .raw: "Raw"
-        case .customLUT: "LUT"
+        case .lut(let filename): store.backend?.selectLUT(filename: filename)
+        case .builtIn(let builtIn): store.updateSetup { $0.screen.look = builtIn }
         }
     }
 
-    private func proPickerRow<Item: Hashable>(
-        title: String,
-        items: [Item],
-        selected: Item,
-        scrollable: Bool,
-        idPrefix: String,
-        label: @escaping (Item) -> String,
-        onSelect: @escaping (Item) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(WT.inkSecondary)
-            WitnessSegmentedBar(
-                items: items,
-                selection: Binding(get: { selected }, set: { onSelect($0) }),
-                label: label,
-                idPrefix: idPrefix,
-                scrollable: scrollable,
-                compact: true
-            )
+    private func importLUT(_ result: Result<[URL], any Error>) {
+        switch result {
+        case .failure(let error):
+            importError = error.localizedDescription
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            Task { @MainActor in
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    guard let item = try await store.backend?.importLUT(from: url) else { return }
+                    store.backend?.selectLUT(filename: item.filename)
+                    WT.hapticNotify(.success)
+                    store.showToast("Imported \(item.title)")
+                } catch {
+                    importError = error.localizedDescription
+                    WT.hapticNotify(.error)
+                }
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+    }
+
+    // MARK: Save & Reset
+
+    private var trimmedName: String { newName.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var changesSection: some View {
+        Section {
+            Button("Save These Settings…") {
+                newName = store.ways.now.own ? store.ways.now.name : ""
+                isNaming = true
+            }
+            .accessibilityIdentifier("pro.changed.save")
+            Button("Reset") {
+                WT.hapticLight()
+                store.resetProChanges()
+            }
+            .disabled(store.phase.isBusy)
+            .accessibilityIdentifier("pro.changed.reset")
+        }
+    }
+
+    private func saveSettings() {
+        let name = trimmedName
+        guard !name.isEmpty else { return }
+        if store.ways.now.own, name == store.ways.now.name {
+            store.ways.settle()
+        } else {
+            store.ways.keep(as: name)
+        }
+        WT.hapticNotify(.success)
+        store.showToast("Saved “\(name)”")
+    }
+}
+
+// MARK: - Main camera format
+
+/// What the main camera can record right now, and how to change it safely.
+@MainActor
+private struct LeadFormat {
+    let path: WritableKeyPath<Setup, Setup.Camera>
+    let camera: Setup.Camera
+    let sizes: [[Int]]
+    let rates: [Double]
+    let colours: [Setup.Colour]
+    let codecs: [Setup.Codec]
+    let apertures: [Double]
+    let isoRange: ClosedRange<Double>
+    let canTrack: Bool
+    let isTracking: Bool
+    let hasTwoCameras: Bool
+
+    var fps: Double { camera.fps.isFinite && camera.fps > 0 ? camera.fps : 30 }
+
+    init(store: WitnessStore) {
+        let gear = store.gear
+        let setup = store.effectiveSetup()
+        let front = store.effectiveIsFront(for: setup)
+        path = setup.lead(front: front)
+        camera = setup[keyPath: path]
+        hasTwoCameras = store.captureCameras == .both
+
+        // Two cameras top out at 4K 30, so higher rates are not offered.
+        let two = hasTwoCameras
+        let formats = gear.formats(setup, path).filter { !two || $0.beside }
+        sizes = Gear.sizes(formats).filter { !two || $0[0] * $0[1] <= 3840 * 2160 }
+        rates = Gear.rates(formats, camera).filter { !two || $0 <= 30 }
+        let available = Gear.colours(formats, camera)
+        colours = [Setup.Colour.log2, .log, .hlg, .normal].filter { available.contains($0) }
+        codecs = gear.proRes ? Setup.Codec.allCases : [.hevc]
+
+        let lens = gear.lens(front: path == \Setup.face, camera.lens)
+        apertures = lens?.apertures ?? []
+        let low = max(20, lens?.iso.first ?? 25)
+        isoRange = low...max(low + 100, lens?.iso.last ?? 6400)
+
+        canTrack = !setup.beside && path == \Setup.back && !gear.live.isEmpty
+        isTracking = gear.tracks(setup, front: front)
+    }
+
+    /// Changes one value and moves the others to the nearest format the camera supports.
+    func update(_ store: WitnessStore, keep: Gear.Kept, _ change: (inout Setup.Camera) -> Void) {
+        store.updateSetup { setup in
+            change(&setup[keyPath: path])
+            var trial = setup
+            if hasTwoCameras { trial.live = false }
+            let formats = store.gear.formats(trial, path)
+            guard !formats.isEmpty else { return }
+            setup[keyPath: path] = Gear.nearest(formats, setup[keyPath: path], keep: keep, beside: hasTwoCameras)
+        }
+    }
+}
+
+// MARK: - Changes made in Pro
+
+private extension WitnessStore {
+    func screenBinding<Value>(_ path: WritableKeyPath<Setup.Screen, Value>) -> Binding<Value> {
+        Binding(
+            get: { self.setup.screen[keyPath: path] },
+            set: { next in self.updateSetup { $0.screen[keyPath: path] = next } }
+        )
+    }
+
+    /// The current setup with only Pro's own rows put back. Cameras, lenses, sound, files,
+    /// and everyday screen choices stay as they are.
+    private var proBaseline: Setup {
+        let made = ways.now.made
+        var next = setup
+        next.light.way = made.light.way
+        next.light.degrees = made.light.degrees
+        next.light.speed = made.light.speed
+        next.light.iso = made.light.iso
+        next.light.aperture = made.light.aperture
+        next.light.whiteByHand = made.light.whiteByHand
+        next.light.kelvin = made.light.kelvin
+        next.light.tint = made.light.tint
+        next.light.focus = made.light.focus
+        next.light.distance = made.light.distance
+        next.live = made.live
+        next.lidar = made.lidar
+        next.depth = made.depth
+        for path in [\Setup.face, \Setup.back, \Setup.room] as [WritableKeyPath<Setup, Setup.Camera>] {
+            next[keyPath: path].width = made[keyPath: path].width
+            next[keyPath: path].height = made[keyPath: path].height
+            next[keyPath: path].fps = made[keyPath: path].fps
+            next[keyPath: path].colour = made[keyPath: path].colour
+            next[keyPath: path].codec = made[keyPath: path].codec
+        }
+        next = fittingFormats(next)
+        next.screen.look = made.screen.look
+        next.screen.customLUT = made.screen.customLUT
+        next.screen.falseColor = made.screen.falseColor
+        next.screen.burnt = made.screen.burnt
+        next.screen.sharp = made.screen.sharp
+        next.screen.frame = made.screen.frame
+        return next
+    }
+
+    /// Moves each camera to a format this iPhone has, so an unsupported default never reads as a change.
+    private func fittingFormats(_ setup: Setup) -> Setup {
+        var next = setup
+        for path in [\Setup.face, \Setup.back, \Setup.room] as [WritableKeyPath<Setup, Setup.Camera>] {
+            let formats = gear.formats(next, path)
+            if !formats.isEmpty { next[keyPath: path] = Gear.nearest(formats, next[keyPath: path]) }
+        }
+        return next
+    }
+
+    /// Focus and Brightness live in Controls, so changing only those is not a Pro change.
+    var hasProChanges: Bool {
+        var baseline = proBaseline
+        baseline.light.focus = setup.light.focus
+        baseline.light.distance = setup.light.distance
+        // A LUT that is loaded but not in use changes nothing.
+        if setup.screen.look != .customLUT { baseline.screen.customLUT = setup.screen.customLUT }
+        return baseline != fittingFormats(setup)
+    }
+
+    func resetProChanges() {
+        guard !phase.isBusy else { return }
+        let next = proBaseline
+        if next.screen.look == .customLUT, next.screen.customLUT != setup.screen.customLUT {
+            backend?.selectLUT(filename: next.screen.customLUT)
+        }
+        setup = next
+    }
+}
+
+// MARK: - Rows
+
+private struct SliderRow: View {
+    let title: String
+    let valueText: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var neutral: Double? = nil
+    let id: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            LabeledContent(title) {
+                Text(valueText).monospacedDigit()
+            }
+            .accessibilityHidden(true)
+            Slider(value: $value, in: range, neutralValue: neutral) {
+                Text(title)
+            }
+            .labelsHidden()
+            .accessibilityValue(valueText)
+            .accessibilityIdentifier(id)
+        }
+    }
+}
+
+private struct SegmentRow: View {
+    let title: String
+    let id: String
+    /// True is Manual.
+    @Binding var selection: Bool
+
+    var body: some View {
+        LabeledContent(title) {
+            Picker(title, selection: $selection) {
+                Text("Auto").tag(false)
+                Text("Manual").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityIdentifier(id)
+        }
+    }
+}
+
+/// A menu when there is a choice, plain text when there is not.
+private struct ChoiceRow<Item: Hashable>: View {
+    let title: String
+    let items: [Item]
+    let current: Item
+    let id: String
+    let label: (Item) -> String
+    let onSelect: (Item) -> Void
+
+    var body: some View {
+        let options = items.contains(current) ? items : [current] + items
+        Group {
+            if options.count > 1 {
+                Picker(title, selection: Binding(get: { current }, set: { onSelect($0) })) {
+                    ForEach(options, id: \.self) { Text(label($0)).tag($0) }
+                }
+                .tint(.secondary)
+            } else {
+                LabeledContent(title, value: label(current))
+            }
+        }
+        .monospacedDigit()
+        .accessibilityIdentifier(id)
     }
 }

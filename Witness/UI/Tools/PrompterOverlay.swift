@@ -44,23 +44,18 @@ struct PrompterOverlay: View {
             HStack(spacing: 7) {
                 Image(systemName: "text.alignleft")
                     .font(.system(size: 13, weight: .semibold))
-                Text("Write script")
+                Text("Write Script")
                     .font(.system(size: 14, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(WT.ink)
+            .foregroundStyle(.primary)
             .padding(.horizontal, 16)
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .tint(WT.ink)
-        .glassEffect(WT.interactiveGlass, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(WT.hairlineSoft, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        .glassEffect(WT.interactiveGlass, in: .capsule)
         .accessibilityIdentifier("prompter.write")
         .accessibilityLabel("Write script")
     }
@@ -145,12 +140,7 @@ struct PrompterOverlay: View {
         } else {
             content
                 .clipShape(shape)
-                .glassEffect(WT.strongGlass, in: shape)
-                .overlay {
-                    shape
-                        .strokeBorder(WT.hairlineStrong, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .glassEffect(WT.chromeGlass, in: shape)
         }
     }
 
@@ -334,8 +324,7 @@ struct PrompterOverlay: View {
                 .fill(WT.warn)
                 .frame(width: 4, height: 4)
             Text(cue)
-                .font(.system(size: 9, weight: .semibold))
-                .tracking(0.8)
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(WT.warn)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -384,8 +373,8 @@ struct PrompterOverlay: View {
                     .animation(WT.motion(WT.quick, reduce: reduceMotion), value: hasPendingCue)
 
                 Text(label)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -396,9 +385,9 @@ struct PrompterOverlay: View {
             Spacer(minLength: 8)
 
             Text("\(clampedIndex)/\(totalWords)")
-                .font(.system(size: 11, weight: .medium))
+                .font(.footnote)
                 .monospacedDigit()
-                .foregroundStyle(WT.inkTertiary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.trailing, 4)
@@ -798,7 +787,7 @@ private final class PrompterLayoutCache {
         var pendingCue: String?
 
         func appendPendingCue(_ rawName: String) {
-            let cue = rawName.uppercased()
+            let cue = rawName.capitalized
             guard !cue.isEmpty else { return }
             if let existing = pendingCue {
                 pendingCue = "\(existing) · \(cue)"

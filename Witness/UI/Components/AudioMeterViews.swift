@@ -182,7 +182,7 @@ struct CompactAudioMeterButton: View {
     nonisolated private static let labelGap: CGFloat = 2.0
     nonisolated private static let labelHeight: CGFloat = 8.0
     nonisolated private static let sideOverhang: CGFloat = 1.5
-    nonisolated private static let pillHeight: CGFloat = 40
+    nonisolated private static let pillHeight: CGFloat = 44
 
     var body: some View {
         Button(action: action) {
@@ -207,7 +207,7 @@ struct CompactAudioMeterButton: View {
             .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
             .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel(micDenied ? "Microphone off, open audio controls" : "Audio meters, open audio controls")
         .accessibilityValue(micDenied ? "" : accessibilitySummary)
         .accessibilityIdentifier("vf.audio_meter")
@@ -218,10 +218,9 @@ struct CompactAudioMeterButton: View {
             Image(systemName: "mic.slash.fill")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(WT.tally)
-            Text("OFF")
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(0.3)
-                .foregroundStyle(WT.ink)
+            Text("Off")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 12)
@@ -326,8 +325,8 @@ struct CompactAudioMeterButton: View {
 
 // MARK: - 2. Full-Size Console Audio Meter Bank
 
-/// Self-contained `WT.row` horizontal broadcast meter bank polling `MeterHub` at 24 Hz.
-/// Place directly on `WT.sheet` or `WT.base` rather than nesting inside `WitnessSection`.
+/// Horizontal broadcast meter bank polling `MeterHub` at 24 Hz. It draws no surface of its own,
+/// so place it in a `Form` row.
 struct ConsoleAudioMeterView: View {
     let meterHub: MeterHub
     let fallback: AudioMeterSnapshot
@@ -345,14 +344,6 @@ struct ConsoleAudioMeterView: View {
         ) { _ in
             let resolved = AudioMeterScale.resolveSnapshot(from: meterHub, fallback: fallback)
             meterBank(snapshot: resolved.snapshot, channels: resolved.channels)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-        .padding(.bottom, 12)
-        .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
         }
         .accessibilityIdentifier("audio.console_meters")
     }
@@ -417,13 +408,12 @@ struct ConsoleAudioMeterView: View {
 
                 if snapshot.integratedLUFS.isFinite && snapshot.integratedLUFS > -70 {
                     HStack(spacing: 4) {
-                        Text("LUFS-I")
-                            .font(WT.mono(9.5, weight: .semibold))
-                            .foregroundStyle(WT.inkTertiary)
-                        Text(WT.lufsString(snapshot.integratedLUFS))
-                            .font(WT.mono(11.5, weight: .semibold))
-                            .foregroundStyle(WT.ink)
+                        Text("Loudness")
+                            .foregroundStyle(.secondary)
+                        Text("\(WT.lufsString(snapshot.integratedLUFS)) LUFS")
                     }
+                    .font(.footnote)
+                    .monospacedDigit()
                     .lineLimit(1)
                 }
             }
@@ -446,20 +436,13 @@ struct ConsoleAudioMeterView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 28)
                 .background(
-                    anyClipped ? WT.tally.opacity(0.12) : WT.base,
+                    anyClipped ? AnyShapeStyle(WT.tally.opacity(0.16)) : AnyShapeStyle(.quaternary),
                     in: .capsule
                 )
-                .overlay {
-                    Capsule()
-                        .strokeBorder(
-                            anyClipped ? WT.tally.opacity(0.32) : WT.hairlineSoft,
-                            lineWidth: anyClipped ? 0.75 : WT.hairlineWidth
-                        )
-                }
                 .frame(minWidth: WT.hitMin, minHeight: WT.hitMin, alignment: .trailing)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(WitnessPressStyle())
+            .buttonStyle(.plain)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(resetAccessibilityLabel(totalClipped: totalClipped, anyClipped: anyClipped))
             .accessibilityIdentifier("audio.reset_clip")
@@ -472,11 +455,7 @@ struct ConsoleAudioMeterView: View {
         if snapshot.bitDepth > 0 {
             parts.append("\(snapshot.bitDepth)-bit")
         }
-        let strategy = snapshot.activeStrategy.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !strategy.isEmpty {
-            parts.append(strategy)
-        }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: ", ")
     }
 
     private func resetButtonTitle(totalClipped: Int, anyClipped: Bool) -> String {

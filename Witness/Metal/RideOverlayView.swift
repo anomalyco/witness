@@ -23,7 +23,6 @@ struct RideOverlayView: View {
     @State private var brightnessGuard: ScreenBrightnessGuard
     @State private var activePreset: RidePreset
     @State private var brightness: Double
-    @State private var edrHeadroom: Double = 1.0
     @State private var elevatorStage: ElevatorStage = .riding
     @State private var controlsVisible: Bool = true
     @State private var isAdjustingBrightness: Bool = false
@@ -155,11 +154,8 @@ struct RideOverlayView: View {
                         applyMaxBrightness(on: screen)
                     }
                 },
-                onTelemetry: { headroom, stage, token in
+                onTelemetry: { _, stage, token in
                     guard isMounted, !didDismiss else { return }
-                    if abs(edrHeadroom - headroom) >= 0.05 {
-                        edrHeadroom = headroom
-                    }
                     if token == engine.runToken, activePreset == .elevator, elevatorStage != stage {
                         withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
                             elevatorStage = stage
@@ -187,31 +183,34 @@ struct RideOverlayView: View {
     private var topBar: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 10) {
-                GlassPill(strong: true, horizontalPadding: 14, minHeight: 40) {
-                    HStack(spacing: 9) {
-                        Text(activePreset.title)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                            .accessibilityIdentifier("ride.preset_title")
-
-                        Rectangle()
-                            .fill(WT.hairlineStrong)
-                            .frame(width: 0.75, height: 12)
-                            .accessibilityHidden(true)
-
-                        Text(headroomText)
-                            .font(WT.mono(12, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityIdentifier("ride.headroom")
-                            .accessibilityLabel("EDR headroom \(headroomText)")
-                    }
+                GlassPill(horizontalPadding: 16, minHeight: WT.hitMin) {
+                    Text(activePreset.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("ride.preset_title")
                 }
 
                 Spacer(minLength: 12)
+
+                // Close keeps the light ready beside the shutter. This puts it away.
+                if !isEmbedded, store.setup.elevator.on {
+                    Button {
+                        WT.hapticLight()
+                        store.updateSetup { $0.elevator.on = false }
+                        dismissOverlay()
+                    } label: {
+                        Text("Turn Off")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: WT.hitMin)
+                            .glassEffect(WT.interactiveGlass, in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Removes the light button beside the shutter")
+                    .accessibilityIdentifier("ride.turn_off")
+                }
 
                 GlassIconButton(
                     symbol: "xmark",
@@ -269,7 +268,7 @@ struct RideOverlayView: View {
     }
 
     private var reduceMotionNote: some View {
-        GlassPill(strong: true, horizontalPadding: 12, minHeight: 28) {
+        GlassPill(horizontalPadding: 12, minHeight: 28) {
             Text("Flicker softened for Reduce Motion")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(WT.inkSecondary)
@@ -356,9 +355,9 @@ struct RideOverlayView: View {
             .accessibilityValue(WT.percentString(brightness))
 
             Text(WT.percentString(brightness))
-                .font(WT.mono(12, weight: .medium))
+                .font(.footnote.weight(.medium))
                 .monospacedDigit()
-                .foregroundStyle(WT.ink)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .frame(width: 40, alignment: .trailing)
                 .accessibilityHidden(true)
@@ -466,11 +465,6 @@ struct RideOverlayView: View {
     }
 
     // MARK: - Helpers & Transitions
-
-    private var headroomText: String {
-        let safe = (edrHeadroom.isFinite && edrHeadroom >= 1.0) ? edrHeadroom : 1.0
-        return String(format: "%.1f× EDR", safe)
-    }
 
     private var topTransition: AnyTransition {
         reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -10))
@@ -1551,10 +1545,6 @@ private struct RideActionCapsuleStyle: ViewModifier {
         if isPrimary {
             content
                 .background(WT.ink, in: .capsule)
-                .overlay {
-                    Capsule()
-                        .strokeBorder(Color.black.opacity(0.26), lineWidth: WT.hairlineWidth)
-                }
         } else {
             content
                 .glassEffect(isInteractive ? WT.strongGlass.interactive() : WT.strongGlass, in: .capsule)

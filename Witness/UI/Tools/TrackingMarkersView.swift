@@ -308,7 +308,7 @@ struct TrackingMarkersView: View {
                     .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(WitnessPressStyle())
+                .buttonStyle(.plain)
                 .accessibilityLabel("Configure tracking markers")
                 .accessibilityIdentifier("markers.config_toggle")
 
@@ -325,7 +325,7 @@ struct TrackingMarkersView: View {
                         .frame(width: WT.hitMin, height: WT.hitMin)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(WitnessPressStyle())
+                .buttonStyle(.plain)
                 .accessibilityLabel("Lock screen")
                 .accessibilityHint("Hides all controls. Hold top-left 1.2s or triple-tap to unlock.")
                 .accessibilityIdentifier("markers.lock")
@@ -344,17 +344,13 @@ struct TrackingMarkersView: View {
                         .frame(width: WT.hitMin, height: WT.hitMin)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(WitnessPressStyle())
+                .buttonStyle(.plain)
                 .accessibilityLabel("Close tracking markers")
                 .accessibilityIdentifier("markers.close")
             }
             .frame(height: WT.hitMin)
             .padding(.trailing, 2)
-            .glassEffect(WT.strongGlass, in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(WT.hairlineStrong, lineWidth: WT.hairlineWidth)
-            }
+            .glassEffect(WT.interactiveGlass, in: .capsule)
             .contentShape(Capsule())
         }
     }
@@ -438,12 +434,8 @@ struct TrackingMarkersView: View {
                 .layoutPriority(1)
         }
         .frame(maxWidth: 360)
-        .background(WT.sheet.opacity(0.96), in: panelShape)
         .clipShape(panelShape)
-        .overlay {
-            panelShape
-                .strokeBorder(WT.hairline, lineWidth: 0.75)
-        }
+        .glassEffect(WT.chromeGlass, in: panelShape)
         .contentShape(panelShape)
         .frame(maxHeight: maxPanelHeight, alignment: .bottom)
         .accessibilityIdentifier("markers.config_panel")
@@ -457,7 +449,7 @@ struct TrackingMarkersView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Style")
                     .font(WT.sectionFont())
-                    .foregroundStyle(WT.inkSecondary)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 4)
 
                 WitnessSegmentedBar(
@@ -493,7 +485,7 @@ struct TrackingMarkersView: View {
                             checkerLayout.columns,
                             checkerLayout.rows
                         ),
-                        subtitle: "Pure black/white · est. 460 ppi"
+                        subtitle: "Estimated from the screen size"
                     )
                 }
             } else {
@@ -566,8 +558,9 @@ struct TrackingMarkersView: View {
                             .accessibilityIdentifier("markers.tap_count")
                     }
                 }
-                .toggleStyle(.witness)
+                .witnessSwitch()
                 .padding(.horizontal, 14)
+                .frame(minHeight: WT.rowHeight)
                 .accessibilityLabel("Log actor taps, \(loggedTapCount) logged")
                 .accessibilityIdentifier("markers.log_taps")
             }
@@ -580,7 +573,7 @@ struct TrackingMarkersView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Background")
                 .font(WT.sectionFont())
-                .foregroundStyle(WT.inkSecondary)
+                .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
 
             HStack(spacing: 6) {
@@ -654,9 +647,9 @@ struct TrackingMarkersView: View {
             .accessibilityHint("Hold top-left 1.2s or triple-tap to unlock")
             .accessibilityIdentifier("markers.lock")
 
-            Text("Hold top-left 1.2s or triple-tap to unlock")
-                .font(.system(size: 11.5))
-                .foregroundStyle(WT.inkTertiary)
+            Text("Hold the top left corner or tap three times to unlock")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .multilineTextAlignment(.center)

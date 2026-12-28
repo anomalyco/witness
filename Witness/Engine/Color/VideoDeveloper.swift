@@ -8,6 +8,7 @@ import Foundation
 import ImageIO
 import Metal
 import Photos
+import QuickLookThumbnailing
 import UIKit
 import VideoToolbox
 import os
@@ -436,7 +437,38 @@ final class VideoDeveloper: @unchecked Sendable {
                 return image
             }
         }
-        return nil
+
+        // Room and Object scans have no picture of their own, so draw one from the finished model.
+        guard !Task.isCancelled, !AppForegroundGate.isBackgrounded,
+              let modelURL = Self.resolveModelURL(for: bundle, fileManager: fm) else { return nil }
+        let key = Self.thumbnailCacheKey(url: modelURL, maxPx: maxPx, tag: "model")
+        if let cached = thumbnailCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = await Self.generateModelThumbnail(url: modelURL, maxPixelSize: maxPx) else { return nil }
+        storeThumbnail(image, forKey: key)
+        return image
+    }
+
+    private static func resolveModelURL(for bundle: RecordingBundle, fileManager fm: FileManager) -> URL? {
+        ["scan/roomplan/room.usdz", "scan/roomplan/room_parametric.usdz", "scan/object/object.usdz", "scan/room.usdz"]
+            .map { bundle.url.appending(path: $0) }
+            .first { fm.fileExists(atPath: $0.path) }
+    }
+
+    private static func generateModelThumbnail(url: URL, maxPixelSize: Int) async -> UIImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: maxPixelSize, height: maxPixelSize),
+            scale: 1,
+            representationTypes: .thumbnail
+        )
+        do {
+            return try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+        } catch {
+            AppLogger.debug("color", "Model thumbnail failed for \(url.lastPathComponent): \(error.localizedDescription)")
+            return nil
+        }
     }
 
     private func generateVideoThumbnail(

@@ -18,9 +18,9 @@ struct ScopeOverlayView: View {
     @GestureState private var isDragging = false
 
     private static let cardWidth: CGFloat = 184
-    private static let cardHeight: CGFloat = 108
+    private static let cardHeight: CGFloat = 112
     private static let cornerRadius: CGFloat = 12
-    private static let headerHeight: CGFloat = 18
+    private static let headerHeight: CGFloat = 21
     private static let fallbackMaxOffsetX: CGFloat = 160
     private static let fallbackMaxOffsetY: CGFloat = 200
 
@@ -48,10 +48,6 @@ struct ScopeOverlayView: View {
         return VStack(spacing: 0) {
             headerBar
 
-            Rectangle()
-                .fill(WT.hairlineSoft)
-                .frame(height: WT.hairlineWidth)
-
             TimelineView(.animation(minimumInterval: 1.0 / 18.0, paused: isPaused)) { _ in
                 let snapshot = scopeBox.latest()
                 plotContent(snapshot: snapshot)
@@ -61,10 +57,7 @@ struct ScopeOverlayView: View {
         }
         .frame(width: Self.cardWidth, height: Self.cardHeight)
         .clipShape(shape)
-        .glassEffect(WT.strongGlass, in: shape)
-        .overlay {
-            shape.strokeBorder(WT.hairlineStrong, lineWidth: WT.hairlineWidth)
-        }
+        .glassEffect(WT.chromeGlass, in: shape)
         .contentShape(shape)
         .onTapGesture(count: 2) {
             resetOffset()
@@ -102,33 +95,31 @@ struct ScopeOverlayView: View {
     private var headerTitle: String {
         switch mode {
         case .off: ""
-        case .histogram: "HIST"
-        case .waveform: "WFM"
-        case .parade: "RGB PARADE"
+        case .histogram: "Histogram"
+        case .waveform: "Waveform"
+        case .parade: "RGB parade"
         }
     }
 
     private var headerBar: some View {
         HStack(spacing: 4) {
             Text(headerTitle)
-                .font(WT.mono(9.5, weight: .semibold))
-                .tracking(0.5)
-                .foregroundStyle(WT.inkSecondary)
+                .font(WT.label(11, weight: .semibold))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
 
             Spacer(minLength: 4)
 
             if mode == .waveform || mode == .parade {
                 Text("IRE")
-                    .font(WT.mono(8, weight: .medium))
-                    .tracking(0.3)
-                    .foregroundStyle(WT.inkTertiary)
+                    .font(WT.label(9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
             Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 8.5, weight: .medium))
-                .foregroundStyle(WT.inkTertiary)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 9)
         .frame(height: Self.headerHeight)
@@ -442,7 +433,7 @@ private struct IREAxisLabelsView: View {
     private func drawLabel(_ text: String, atY y: CGFloat, rightX: CGFloat, in context: GraphicsContext) {
         let resolved = context.resolve(
             Text(text)
-                .font(WT.mono(7.5, weight: .medium))
+                .font(WT.label(7.5, weight: .medium))
                 .foregroundStyle(WT.inkSecondary.opacity(0.82))
         )
         context.draw(resolved, at: CGPoint(x: rightX, y: y), anchor: .trailing)
@@ -724,7 +715,7 @@ struct FalseColorLegendView: View {
                             if let label = band.label {
                                 Text(label)
                                     .font(WT.label(8.5, weight: .medium))
-                                    .foregroundStyle(WT.ink.opacity(0.84))
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                     .fixedSize()
                             }
@@ -738,10 +729,7 @@ struct FalseColorLegendView: View {
         .frame(maxWidth: 280)
         .frame(height: 28)
         .clipShape(shape)
-        .glassEffect(WT.strongGlass, in: shape)
-        .overlay {
-            shape.strokeBorder(WT.hairlineStrong, lineWidth: WT.hairlineWidth)
-        }
+        .glassEffect(WT.chromeGlass, in: shape)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("vf.false_color_legend")

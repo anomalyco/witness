@@ -259,7 +259,6 @@ enum COLMAPExporter {
             guard let d = distortionK1K2, d.0.isFinite, d.1.isFinite else { return nil }
             return d
         }()
-        let modelName = validDistortion != nil ? "OPENCV" : "PINHOLE"
 
         // 1. sparse/0/cameras.txt
         let cameraEntries: [(id: Int, fx: Double, fy: Double, cx: Double, cy: Double)]
@@ -313,13 +312,16 @@ enum COLMAPExporter {
         try Data(imagesTxt.utf8).write(to: sparseDir.appending(path: "images.txt"), options: .atomic)
 
         // 3. sparse/0/points3D.txt (sampled from mesh vertices with RGB colors)
+        // The same points go into sparse_pc.ply (position and RGB only), so splat tools start from the scan.
         var pointLines = String()
         var pointCount = 0
+        var plyBody = Data()
         if let mesh, !mesh.vertices.isEmpty {
             let totalV = mesh.vertices.count
             let hasColors = mesh.hasColors
             let target = min(totalV, maxPoints3D)
             pointLines.reserveCapacity(target * 48)
+            plyBody.reserveCapacity(target * 15)
             for k in 0..<target {
                 let vi = totalV <= maxPoints3D
                     ? k
@@ -334,6 +336,10 @@ enum COLMAPExporter {
                     Double(v.x), Double(v.y), Double(v.z),
                     UInt32(c.x), UInt32(c.y), UInt32(c.z)
                 )
+                for value in [v.x, v.y, v.z] {
+                    withUnsafeBytes(of: value.bitPattern.littleEndian) { plyBody.append(contentsOf: $0) }
+                }
+                plyBody.append(contentsOf: [c.x, c.y, c.z])
             }
         }
         var pointsTxt = "# 3D point list with one line of data per point:\n"
@@ -341,6 +347,22 @@ enum COLMAPExporter {
         pointsTxt += "# Number of points: \(pointCount), mean track length: 0\n"
         pointsTxt += pointLines
         try Data(pointsTxt.utf8).write(to: sparseDir.appending(path: "points3D.txt"), options: .atomic)
+        if pointCount > 0 {
+            let plyHeader = """
+            ply
+            format binary_little_endian 1.0
+            element vertex \(pointCount)
+            property float x
+            property float y
+            property float z
+            property uchar red
+            property uchar green
+            property uchar blue
+            end_header
+
+            """
+            try (Data(plyHeader.utf8) + plyBody).write(to: dir.appending(path: "sparse_pc.ply"), options: .atomic)
+        }
 
         // 4. transforms.json (Nerfstudio / 3DGS format; 4x4 row-major ARKit/OpenGL camera-to-world)
         // Nerfstudio requires either every frame or no frame to carry depth_file_path.
@@ -379,7 +401,12 @@ enum COLMAPExporter {
         }
 
         var transforms: [String: Any] = [
-            "camera_model": modelName,
+            // Always OPENCV: some splat readers reject PINHOLE here. Zeros mean no known distortion.
+            "camera_model": "OPENCV",
+            "k1": validDistortion?.0 ?? 0.0,
+            "k2": validDistortion?.1 ?? 0.0,
+            "p1": 0.0,
+            "p2": 0.0,
             "fl_x": meanFx,
             "fl_y": meanFy,
             "cx": meanCx,
@@ -388,11 +415,8 @@ enum COLMAPExporter {
             "h": height,
             "frames": framesJSON,
         ]
-        if let (k1, k2) = validDistortion {
-            transforms["k1"] = k1
-            transforms["k2"] = k2
-            transforms["p1"] = 0.0
-            transforms["p2"] = 0.0
+        if pointCount > 0 {
+            transforms["ply_file_path"] = "sparse_pc.ply"
         }
         if hasAllDepths {
             transforms["depth_unit_scale_factor"] = 0.001
@@ -668,7 +692,7 @@ enum COLMAPExporter {
         }
 
         progress(0.86, "Writing COLMAP sparse model")
-        let distortion = loadDistortionK1K2(from: bundleURL.appending(path: "lenses.json"))
+        let distortion = usedScanSource ? nil : loadDistortionK1K2(bundleURL: bundleURL, camera: "back")
         let exportMesh: MeshData? = {
             if !usedScanSource && !detail.scanSharesSpace {
                 let hasScanMesh = fm.fileExists(atPath: bundleURL.appending(path: "scan/room_colored.ply").path)
@@ -1062,11 +1086,17 @@ enum COLMAPExporter {
 
     // MARK: - Lens Distortion Loading
 
-    private static func loadDistortionK1K2(from lensesURL: URL) -> (Double, Double)? {
-        // Only apply BuiltInWideAngleCamera distortion; fall back to PINHOLE (`nil`) if absent
-        // rather than misapplying UltraWide/Telephoto distortion coefficients.
-        guard let root = SafeJSON.readDictionary(from: lensesURL),
-              let card = root["AVCaptureDeviceTypeBuiltInWideAngleCamera"] as? [String: Any],
+    /// Distortion for the lens that filmed the source video. `nil` (written as zeros) for ARKit video,
+    /// an unknown lens, or footage the phone already corrected, rather than applying the wrong lens.
+    private static func loadDistortionK1K2(bundleURL: URL, camera: String) -> (Double, Double)? {
+        guard let take = SafeJSON.readDictionary(from: bundleURL.appending(path: "take/info.json")),
+              take["path"] as? String != "live",
+              let source = (take["cameras"] as? [String: [String: Any]])?[camera],
+              source["distortion_corrected"] as? Bool == false,
+              (intValue(source["active_stabilization"]) ?? 0) == 0,
+              let lens = source["type"] as? String,
+              let root = SafeJSON.readDictionary(from: bundleURL.appending(path: "lenses.json")),
+              let card = root[lens] as? [String: Any],
               let rawTable = card["distortion_table"] as? [Any] else { return nil }
         let table = rawTable.compactMap(doubleValue)
         guard table.count >= 4,

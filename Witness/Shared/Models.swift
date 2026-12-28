@@ -218,7 +218,7 @@ struct HealthIssue: Codable, Equatable, Identifiable, Sendable {
 
 struct TakeHealth: Codable, Equatable, Sendable {
     var grade: HealthGrade = .clean
-    var summary: String = "All streams intact"
+    var summary: String = "Good take. No problems found."
     var issues: [HealthIssue] = []
     var manifestVerified: Bool?
 }
@@ -913,7 +913,7 @@ struct OffloadStatus: Equatable, Sendable {
     var urlString: String = ""
     var port: UInt16 = 0
     var pin: String = ""
-    var requirePIN: Bool = false
+    var requirePIN: Bool = true
     var activeConnections: Int = 0
     var bytesSent: Int64 = 0
     var speedMBps: Double = 0
@@ -934,40 +934,71 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
     case hdriEXR
     case hdriHDR
     case audioStems
+    case rawZip, blenderZip, afterEffectsZip, premiereZip, houdiniZip
+    case resolveZip, finalCutZip, openUSDZip, nukeZip
+    case floorPlanPDF, floorPlanSVG, setReportPDF, setReportCSV, liveLinkFaceCSV
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .witnessBundle: "Witness Bundle (.witness)"
-        case .photosRec709: "Save Video · Rec.709"
-        case .photosAgX: "Save Video · AgX"
-        case .photosHDR: "Save Video · Original HDR"
+        case .witnessBundle: "Original Recording (.witness)"
+        case .photosRec709: "Save Video to Photos"
+        case .photosAgX: "Save Video · Soft Highlights"
+        case .photosHDR: "Save HDR Video"
         case .vfxPackZip: "VFX Pack (USD + AE + Blender)"
-        case .meshUSDZ: "3D Mesh · USDZ"
-        case .meshGLB: "3D Mesh · GLB (glTF 2.0)"
-        case .meshPLY: "3D Mesh · PLY (Color + Class)"
-        case .meshOBJ: "3D Mesh · OBJ"
-        case .colmap3DGS: "COLMAP / 3DGS Pack"
-        case .hdriEXR: "HDRI · Linear OpenEXR (.exr)"
-        case .hdriHDR: "HDRI · Radiance (.hdr)"
-        case .audioStems: "Audio Stems (24-bit WAV)"
+        case .meshUSDZ: "3D Model (USDZ)"
+        case .meshGLB: "3D Model (GLB)"
+        case .meshPLY: "3D Model (PLY)"
+        case .meshOBJ: "3D Model (OBJ)"
+        case .colmap3DGS: "Gaussian Splat Dataset"
+        case .hdriEXR: "Light Map (EXR)"
+        case .hdriHDR: "Light Map (HDR)"
+        case .audioStems: "Audio"
+        case .rawZip: "Raw Data"
+        case .blenderZip: "Blender"
+        case .afterEffectsZip: "After Effects"
+        case .premiereZip: "Premiere Pro"
+        case .houdiniZip: "Houdini"
+        case .resolveZip: "DaVinci Resolve"
+        case .finalCutZip: "Final Cut Pro"
+        case .openUSDZip: "Unreal, Maya & OpenUSD"
+        case .nukeZip: "Nuke"
+        case .floorPlanPDF: "Floor Plan (PDF)"
+        case .floorPlanSVG: "Floor Plan (SVG)"
+        case .setReportPDF: "Set Report (PDF)"
+        case .setReportCSV: "Set Report (CSV)"
+        case .liveLinkFaceCSV: "Face Animation (CSV)"
         }
     }
     var subtitle: String {
         switch self {
-        case .witnessBundle: "Raw package for VFX & 3D pipelines"
-        case .photosRec709: "SDR MP4 to Photos"
-        case .photosAgX: "Filmic roll-off MP4 to Photos"
-        case .photosHDR: "Preserves 10-bit HLG when shot in HDR"
+        case .witnessBundle: "Opens in Witness on another iPhone"
+        case .photosRec709: "Standard color, ready to share"
+        case .photosAgX: "Gentler contrast for bright scenes"
+        case .photosHDR: "Keeps the full HDR picture"
         case .vfxPackZip: "MP4, camera & room .usda, .jsx, .py, JSON"
-        case .meshUSDZ: "Apple / RealityKit / Quick Look"
-        case .meshGLB: "Blender, Unreal, web, vertex colors"
-        case .meshPLY: "Binary LE with normals, RGB, confidence"
-        case .meshOBJ: "Y-up metres with normals & groups"
-        case .colmap3DGS: "Sharp keyframes, sparse/0, transforms.json"
-        case .hdriEXR: "16-bit half-float 2:1 equirectangular"
-        case .hdriHDR: "32-bit RLE RGBE equirectangular"
-        case .audioStems: "Front, back, FOA, room tone, IR"
+        case .meshUSDZ: "Opens on iPhone, iPad and Mac"
+        case .meshGLB: "For Blender, Unreal and the web"
+        case .meshPLY: "Points and surface with color"
+        case .meshOBJ: "Works in almost every 3D app"
+        case .colmap3DGS: "Photos and camera positions for COLMAP tools"
+        case .hdriEXR: "Full-range 360° lighting"
+        case .hdriHDR: "360° lighting for older apps"
+        case .audioStems: "Every microphone, room tone and room echo"
+        case .rawZip: "Every file from this recording"
+        case .blenderZip: "Video, camera, 3D scan, lighting and sound"
+        case .afterEffectsZip: "Video, camera and sound, with a setup script"
+        case .premiereZip: "Synced cameras and sound on a timeline"
+        case .houdiniZip: "Video, camera, 3D scan and lighting"
+        case .resolveZip: "Synced cameras and sound on a timeline"
+        case .finalCutZip: "Synced cameras and sound on a timeline"
+        case .openUSDZip: "Camera and 3D scan as OpenUSD"
+        case .nukeZip: "Video, camera and lighting"
+        case .floorPlanPDF: "Walls, doors and windows with sizes"
+        case .floorPlanSVG: "Editable drawing for design apps"
+        case .setReportPDF: "Lens, light and slate details to print"
+        case .setReportCSV: "The same details as a spreadsheet"
+        case .liveLinkFaceCSV: "Expressions for Unreal Engine"
         }
     }
 }
@@ -980,6 +1011,8 @@ struct ExportOptions: Equatable, Sendable {
     var includeDepthInColmap: Bool = true
     var plyASCII: Bool = false
     var copyToStorageTargetID: String?
+    /// Off by default. When false, coordinates are removed from the exported copy.
+    var includeLocation: Bool = false
 }
 
 struct ExportProgress: Equatable, Sendable {
@@ -1066,6 +1099,8 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var url: URL
     var name: String
     var date: Date
+    /// Name the person gave this recording (`info.json` "title").
+    var title: String? = nil
     var modeName: String
     var mainKind: String // "phone front", "phone back", "other camera", ""
     var parts: [String]
@@ -1098,6 +1133,7 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var notes: String
     var primaryVideoURL: URL?
     var primaryColorSpace: ColorDescriptor.Space
+    var hasBothCameras: Bool = false
 }
 
 struct RecordingDetail: Equatable, Sendable {
@@ -1324,7 +1360,7 @@ struct LaunchOptions: Equatable, Sendable {
     var refused = false
     var mode: CaptureMode?
     var submode: String?
-    var screen: String? // main, pro, audio, slate, markers, ruler, flicker, acam, calibration, prompter, library, inspector, offload, export, settings, onboarding, doitall, tools
+    var screen: String? // main, controls, tools, library, inspector, files, export, offload, settings, onboarding, audio, slate, markers, ruler, flicker, acam, calibration, prompter, doitall
     var tab: String?
     var overlays: Set<String> = [] // falsecolor, zebras, peaking, waveform, histogram, parade, guides, level, pip, safe, grid, all
     var lut: Setup.Screen.PreviewLook?
@@ -1337,6 +1373,7 @@ struct LaunchOptions: Equatable, Sendable {
     var gearPath: String?
     var frameGuide: Setup.Screen.Frame?
     var tallSheet = false
+    var setupMode: AppSetupMode? // -setup companion|solo|scan
 
     static func current(args: [String] = ProcessInfo.processInfo.arguments) -> LaunchOptions {
         var o = LaunchOptions()
@@ -1351,9 +1388,12 @@ struct LaunchOptions: Equatable, Sendable {
         o.refused = args.contains("-refused")
         o.startRecording = args.contains("-recording")
         o.tallSheet = args.contains("-tall")
+        o.setupMode = val("-setup").flatMap { AppSetupMode(rawValue: $0.lowercased()) }
         if args.contains("-front") { o.front = true }
         if args.contains("-back") { o.front = false }
-        if let m = val("-mode") { o.mode = CaptureMode(rawValue: m.lowercased()) }
+        if let m = val("-mode")?.lowercased() {
+            o.mode = CaptureMode(rawValue: ["capture": "take", "both": "dual", "light": "hdri"][m] ?? m)
+        }
         o.submode = val("-submode")?.lowercased()
         o.screen = val("-screen")?.lowercased() ?? val("-sheet")?.lowercased()
         o.tab = val("-tab")?.lowercased() ?? val("-page")?.lowercased()
@@ -1443,6 +1483,7 @@ func softLeaf(_ label: String, onError: ((String) -> Void)? = nil, _ work: () ->
 enum Formatters {
     static func bytes(_ count: Int64) -> String {
         guard count > 0 else { return "0 B" }
+        if count < 1000 { return "<1 KB" }
         let f = ByteCountFormatter()
         f.countStyle = .file
         f.allowedUnits = [.useKB, .useMB, .useGB, .useTB]

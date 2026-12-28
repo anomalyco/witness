@@ -179,6 +179,7 @@ enum BundleLibrary {
         let flagged = info["flagged"] as? Bool ?? false
         let isSimulated = info["is_simulated"] as? Bool ?? false
         let notes = info["notes"] as? String ?? ""
+        let title = (info["title"] as? String).flatMap(cleanTitle)
 
         let verdictDict = (info["verdict"] as? [String: Any]) ?? (takeInfo?["verdict"] as? [String: Any])
         let verdictWord = verdictDict?["word"] as? String
@@ -223,6 +224,7 @@ enum BundleLibrary {
             url: url,
             name: name,
             date: date,
+            title: title,
             modeName: modeName,
             mainKind: mainKind,
             parts: parts,
@@ -254,7 +256,10 @@ enum BundleLibrary {
             slateCode: slateCode,
             notes: notes,
             primaryVideoURL: primaryVideoURL,
-            primaryColorSpace: primaryColor
+            primaryColorSpace: primaryColor,
+            hasBothCameras: fm.fileExists(atPath: url.appending(path: "take/face.mov").path)
+                && (fm.fileExists(atPath: url.appending(path: "take/room.mov").path)
+                    || fm.fileExists(atPath: url.appending(path: "take/back.mov").path))
         )
     }
 
@@ -670,6 +675,43 @@ enum BundleLibrary {
             if !touched.isEmpty {
                 refreshManifestEntries(in: bundle.url, relPaths: touched)
             }
+        }
+    }
+
+    static let maxTitleLength = 80
+
+    /// Trims a person's name for a recording to one line of 80 characters; nil when nothing is left.
+    private static func cleanTitle(_ raw: String) -> String? {
+        let line = raw.split(whereSeparator: \.isNewline).joined(separator: " ")
+        let trimmed = String(line.trimmingCharacters(in: .whitespaces).prefix(maxTitleLength))
+            .trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Writes the optional "title" in info.json, or removes it when empty. The folder keeps its name,
+    /// because its path identifies the recording. Returns false when nothing could be saved.
+    static func rename(_ bundle: RecordingBundle, to title: String) async -> Bool {
+        await ManifestEngine.withSerializedAccess(for: bundle.url) {
+            let infoURL = bundle.url.appending(path: "info.json")
+            var info: [String: Any]
+            switch SafeJSON.readDictionaryResult(from: infoURL) {
+            case .value(let dict):
+                info = dict
+            case .missing:
+                info = ["format": "witness", "version": 2]
+            case .readError(let error):
+                AppLogger.error("library", "rename aborted for \(bundle.name): info.json unreadable (\(error.localizedDescription))")
+                return false
+            case .parseError(let error):
+                AppLogger.error("library", "rename aborted for \(bundle.name): info.json malformed (\(error?.localizedDescription ?? "invalid JSON"))")
+                return false
+            }
+            let next = cleanTitle(title)
+            guard next != info["title"] as? String else { return true }
+            info["title"] = next
+            guard SafeJSON.write(info, to: infoURL) else { return false }
+            refreshManifestEntries(in: bundle.url, relPaths: ["info.json"])
+            return true
         }
     }
 
@@ -1090,14 +1132,14 @@ enum BundleLibrary {
         let issues = decodeIssues(info["health_issues"])
         if let raw = info["health"] as? String, let grade = HealthGrade(rawValue: raw) {
             let summary: String = {
-                if let s = info["health_summary"] as? String, !s.isEmpty { return s }
+                if let s = info["health_summary"] as? String, !s.isEmpty { return HealthEvaluator.plainSummary(s) }
                 switch grade {
-                case .clean: return "All streams intact"
+                case .clean: return HealthEvaluator.cleanSummary
                 case .drops: return droppedTotal == 1 ? "1 dropped frame" : "\(max(1, droppedTotal)) dropped frames"
                 case .warn:
                     if issues.count == 1 { return issues[0].title }
                     if issues.count > 1 { return "\(issues.count) warnings" }
-                    return recovered ? "Recovered after crash" : "Check warnings"
+                    return recovered ? "Recovered after an interruption" : "Check warnings"
                 }
             }()
             return (grade, summary)
@@ -1106,14 +1148,14 @@ enum BundleLibrary {
             return (.drops, droppedTotal == 1 ? "1 dropped frame" : "\(droppedTotal) dropped frames")
         }
         if unfinished { return (.warn, "Unfinished recording") }
-        if recovered { return (.warn, "Recovered after crash") }
+        if recovered { return (.warn, "Recovered after an interruption") }
         if let peak = (takeInfo?["sound_peak"] as? NSNumber)?.doubleValue, peak < 0.002 {
-            return (.warn, "Silent audio")
+            return (.warn, "No sound recorded")
         }
         if (takeInfo?["microphones"] as? String) == "same" {
-            return (.warn, "Identical dual-mic tracks")
+            return (.warn, "Front and back mics recorded the same sound")
         }
-        return (.clean, "All streams intact")
+        return (.clean, HealthEvaluator.cleanSummary)
     }
 
     private static func decodeIssues(_ raw: Any?) -> [HealthIssue] {
@@ -1484,5 +1526,320 @@ enum BundleLibrary {
         let f2 = ISO8601DateFormatter()
         f2.formatOptions = [.withInternetDateTime]
         return f2.date(from: s)
+    }
+}
+
+// MARK: - Browse Files & Export Availability
+
+extension BundleLibrary {
+    /// Every file in a recording with a plain name, grouped for Browse Files. Empty groups are left out.
+    static func fileGroups(for bundle: RecordingBundle) async -> [BundleFileGroup] {
+        await Task.detached(priority: .userInitiated) {
+            let root = bundle.url
+            var files = (try? ManifestEngine.eligibleFiles(in: root)) ?? []
+            let manifestURL = root.appending(path: ManifestEngine.filename)
+            if let size = fileSize(manifestURL) {
+                files.append((relPath: ManifestEngine.filename, url: manifestURL, size: size))
+            }
+            var byKind: [BundleFileGroup.Kind: [BundleFileItem]] = [:]
+            for file in files {
+                byKind[BundleFileGroup.Kind(relPath: file.relPath), default: []].append(BundleFileItem(
+                    relPath: file.relPath,
+                    url: file.url,
+                    sizeBytes: file.size ?? 0,
+                    title: plainFileName(file.relPath)
+                ))
+            }
+            return BundleFileGroup.Kind.allCases.compactMap { kind in
+                guard let items = byKind[kind], !items.isEmpty else { return nil }
+                return BundleFileGroup(kind: kind, items: items.sorted {
+                    $0.relPath.localizedStandardCompare($1.relPath) == .orderedAscending
+                })
+            }
+        }.value
+    }
+
+    /// Works out what a recording can really export. Reads file headers and the ends of tables, never whole meshes.
+    static func exportAvailability(for bundle: RecordingBundle) async -> ExportAvailability {
+        await Task.detached(priority: .userInitiated) {
+            let root = bundle.url
+            var out = ExportAvailability()
+
+            out.totalBytes = ((try? ManifestEngine.eligibleFiles(in: root)) ?? []).reduce(0) { $0 + ($1.size ?? 0) }
+            if out.totalBytes == 0 { out.totalBytes = bundle.sizeBytes }
+
+            let video = bundle.primaryVideoURL.flatMap { has($0, minBytes: 256) ? $0 : nil }
+            out.hasVideo = video != nil
+            out.isHDRVideo = video != nil && [.hlgBT2020, .pqBT2020].contains(bundle.primaryColorSpace)
+
+            let takeTracked = has(root.appending(path: "take/back.mov"), minBytes: 256)
+                && hasPoseRows(root.appending(path: "take/path.csv"))
+            let scanPoses = hasPoseRows(root.appending(path: "scan/path.csv"))
+            let scanTracked = scanPoses && has(root.appending(path: "scan/room.mov"), minBytes: 256)
+            if let video {
+                let role = video.deletingPathExtension().lastPathComponent
+                let part = video.deletingLastPathComponent().lastPathComponent
+                if (part == "take" && role == "back" && takeTracked) || (part == "scan" && scanTracked) {
+                    out.cameraTrack = .position
+                } else if part == "take", attitudeCovers(role: role, in: root) {
+                    out.cameraTrack = .rotationOnly
+                }
+            }
+
+            out.hasMesh = hasMeshFaces(in: root)
+            out.canExportUSDZ = out.hasMesh || usdzCandidates.contains { has(root.appending(path: $0)) }
+            out.canExportCOLMAP = takeTracked || scanTracked || hasPosedKeyframes(in: root, scanPoses: scanPoses)
+
+            if measuredPlan(in: root) != nil {
+                out.floorPlan = .measured
+            } else if out.hasMesh {
+                out.floorPlan = .slice
+            }
+
+            out.hasAudio = hasStem(in: root.appending(path: "audio"))
+            out.hasFaceCapture = faceCSV(in: root) != nil
+            out.hasEXR = ["hdri/env.exr", "hdri/probe.exr"].contains { has(root.appending(path: $0)) }
+            out.hasRadiance = ["hdri/env.hdr", "hdri/probe.hdr"].contains { has(root.appending(path: $0)) }
+            out.hasLocationData = LocationScrubber.hasLocation(in: root)
+            return out
+        }.value
+    }
+
+    /// Ready-made models, best first, for recordings without a mesh of their own.
+    static let usdzCandidates = [
+        "scan/object/object.usdz",
+        "scan/roomplan/room.usdz",
+        "scan/roomplan/room_parametric.usdz",
+        "scan/room.usdz",
+    ]
+
+    /// The Room scan's plan, only when it has walls.
+    static func measuredPlan(in root: URL) -> FloorPlanExporter.Plan? {
+        for rel in ["scan/roomplan/room.json", "scan/room.json"] {
+            let url = root.appending(path: rel)
+            guard has(url), let plan = try? FloorPlanExporter.plan(roomJSON: url), !plan.walls.isEmpty else { continue }
+            return plan
+        }
+        return nil
+    }
+
+    /// The face capture table, only when it has at least one row.
+    static func faceCSV(in root: URL) -> URL? {
+        ["scan/face/face.csv", "scan/face.csv"]
+            .map { root.appending(path: $0) }
+            .first { !tableRows(at: $0, fromEnd: false).isEmpty }
+    }
+
+    /// Frame rate of a face capture, measured from its own timestamps.
+    static func faceFPS(of url: URL) -> Double {
+        let times = tableRows(at: url, fromEnd: false).compactMap { row in
+            row.count > 1 ? Double(row[1]) : nil
+        }
+        let steps = zip(times.dropFirst(), times).map { $0 - $1 }.filter { $0 > 0.0005 && $0.isFinite }.sorted()
+        guard !steps.isEmpty else { return 60 }
+        let measured = 1.0 / steps[steps.count / 2]
+        return [24.0, 25, 30, 50, 60].min { abs($0 - measured) < abs($1 - measured) } ?? 60
+    }
+
+    // MARK: File checks
+
+    private static func fileSize(_ url: URL) -> Int64? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+    }
+
+    private static func has(_ url: URL, minBytes: Int64 = 1) -> Bool {
+        (fileSize(url) ?? 0) >= minBytes
+    }
+
+    /// Complete data rows from the first or last 64 KB of a CSV, without its header.
+    private static func tableRows(at url: URL, fromEnd: Bool) -> [[Substring]] {
+        let window: UInt64 = 65_536
+        guard let size = fileSize(url), size > 0, let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        let start = fromEnd && UInt64(size) > window ? UInt64(size) - window : 0
+        guard (try? handle.seek(toOffset: start)) != nil,
+              let data = try? handle.read(upToCount: Int(window)) else { return [] }
+        var lines = String(decoding: data, as: UTF8.self)
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        // The first line is the header, or a row cut in half; the last may be cut in half too.
+        if !lines.isEmpty { lines.removeFirst() }
+        if start + UInt64(data.count) < UInt64(size), !lines.isEmpty { lines.removeLast() }
+        return lines.filter { !$0.isEmpty }.map { $0.split(separator: ",", omittingEmptySubsequences: false) }
+    }
+
+    /// The same 28 columns PathCSVReader needs.
+    private static func hasPoseRows(_ url: URL) -> Bool {
+        tableRows(at: url, fromEnd: false).contains { row in
+            row.count >= 28 && row[1...21].allSatisfy { Double($0.trimmingCharacters(in: .whitespaces))?.isFinite == true }
+        }
+    }
+
+    /// True when the motion log spans every frame of the take's video, so its rotation can stand in for tracking.
+    private static func attitudeCovers(role: String, in root: URL) -> Bool {
+        let motion = root.appending(path: "attitude.csv")
+        let frames = root.appending(path: "take/frames.csv")
+        func motionTime(_ row: [Substring]) -> Double? { row.count >= 5 ? Double(row[0]) : nil }
+        func frameTime(_ row: [Substring]) -> Double? { row.count > 2 && row[0] == role ? Double(row[2]) : nil }
+        guard let motionStart = tableRows(at: motion, fromEnd: false).lazy.compactMap(motionTime).first,
+              let motionEnd = tableRows(at: motion, fromEnd: true).last(where: { motionTime($0) != nil }).flatMap(motionTime),
+              let firstFrame = tableRows(at: frames, fromEnd: false).lazy.compactMap(frameTime).first,
+              let lastFrame = tableRows(at: frames, fromEnd: true).last(where: { frameTime($0) != nil }).flatMap(frameTime)
+        else { return false }
+        let info = SafeJSON.readDictionary(from: root.appending(path: "take/info.json"))
+        let shift = (info?["camera_clock_shift"] as? [NSNumber])?.first?.doubleValue ?? 0
+        let slack = 0.25
+        return motionStart <= firstFrame + shift + slack && motionEnd >= lastFrame + shift - slack
+    }
+
+    /// Checks the same files as loadMesh, in the same order: the first one with vertices decides.
+    private static func hasMeshFaces(in root: URL) -> Bool {
+        let ply = root.appending(path: "scan/room_colored.ply")
+        if let handle = try? FileHandle(forReadingFrom: ply) {
+            let head = (try? handle.read(upToCount: 4096)) ?? Data()
+            try? handle.close()
+            var counts: [Substring: Int] = [:]
+            for line in String(decoding: head, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                if line == "end_header" { break }
+                let words = line.split(separator: " ")
+                if words.count == 3, words[0] == "element" { counts[words[1]] = Int(words[2]) }
+            }
+            if counts["vertex", default: 0] > 0 { return counts["face", default: 0] > 0 }
+        }
+        for rel in ["scan/room.obj", "take/room.obj"] {
+            guard let data = try? Data(contentsOf: root.appending(path: rel), options: .mappedIfSafe) else { continue }
+            guard data.starts(with: Data("v ".utf8)) || data.range(of: Data("\nv ".utf8)) != nil else { continue }
+            return data.range(of: Data("\nf ".utf8)) != nil
+        }
+        return false
+    }
+
+    private static func hasPosedKeyframes(in root: URL, scanPoses: Bool) -> Bool {
+        let dir = root.appending(path: "scan/keyframes", directoryHint: .isDirectory)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let images = Set(names.filter { ["jpg", "jpeg", "png"].contains(($0 as NSString).pathExtension.lowercased()) })
+        guard !images.isEmpty else { return false }
+        if scanPoses { return true }
+        let info = SafeJSON.readDictionary(from: dir.appending(path: "keyframes.json"))
+        let rows = (info?["keyframes"] as? [[String: Any]]) ?? (info?["frames"] as? [[String: Any]]) ?? []
+        return rows.contains { row in
+            guard let name = ["file", "filename", "name", "path"].lazy.compactMap({ row[$0] as? String }).first,
+                  images.contains((name as NSString).lastPathComponent) else { return false }
+            return ["transform_c2w", "transform", "transform_matrix", "pose"].contains { row[$0] is [Any] }
+        }
+    }
+
+    private static func hasStem(in dir: URL) -> Bool {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return names.contains { name in
+            ["wav", "caf"].contains((name as NSString).pathExtension.lowercased())
+                && has(dir.appending(path: name), minBytes: 45)
+        }
+    }
+
+    // MARK: Plain file names
+
+    private static let plainNames: [String: String] = [
+        "take/face.mov": "Front camera",
+        "take/back.mov": "Back camera",
+        "take/room.mov": "Room camera",
+        "scan/room.mov": "Scan video",
+        "take/face_depth.bin": "Front depth",
+        "take/face_depth.csv": "Front depth times",
+        "take/face_depth_camera.json": "Front depth lens",
+        "take/room_depth.bin": "Room depth",
+        "take/room_depth.csv": "Room depth times",
+        "take/room_depth_camera.json": "Room depth lens",
+        "take/room_depth_confidence.bin": "Room depth confidence",
+        "take/room_depth_confidence.csv": "Room depth confidence times",
+        "scan/room_depth.bin": "Scan depth",
+        "scan/room_depth.csv": "Scan depth times",
+        "scan/room_depth_camera.json": "Scan depth lens",
+        "scan/room_depth_confidence.bin": "Scan depth confidence",
+        "scan/room_depth_confidence.csv": "Scan depth confidence times",
+        "scan/room.obj": "3D scan",
+        "take/room.obj": "3D scan from the take",
+        "scan/room_colored.ply": "3D scan in color",
+        "scan/room.glb": "3D scan (GLB)",
+        "scan/room.usdz": "3D scan (USDZ)",
+        "scan/world.arexperience": "Saved tracking map",
+        "scan/roomplan/room.usdz": "Room model",
+        "scan/roomplan/room_parametric.usdz": "Room model, simple shapes",
+        "scan/roomplan/room.json": "Room measurements",
+        "scan/object/object.usdz": "Object model",
+        "scan/face/neutral.obj": "Neutral face",
+        "scan/face/face.csv": "Face expressions",
+        "scan/face.csv": "Face expressions",
+        "scan/face/face_vertices.f32": "Face shape for each frame",
+        "scan/face_vertices.f32": "Face shape for each frame",
+        "scan/face/face_topology.json": "Face shape layout",
+        "scan/face_topology.json": "Face shape layout",
+        "scan/keyframes/keyframes.json": "Scan photo positions",
+        "scan/lighting.csv": "Light readings",
+        "hdri/env.exr": "Light map (EXR)",
+        "hdri/env.hdr": "Light map (HDR)",
+        "hdri/env_preview.png": "Light map preview",
+        "hdri/probe.exr": "Quick light map (EXR)",
+        "hdri/probe.hdr": "Quick light map (HDR)",
+        "hdri/probe_preview.png": "Quick light map preview",
+        "hdri/coverage.json": "Light map coverage",
+        "hdri/sh_lighting.json": "Light summary",
+        "audio/front.wav": "Front microphone",
+        "audio/back.wav": "Back microphone",
+        "audio/stereo.wav": "Stereo sound",
+        "audio/external.wav": "External microphone",
+        "audio/room_tone.wav": "Room tone",
+        "audio/room_tone.json": "Room tone details",
+        "audio/info.json": "Sound details",
+        "audio/wild_tracks.json": "Wild track list",
+        "take/path.csv": "Camera movement",
+        "scan/path.csv": "Scan movement",
+        "attitude.csv": "Phone rotation",
+        "imu.csv": "Motion sensors",
+        "height.csv": "Height changes",
+        "sensors/attitude_heading.csv": "Compass and location",
+        "sensors/altitude_abs.csv": "Altitude",
+        "sensors/telemetry.csv": "Phone temperature and storage",
+        "survey/points.csv": "Measured points",
+        "survey/points.json": "Measured points and height",
+        "take/frames.csv": "Frame times",
+        "take/frames_v2.csv": "Frame times and exposure",
+        "take/drops.csv": "Missed frames",
+        "scan/drops.csv": "Missed scan frames",
+        "take/ride.csv": "Practical light timing",
+        "take/practical_light.json": "Practical light settings",
+        "take/info.json": "Take details",
+        "scan/info.json": "Scan details",
+        "info.json": "Recording details",
+        "events.csv": "Markers",
+        "journal.jsonl": "Recording log",
+        "clock_sync.json": "Clock sync",
+        "lenses.json": "Lens data",
+        "slate/slate.json": "Slate",
+        "slate/events.csv": "Slate claps",
+        "metadata/acam.json": "Main camera notes",
+        "metadata/sun.json": "Sun position",
+        "metadata/flicker.json": "Flicker check",
+        "metadata/calibration_v2.json": "Lens calibration",
+        ManifestEngine.filename: "Checksums",
+    ]
+
+    /// "Front camera" for take/face.mov. Numbered files keep their number; anything unknown keeps its file name.
+    private static func plainFileName(_ relPath: String) -> String {
+        if let known = plainNames[relPath] { return known }
+        let fileName = (relPath as NSString).lastPathComponent
+        let stem = (fileName as NSString).deletingPathExtension
+        let isDetails = (fileName as NSString).pathExtension.lowercased() == "json"
+        let numbered: [(folder: String, prefix: String, name: String)] = [
+            ("plates/", "clean_plate_", "Clean plate"),
+            ("plates/", "chart_", "Color chart"),
+            ("audio/", "ir_", "Room echo"),
+            ("audio/", "wild_", "Wild track"),
+            ("audio/", "foa", "Surround sound"),
+        ]
+        for rule in numbered where relPath.hasPrefix(rule.folder) && stem.hasPrefix(rule.prefix) {
+            let digits = stem.dropFirst(rule.prefix.count).split(separator: "_").last.flatMap { Int($0) }
+            return rule.name + (digits.map { " \($0)" } ?? "") + (isDetails ? " details" : "")
+        }
+        return fileName
     }
 }

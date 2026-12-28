@@ -52,6 +52,7 @@ enum ParcelExporter {
         developedVideoURL: URL,
         outputDir: URL,
         sourceVideoURL: URL? = nil,
+        includeLocation: Bool = false,
         progress: @escaping @Sendable (Double, String) -> Void
     ) async throws -> URL {
         try Task.checkCancellation()
@@ -280,7 +281,9 @@ enum ParcelExporter {
             originOffset: originOffset,
             rawSurvey: surveySource,
             settledSurvey: settledSurvey,
-            detail: detail
+            detail: detail,
+            cameraMode: eyes.isEmpty ? "none" : "6dof",
+            includeLocation: includeLocation
         )
         try SafeJSON.writeThrowing(trackJSON, to: box.appending(path: "camera_track.json"), pretty: true)
 
@@ -297,7 +300,7 @@ enum ParcelExporter {
 
         try Task.checkCancellation()
         progress(0.80, "Compressing VFX Pack")
-        let out = try await zipDirectory(box, to: zipURL)
+        let out = try await zipDirectory(box, to: zipURL) { progress(0.80 + 0.19 * $0, "Compressing VFX Pack") }
         progress(1.0, "Done")
         return out
     }
@@ -386,111 +389,27 @@ enum ParcelExporter {
         }
 
         progress(0.75, "Compressing audio stems")
-        let out = try await zipDirectory(box, to: zipURL)
+        let out = try await zipDirectory(box, to: zipURL) { progress(0.75 + 0.24 * $0, "Compressing audio stems") }
         progress(1.0, "Done")
         return out
     }
 
-    // MARK: - Zip Helper (off Swift cooperative pool)
+    // MARK: - Zip Helper
 
-    /// Zips `dir` into `zipURL` using `NSFileCoordinator` `.forUploading` on a `DispatchQueue.global`
-    /// thread so the Swift cooperative thread pool is never blocked.
-    private final class ZipCancelBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        let coordinator = NSFileCoordinator()
-
-        var isCancelled: Bool {
-            lock.withLock { cancelled }
+    /// Streams `dir` into `zipURL` with `ZipArchiveWriter`, keeping `dir`'s own name as the top folder.
+    static func zipDirectory(
+        _ dir: URL,
+        to zipURL: URL,
+        progress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> URL {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+            throw ParcelExportError.missingDirectory(dir.path)
         }
-
-        func cancel() {
-            lock.withLock { cancelled = true }
-            coordinator.cancel()
+        let entries = try ManifestEngine.eligibleFiles(in: dir).map {
+            ZipArchiveWriter.Entry(path: "\(dir.lastPathComponent)/\($0.relPath)", source: .file($0.url))
         }
-    }
-
-    static func zipDirectory(_ dir: URL, to zipURL: URL) async throws -> URL {
-        try Task.checkCancellation()
-        let cancelBox = ZipCancelBox()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    if cancelBox.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    let fm = FileManager.default
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
-                        continuation.resume(throwing: ParcelExportError.missingDirectory(dir.path))
-                        return
-                    }
-                    let parentDir = zipURL.deletingLastPathComponent()
-                    do {
-                        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-                    } catch {
-                        continuation.resume(throwing: error)
-                        return
-                    }
-
-                    let resolvedDirPath = dir.standardizedFileURL.resolvingSymlinksInPath().path
-                    var coordError: NSError?
-                    var innerError: Error?
-                    var didRun = false
-                    cancelBox.coordinator.coordinate(readingItemAt: dir, options: .forUploading, error: &coordError) { tempURL in
-                        didRun = true
-                        guard !cancelBox.isCancelled else {
-                            innerError = CancellationError()
-                            return
-                        }
-                        let resolvedTempPath = tempURL.standardizedFileURL.resolvingSymlinksInPath().path
-                        var tempIsDir: ObjCBool = false
-                        guard resolvedTempPath != resolvedDirPath,
-                              fm.fileExists(atPath: tempURL.path, isDirectory: &tempIsDir),
-                              !tempIsDir.boolValue else {
-                            innerError = ParcelExportError.zipFailed("NSFileCoordinator did not produce a zip archive.")
-                            return
-                        }
-                        let stagedZip = parentDir.appending(path: ".witness-zip-\(UUID().uuidString).tmp")
-                        defer { try? fm.removeItem(at: stagedZip) }
-                        do {
-                            do {
-                                try fm.moveItem(at: tempURL, to: stagedZip)
-                            } catch {
-                                try fm.copyItem(at: tempURL, to: stagedZip)
-                            }
-                            guard !cancelBox.isCancelled else {
-                                innerError = CancellationError()
-                                return
-                            }
-                            if fm.fileExists(atPath: zipURL.path) {
-                                _ = try fm.replaceItemAt(zipURL, withItemAt: stagedZip)
-                            } else {
-                                try fm.moveItem(at: stagedZip, to: zipURL)
-                            }
-                        } catch {
-                            innerError = error
-                        }
-                    }
-
-                    if cancelBox.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    var outIsDir: ObjCBool = false
-                    if let err = coordError ?? innerError {
-                        continuation.resume(throwing: err)
-                    } else if !didRun || !fm.fileExists(atPath: zipURL.path, isDirectory: &outIsDir) || outIsDir.boolValue {
-                        continuation.resume(throwing: ParcelExportError.zipFailed("Archive was not created."))
-                    } else {
-                        continuation.resume(returning: zipURL)
-                    }
-                }
-            }
-        } onCancel: {
-            cancelBox.cancel()
-        }
+        return try await ZipArchiveWriter.write(entries, to: zipURL, progress: progress)
     }
 
     // MARK: - FPS & Upright Camera Math
@@ -650,13 +569,30 @@ enum ParcelExporter {
         turn: Int,
         fps: Double
     ) -> Data {
+        makeSceneUSDA(mesh: mesh, eyes: eyes, name: name, rawWidth: rawWidth, rawHeight: rawHeight, turn: turn, fps: fps)
+    }
+
+    /// The same scene with room for extra camera attributes, extra prims under `/Shot`, and a clip longer
+    /// than the camera track. Extra lines arrive already indented.
+    static func makeSceneUSDA(
+        mesh: MeshData,
+        eyes: [UprightEye],
+        name: String,
+        rawWidth: Double,
+        rawHeight: Double,
+        turn: Int,
+        fps: Double,
+        lastFrame: Int = 1,
+        cameraAttributes: String = "",
+        extraPrims: String = ""
+    ) -> Data {
         let normTurn = normalizeTurn(turn)
         let side = (normTurn % 180) != 0
         let w = max(1.0, side ? rawHeight : rawWidth)
         let h = max(1.0, side ? rawWidth : rawHeight)
         let safeFPS = (fps.isFinite && fps > 0) ? fps : 30.0
         let fpsStr = formatFPS(safeFPS)
-        let endFrame = max(1, eyes.last?.frame ?? 1)
+        let endFrame = max(1, lastFrame, eyes.last?.frame ?? 1)
 
         // 36 mm on the long side; UsdGeomCamera stores focalLength/apertures in tenths of a scene unit (0.1 m = 100 mm).
         let unitPerPx = 36.0 / max(w, h) / 100.0
@@ -729,7 +665,7 @@ enum ParcelExporter {
                     matrix4d xformOp:transform.timeSamples = {
             \(poseSamples)        }
                     uniform token[] xformOpOrder = ["xformOp:transform"]
-                }
+            \(cameraAttributes)                }
 
             """
         }
@@ -798,6 +734,7 @@ enum ParcelExporter {
             }
         }
 
+        t += extraPrims
         t += "}\n"
         return Data(t.utf8)
     }
@@ -1191,7 +1128,8 @@ enum ParcelExporter {
 
     // MARK: - camera_track.json & Readme
 
-    private static func makeCameraTrackJSON(
+    /// `cameraMode` is `6dof`, `rotation_only` or `none`.
+    static func makeCameraTrackJSON(
         name: String,
         videoFilename: String,
         hdriFilename: String?,
@@ -1203,7 +1141,9 @@ enum ParcelExporter {
         originOffset: SIMD3<Float>,
         rawSurvey: [SurveyPoint],
         settledSurvey: [SurveyPoint],
-        detail: RecordingDetail
+        detail: RecordingDetail,
+        cameraMode: String,
+        includeLocation: Bool
     ) -> [String: Any] {
         let side = (turn % 180) != 0
         let w = Int((side ? rawHeight : rawWidth).rounded())
@@ -1255,6 +1195,9 @@ enum ParcelExporter {
             "version": 2,
             "name": name,
             "video": videoFilename,
+            "camera_mode": cameraMode,
+            "flagged": detail.bundle.flagged,
+            "notes": detail.bundle.notes,
             "coordinate_system": "right_handed_y_up_metres",
             "camera_convention": "opengl_arkit_minus_z_forward_plus_y_up",
             "fps": fps,
@@ -1288,7 +1231,9 @@ enum ParcelExporter {
         }
 
         if let hdriFilename { root["hdri"] = hdriFilename }
-        if let sun = detail.sun, let d = SafeJSON.dictionary(from: sun) { root["sun"] = d }
+        if let sun = detail.sun {
+            root["sun"] = includeLocation ? SafeJSON.dictionary(from: sun) : LocationScrubber.publicSun(sun)
+        }
         if let slate = detail.slate, let d = SafeJSON.dictionary(from: slate) { root["slate"] = d }
         if let acam = detail.acam, let d = SafeJSON.dictionary(from: acam) { root["acam"] = d }
         if !detail.markers.isEmpty {
@@ -1329,7 +1274,7 @@ enum ParcelExporter {
 
     // MARK: - Scene Settling & Formatting
 
-    private static func settle(
+    static func settle(
         mesh: MeshData,
         poses: [CameraPoseSample],
         surveyPoints: [SurveyPoint],
@@ -1370,13 +1315,13 @@ enum ParcelExporter {
         return (outMesh, outPoses, outSurvey, offset)
     }
 
-    private static func normalizeTurn(_ deg: Int) -> Int {
+    static func normalizeTurn(_ deg: Int) -> Int {
         let m = ((deg % 360) + 360) % 360
         let snapped = Int((Double(m) / 90.0).rounded()) * 90
         return snapped % 360
     }
 
-    private static func formatFPS(_ fps: Double) -> String {
+    static func formatFPS(_ fps: Double) -> String {
         let rounded = fps.rounded()
         if abs(fps - rounded) < 1e-4 {
             return String(Int(rounded))
@@ -1384,7 +1329,7 @@ enum ParcelExporter {
         return String(format: "%.6g", fps)
     }
 
-    private static func escapeQuoted(_ s: String) -> String {
+    static func escapeQuoted(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\r", with: " ")

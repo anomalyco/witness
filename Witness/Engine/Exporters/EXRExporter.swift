@@ -195,6 +195,71 @@ enum EXRExporter {
         return out
     }
 
+    /// Encodes a two-channel 32-bit float map (`rg` holds red then green per pixel, top row first).
+    /// STMaps need `FLOAT`: half floats step by up to a pixel across a 4K image.
+    static func encodeSTMap(width w: Int, height h: Int, rg: [Float]) throws -> Data {
+        guard w > 0, h > 0, w <= maxDimension, h <= maxDimension, w <= maxPixels / h else {
+            throw EXRError.invalidDimensions(width: w, height: h)
+        }
+        guard rg.count == w * h * 2 else {
+            throw EXRError.pixelCountMismatch(expected: w * h * 2, actual: rg.count)
+        }
+
+        var header = Data([0x76, 0x2F, 0x31, 0x01])
+        appendUInt32LE(2, to: &header)
+
+        var channels = Data()
+        for name in ["G", "R"] { // alphabetical, as OpenEXR requires
+            appendCString(name, to: &channels)
+            appendInt32LE(2, to: &channels) // pixelType = 2 (FLOAT)
+            channels.append(contentsOf: [0, 0, 0, 0]) // pLinear + reserved
+            appendInt32LE(1, to: &channels)
+            appendInt32LE(1, to: &channels)
+        }
+        channels.append(0)
+        appendAttribute(name: "channels", type: "chlist", value: channels, to: &header)
+        appendAttribute(name: "compression", type: "compression", value: Data([0]), to: &header)
+
+        var box = Data()
+        for v in [0, 0, Int32(w - 1), Int32(h - 1)] { appendInt32LE(v, to: &box) }
+        appendAttribute(name: "dataWindow", type: "box2i", value: box, to: &header)
+        appendAttribute(name: "displayWindow", type: "box2i", value: box, to: &header)
+        appendAttribute(name: "lineOrder", type: "lineOrder", value: Data([0]), to: &header)
+
+        var one = Data()
+        appendFloat32LE(1, to: &one)
+        appendAttribute(name: "pixelAspectRatio", type: "float", value: one, to: &header)
+        appendAttribute(name: "screenWindowCenter", type: "v2f", value: Data(count: 8), to: &header)
+        appendAttribute(name: "screenWindowWidth", type: "float", value: one, to: &header)
+        header.append(0)
+
+        let planeBytes = w * 4
+        let blockSize = 8 + planeBytes * 2
+        let tableStart = header.count
+        let firstBlock = tableStart + h * 8
+        var out = Data(count: firstBlock + h * blockSize)
+        out.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            header.withUnsafeBytes { raw.copyMemory(from: $0) }
+            rg.withUnsafeBufferPointer { src in
+                for y in 0..<h {
+                    let block = firstBlock + y * blockSize
+                    storeUnaligned(UInt64(block).littleEndian, to: base, offset: tableStart + y * 8)
+                    storeUnaligned(Int32(y).littleEndian, to: base, offset: block)
+                    storeUnaligned(Int32(planeBytes * 2).littleEndian, to: base, offset: block + 4)
+                    let green = block + 8
+                    let red = green + planeBytes
+                    for x in 0..<w {
+                        let i = (y * w + x) * 2
+                        storeUnaligned(src[i + 1].bitPattern.littleEndian, to: base, offset: green + x * 4)
+                        storeUnaligned(src[i].bitPattern.littleEndian, to: base, offset: red + x * 4)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     @inline(__always)
     private static func sanitizeHalfBits(_ v: Float) -> UInt16 {
         if v.isNaN { return 0 }

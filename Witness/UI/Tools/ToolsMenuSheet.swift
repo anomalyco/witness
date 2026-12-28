@@ -1,370 +1,220 @@
 import SwiftUI
 
+/// Every on-set tool, one line each. The setup chosen at the start decides what comes first.
 struct ToolsMenuSheet: View {
     let store: WitnessStore
     let router: WitnessRouter
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private enum StatusDot: Equatable {
-        case ok
-        case warn
-
-        var color: Color {
-            switch self {
-            case .ok: WT.ok
-            case .warn: WT.warn
-            }
-        }
-    }
-
-    private struct ToolItem: Identifiable {
+    private struct Tool: Identifiable {
         let id: String
         let title: String
+        let detail: String
         let symbol: String
-        let status: String
-        var statusDot: StatusDot? = nil
+        /// Only when it matters.
+        var value: String? = nil
+        var isWarning = false
         let action: @MainActor () -> Void
+    }
 
-        var accessibilityValue: String {
-            switch statusDot {
-            case .none:
-                return status
-            case .ok:
-                let lower = status.lowercased()
-                if lower == "on" || lower == "running" {
-                    return status
-                }
-                return "\(status), active"
-            case .warn:
-                return "\(status), warning"
-            }
-        }
+    private struct ToolGroup: Identifiable {
+        let title: String
+        let tools: [Tool]
+        var id: String { title }
     }
 
     var body: some View {
-        let items = gridItems
-
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Tools",
-                subtitle: "On-set VFX & supervisor",
-                onClose: { router.activeSheet = nil },
-                closeID: "tools.close"
-            )
-
-            GeometryReader { geo in
-                let columnCount = geo.size.width > 620 ? 3 : 2
-                let columns = Array(
-                    repeating: GridItem(.flexible(), spacing: 10, alignment: .top),
-                    count: columnCount
-                )
-
-                ScrollView(.vertical) {
-                    VStack(spacing: 14) {
-                        LazyVGrid(columns: columns, spacing: 10) {
-                            ForEach(items) { item in
-                                toolTile(item)
-                            }
-                        }
-
-                        settingsSection
+        NavigationStack {
+            List {
+                ForEach(groups) { group in
+                    Section(group.title) {
+                        ForEach(group.tools) { row($0) }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .padding(.bottom, 20)
                 }
-                .scrollIndicators(.hidden)
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                Section {
+                    row(settings)
+                }
+            }
+            .witnessSheetForm()
+            .navigationTitle("Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") { router.activeSheet = nil }
+                        .accessibilityIdentifier("tools.close")
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WT.sheet.ignoresSafeArea())
-        .presentationBackground(WT.sheet)
         .tint(WT.ink)
-        .preferredColorScheme(.dark)
     }
 
-    // MARK: - Items
-
-    @MainActor
-    private var gridItems: [ToolItem] {
-        [
-            ToolItem(
-                id: "tools.slate",
-                title: "Smart Slate",
-                symbol: "film",
-                status: store.slate.shortCode,
-                action: { router.openCover(.slate) }
-            ),
-            ToolItem(
-                id: "tools.markers",
-                title: "Tracking Markers",
-                symbol: "plus.viewfinder",
-                status: store.trackingMarkers.style.label,
-                action: { router.openMarkers(checkerboard: false) }
-            ),
-            ToolItem(
-                id: "tools.ruler",
-                title: "AR Ruler & Survey",
-                symbol: "ruler",
-                status: surveyStatus,
-                statusDot: store.survey.active ? .ok : nil,
-                action: {
-                    router.activeSheet = nil
-                    router.closePro()
-                    store.backend?.setSurveyActive(true)
-                }
-            ),
-            ToolItem(
-                id: "tools.flicker",
-                title: "Flicker Detector",
-                symbol: "waveform.path.ecg",
-                status: flickerStatus,
-                statusDot: flickerDot,
-                action: { router.openSheet(.flicker) }
-            ),
-            ToolItem(
-                id: "tools.acam",
-                title: "A-Cam Report",
-                symbol: "camera.on.rectangle",
-                status: acamStatus,
-                action: { router.openSheet(.acam) }
-            ),
-            ToolItem(
-                id: "tools.calibration",
-                title: "Lens Calibration",
-                symbol: "camera.aperture",
-                status: calibrationStatus,
-                statusDot: store.isCalibrating ? .ok : nil,
-                action: { router.openSheet(.calibration) }
-            ),
-            ToolItem(
-                id: "tools.audio",
-                title: "Audio & Room Tone",
-                symbol: "waveform",
-                status: store.audioRoute.isExternal ? "External" : "Dual-mic",
-                statusDot: audioDot,
-                action: { router.openSheet(.audio) }
-            ),
-            ToolItem(
-                id: "tools.prompter",
-                title: "Teleprompter",
-                symbol: "text.alignleft",
-                status: store.setup.script.on ? "On" : "Off",
-                statusDot: store.setup.script.on ? .ok : nil,
-                action: { router.openSheet(.prompter) }
-            ),
-            ToolItem(
-                id: "tools.ride",
-                title: "Practical Light",
-                symbol: "lightbulb.max",
-                status: practicalLightStatus,
-                statusDot: store.isRideActive ? .ok : nil,
-                action: { router.openCover(.ride) }
-            ),
-            ToolItem(
-                id: "tools.offload",
-                title: "Wi-Fi Offload",
-                symbol: "wifi",
-                status: store.offload.isRunning ? "Running" : "Off",
-                statusDot: offloadDot,
-                action: { router.openOffload() }
-            ),
-        ]
-    }
-
-    // MARK: - Live Status
-
-    @MainActor
-    private var surveyStatus: String {
-        let count = store.survey.points.count
-        if count == 0 { return "LiDAR" }
-        return count == 1 ? "1 pt" : "\(count) pts"
-    }
-
-    @MainActor
-    private var flickerStatus: String {
-        if let hz = store.flicker.detectedHz, hz.isFinite, hz > 0 {
-            return "\(Int(hz.rounded())) Hz"
-        }
-        if store.setup.light.mains > 0 {
-            return "\(store.setup.light.mains) Hz mains"
-        }
-        return "40–400 Hz"
-    }
-
-    @MainActor
-    private var flickerDot: StatusDot? {
-        guard store.flicker.isAnalyzing else { return nil }
-        let severity = store.flicker.severity
-        if severity == "moderate" || severity == "severe" || store.flicker.systemFlickerSignal {
-            return .warn
-        }
-        return .ok
-    }
-
-    @MainActor
-    private var acamStatus: String {
-        let body = store.acam.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return body.isEmpty ? "Not set" : body
-    }
-
-    @MainActor
-    private var calibrationStatus: String {
-        if store.isCalibrating { return "Running" }
-        let count = store.calibrations.count
-        if count == 0 { return "Run" }
-        return count == 1 ? "1 lens" : "\(count) lenses"
-    }
-
-    @MainActor
-    private var audioDot: StatusDot? {
-        switch store.roomTone.phase {
-        case .recording:
-            return store.roomTone.spikes.isEmpty ? .ok : .warn
-        case .countdown:
-            return .ok
-        case .idle, .done, .failed:
-            break
-        }
-        if store.isRecordingWildTrack { return .ok }
-        switch store.irSnapshot.phase {
-        case .armed, .capturing, .analyzing:
-            return .ok
-        case .idle, .done, .failed:
-            return nil
-        }
-    }
-
-    @MainActor
-    private var practicalLightStatus: String {
-        let preset = store.setup.elevator.preset.trimmingCharacters(in: .whitespacesAndNewlines)
-        if preset.isEmpty { return "Elevator" }
-        return preset.lowercased() == "tv" ? "TV" : preset.capitalized
-    }
-
-    @MainActor
-    private var offloadDot: StatusDot? {
-        guard store.offload.isRunning else { return nil }
-        if let message = store.offload.errorMessage, !message.isEmpty {
-            return .warn
-        }
-        return .ok
-    }
-
-    @MainActor
-    private var settingsStatus: String {
-        let name = store.activeStorageTarget?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "iPhone" : name
-    }
-
-    // MARK: - Subviews
-
-    @MainActor
-    private func toolTile(_ item: ToolItem) -> some View {
+    private func row(_ tool: Tool) -> some View {
         Button {
             WT.hapticLight()
-            item.action()
+            tool.action()
         } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                Image(systemName: item.symbol)
-                    .font(.system(size: 17, weight: .medium))
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(WT.ink)
-                    .frame(width: 26, height: 20, alignment: .leading)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-
-                    HStack(spacing: 5) {
-                        if let dot = item.statusDot {
-                            Circle()
-                                .fill(dot.color)
-                                .frame(width: 6, height: 6)
-                                .transition(.opacity)
-                                .accessibilityHidden(true)
+            HStack(spacing: 12) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tool.title)
+                            .foregroundStyle(.primary)
+                        if !tool.detail.isEmpty {
+                            Text(tool.detail)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.white.opacity(0.75))
                         }
-                        Text(item.status)
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
                     }
-                    .animation(WT.motion(WT.quick, reduce: reduceMotion), value: item.statusDot)
+                } icon: {
+                    Image(systemName: tool.symbol)
+                        .foregroundStyle(.primary)
                 }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
-            .background(
-                WT.row,
-                in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                    .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
+                Spacer(minLength: 8)
+                if let value = tool.value {
+                    Text(value)
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(tool.isWarning ? AnyShapeStyle(WT.warn) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-        .accessibilityLabel(item.title)
-        .accessibilityValue(item.accessibilityValue)
-        .accessibilityIdentifier(item.id)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(tool.title)
+        .accessibilityValue(tool.value ?? "")
+        .accessibilityHint(tool.detail)
+        .accessibilityIdentifier(tool.id)
     }
 
-    @MainActor
-    private var settingsSection: some View {
-        let storageLabel = settingsStatus
+    // MARK: - Groups
 
-        return WitnessSection {
-            Button {
-                WT.hapticLight()
-                router.openSheet(.settings)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .medium))
-                        .symbolRenderingMode(.monochrome)
-                        .foregroundStyle(WT.ink)
-                        .frame(width: 22, height: 22, alignment: .leading)
-                        .accessibilityHidden(true)
+    private var groups: [ToolGroup] {
+        let companion = store.setupMode == .companion
+        let before = ToolGroup(title: "Before the take", tools: companion ? [acam, slate, markers] : [slate, acam, markers])
+        let onSet = ToolGroup(title: "On set", tools: [guidedSet, audio, cleanPlate, chart, prompter, practicalLight])
+        let measure = ToolGroup(title: "Measure", tools: [ruler, flicker, calibration])
+        return store.setupMode == .scan ? [measure, before, onSet] : [before, onSet, measure]
+    }
 
-                    Text("Settings")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
+    // MARK: - Before the take
 
-                    Spacer(minLength: 8)
+    private var slate: Tool {
+        Tool(
+            id: "tools.slate", title: "Slate", detail: "Set the scene and take, then clap",
+            symbol: "movieclapper",
+            value: "\(store.slate.scene)\(store.slate.shot), take \(store.slate.take)"
+        ) { router.openCover(.slate) }
+    }
 
-                    HStack(spacing: 6) {
-                        Text(storageLabel)
-                            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+    private var acam: Tool {
+        let body = store.acam.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Tool(
+            id: "tools.acam", title: "A-Cam Notes", detail: "Save your main camera’s lens and settings",
+            symbol: "camera", value: body.isEmpty ? nil : body
+        ) { router.openSheet(.acam) }
+    }
 
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(WT.inkTertiary)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle(pressedScale: 0.985))
-            .accessibilityLabel("Settings")
-            .accessibilityValue(storageLabel)
-            .accessibilityIdentifier("tools.settings")
+    private var markers: Tool {
+        Tool(
+            id: "tools.markers", title: "Tracking Markers", detail: "Show tracking marks on this screen",
+            symbol: "plus.viewfinder"
+        ) { router.openMarkers() }
+    }
+
+    // MARK: - On set
+
+    private var guidedSet: Tool {
+        Tool(
+            id: "tools.guided", title: ToolCapture.guidedSet.title,
+            detail: "Scan, light, take, plate, and sound in one go", symbol: "list.bullet.clipboard"
+        ) { begin(.guidedSet) }
+    }
+
+    private var audio: Tool {
+        Tool(
+            id: "tools.audio", title: "Room Tone & Audio", detail: "Record the room or check your mics",
+            symbol: "waveform", value: store.audioRoute.isExternal ? store.audioRoute.inputName : nil
+        ) { router.openSheet(.audio) }
+    }
+
+    private var cleanPlate: Tool {
+        Tool(
+            id: "tools.clean_plate", title: ToolCapture.cleanPlate.title, detail: "Photograph the empty frame",
+            symbol: "photo"
+        ) { begin(.cleanPlate) }
+    }
+
+    private var chart: Tool {
+        Tool(
+            id: "tools.chart", title: ToolCapture.chart.title, detail: "Photograph a chart or ball",
+            symbol: "swatchpalette"
+        ) { begin(.chart) }
+    }
+
+    private var prompter: Tool {
+        Tool(
+            id: "tools.prompter", title: "Teleprompter", detail: "Scroll your script while you film",
+            symbol: "text.alignleft", value: store.setup.script.on ? "On" : nil
+        ) { router.openSheet(.prompter) }
+    }
+
+    private var practicalLight: Tool {
+        Tool(
+            id: "tools.ride", title: "Practical Light", detail: "Light a face with this screen",
+            symbol: "lightbulb.max", value: store.setup.elevator.on || store.isRideActive ? "On" : nil
+        ) {
+            // Leaves a button beside the shutter, so the light can also run during a take.
+            store.updateSetup { $0.elevator.on = true }
+            router.openCover(.ride)
         }
+    }
+
+    // MARK: - Measure
+
+    private var ruler: Tool {
+        let count = store.survey.points.count
+        let hasLiDAR = store.gear.laser || store.isSimulated
+        return Tool(
+            id: "tools.ruler", title: "Ruler",
+            detail: hasLiDAR ? "Measure real distances" : "Measure real distances, less exact without LiDAR",
+            symbol: "ruler", value: count == 0 ? nil : count == 1 ? "1 point" : "\(count) points"
+        ) {
+            router.activeSheet = nil
+            router.closeControls()
+            store.backend?.setSurveyActive(true)
+        }
+    }
+
+    private var flicker: Tool {
+        let reading = store.flicker
+        let flickers = reading.systemFlickerSignal || ["moderate", "severe"].contains(reading.severity)
+        return Tool(
+            id: "tools.flicker", title: "Flicker Check", detail: "Find flickering lights before you film",
+            symbol: "lightbulb.led", value: flickers ? "Flicker found" : nil, isWarning: true
+        ) { router.openSheet(.flicker) }
+    }
+
+    private var calibration: Tool {
+        Tool(
+            id: "tools.calibration", title: "Lens Calibration", detail: "Measure this iPhone’s lenses",
+            symbol: "camera.aperture", value: store.isCalibrating ? "Running" : nil
+        ) { router.openSheet(.calibration) }
+    }
+
+    // MARK: - Settings
+
+    private var settings: Tool {
+        let target = store.activeStorageTarget
+        return Tool(
+            id: "tools.settings", title: "Settings", detail: "", symbol: "gearshape",
+            value: target.flatMap { $0.kind == .internalDisk ? nil : $0.name }
+        ) { router.openSettings() }
+    }
+
+    private func begin(_ tool: ToolCapture) {
+        router.activeSheet = nil
+        router.closeControls()
+        store.backend?.beginToolCapture(tool)
     }
 }

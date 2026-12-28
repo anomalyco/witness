@@ -1,12 +1,16 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import CoreMedia
 import ImageIO
 import Observation
+import RealityKit
 
-// MARK: - Take / Shot Inspector
+// MARK: - Take Detail
 
+/// One recording, pushed inside the Library's navigation stack: Preview, 3D and Info.
 struct InspectorView: View {
     let store: WitnessStore
     let router: WitnessRouter
@@ -16,62 +20,54 @@ struct InspectorView: View {
 
     @State private var currentBundle: RecordingBundle
     @State private var selectedTab: InspectorTab
-    @State private var userPickedTab: Bool = false
+    @State private var userPickedTab = false
+    @State private var prompt = RecordingPromptState()
 
     @State private var detail: RecordingDetail?
     @State private var mesh = MeshData()
-    @State private var isLoading: Bool = true
-    @State private var isLoadingMesh: Bool = false
+    @State private var isLoading = true
+    @State private var isLoadingMesh = false
+    /// Set once everything has loaded, so coming back from Files never starts over.
+    @State private var loadedBundleID: String?
+    @State private var didTeardown = false
+    @State private var notes = InspectorNotes()
 
+    // Preview
+    @State private var source: PreviewSource?
     @State private var playback = InspectorPlaybackController()
+    @State private var sound = InspectorSoundPlayer()
     @State private var selectedVideoID: String?
-    @State private var playbackLook: Setup.Screen.PreviewLook = .rec709
-    @State private var isApplyingLook: Bool = false
+    @State private var look: Setup.Screen.PreviewLook = .rec709
     @State private var videoLoadToken: UInt64 = 0
-    @State private var didTeardown: Bool = false
+    @State private var ticks: [TimelineTick] = []
+    @State private var waveforms: [String: WaveformData] = [:]
+    @State private var failedWaveforms: Set<String> = []
+    @State private var comparesMicrophones = true
+    @State private var depthPalette: DepthPalette = .turbo
+    @State private var showsConfidence = false
+    @State private var stills: [URL: UIImage] = [:]
+    @State private var failedStills: Set<URL> = []
+    @State private var exposure = 0
+    @State private var exposedLight: UIImage?
+    @State private var plateIndex = 0
+    @State private var isStillZoomed = false
+    @State private var stillZoomResetToken = 0
 
-    @State private var mediaMode: VisualMediaMode = .video
-    @State private var hdriImage: UIImage?
-    @State private var hdriPixelSize: CGSize?
-    @State private var plateImages: [URL: UIImage] = [:]
-    @State private var failedPlateURLs: Set<URL> = []
-    @State private var didLoadStills: Bool = false
-    private enum MeshPoseSource: Equatable {
-        case none, take, scan
-    }
+    // 3D
+    private enum MeshPoseSource: Equatable { case none, take, scan }
     @State private var meshPoseSource: MeshPoseSource = .none
-    @State private var selectedPlateIndex: Int = 0
-    @State private var isStillZoomed: Bool = false
-    @State private var stillZoomResetToken: Int = 0
-
     @State private var shading: SpaceShadingMode = .clay
-    @State private var cutCeiling: Bool = true
-    @State private var showSurvey: Bool = true
-    @State private var showSun: Bool = true
-    @State private var spaceResetTrigger: Int = 0
-
-    @State private var cachedTicks: [TimelineTick] = []
-    @State private var showExport: Bool = false
+    @State private var showsCeiling = false
+    @State private var showsMeasurements = true
+    @State private var showsSun = true
+    @State private var spaceResetTrigger = 0
     @State private var quickLookItem: QuickLookItem?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
-    private static let reviewLooks: [Setup.Screen.PreviewLook] = [.rec709, .agx, .raw]
-
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .none
-        f.timeStyle = .short
-        return f
-    }()
-
-    private static let dateTimeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f
-    }()
+    private static let looks: [Setup.Screen.PreviewLook] = [.rec709, .agx, .raw]
 
     init(
         store: WitnessStore,
@@ -89,1811 +85,743 @@ struct InspectorView: View {
         _selectedTab = State(initialValue: initialTab ?? Self.defaultTab(for: bundle))
     }
 
-    // MARK: - Derived State
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
 
-    private var currentHealth: HealthGrade {
-        detail?.health.grade ?? currentBundle.health
-    }
-
-    private var activeVideo: VideoStreamRef? {
-        guard let detail else { return nil }
-        if let selectedVideoID, let match = detail.videos.first(where: { $0.id == selectedVideoID }) {
-            return match
-        }
-        return detail.videos.first(where: \.isMain) ?? detail.videos.first
-    }
-
-    private var computedActiveFPS: Double {
-        if let v = activeVideo, v.fps > 0, v.fps.isFinite {
-            return v.fps
-        }
-        if let stat = detail?.streamStats.first(where: { $0.nominalFPS > 0 && $0.nominalFPS.isFinite }) {
-            return stat.nominalFPS
-        }
-        if mesh.poses.count >= 2, let first = mesh.poses.first, let last = mesh.poses.last {
-            let span = last.tHost - first.tHost
-            if span > 0.1, span.isFinite {
-                return min(max(Double(mesh.poses.count - 1) / span, 1), 240)
-            }
-        }
-        return 30
-    }
-
-    private var computedFallbackDuration: Double {
-        if let d = detail?.bundle.durationSeconds, d.isFinite, d > 0 {
-            return d
-        }
-        if currentBundle.durationSeconds.isFinite, currentBundle.durationSeconds > 0 {
-            return currentBundle.durationSeconds
-        }
-        if let v = activeVideo, v.frameCount > 0, v.fps > 0 {
-            return Double(v.frameCount) / v.fps
-        }
-        if mesh.poses.count >= 2, let first = mesh.poses.first, let last = mesh.poses.last {
-            let span = last.tHost - first.tHost
-            if span.isFinite, span > 0 { return span }
-        }
-        if let stats = detail?.streamStats {
-            let maxSpan = stats.map { $0.lastTHost - $0.firstTHost }.filter { $0.isFinite && $0 > 0 }.max()
-            if let maxSpan { return maxSpan }
-        }
-        if let depth = detail?.depthStreams.first, depth.frameCount > 1 {
-            return Double(depth.frameCount) / 30.0
-        }
-        return 0
-    }
-
-    private var effectiveDuration: Double {
-        if playback.hasVideoItem, playback.itemDuration > 0 {
-            return playback.itemDuration
-        }
-        return computedFallbackDuration
-    }
-
-    private var showsTimeline: Bool {
-        guard detail != nil, effectiveDuration > 0 else { return false }
-        switch selectedTab {
-        case .split, .video, .space, .depth:
-            return true
-        case .audio, .data:
-            return false
-        }
-    }
-
-    private var contentSurface: Color {
-        if !isLoading && detail == nil { return WT.sheet }
-        switch selectedTab {
-        case .audio, .data: return WT.sheet
-        case .split, .video, .space, .depth: return WT.canvas
-        }
-    }
-
-    private var headerTitle: String {
-        if let code = currentBundle.slateCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
-            return code
-        }
-        if let code = detail?.bundle.slateCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
-            return code
-        }
-        return Self.timeFormatter.string(from: currentBundle.date)
-    }
-
-    private var headerSubtitle: String {
-        var parts: [String] = []
-        let fmt = currentBundle.formatSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !fmt.isEmpty {
-            parts.append(fmt)
-        } else if !currentBundle.modeName.isEmpty {
-            parts.append(currentBundle.modeName)
-        }
-        let hasSlate = !(currentBundle.slateCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || !(detail?.bundle.slateCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if hasSlate {
-            parts.append(Self.timeFormatter.string(from: currentBundle.date))
-        }
-        if currentBundle.sizeBytes > 0 {
-            parts.append(Formatters.bytes(currentBundle.sizeBytes))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private var canAppendScan: Bool {
-        store.gear.laser || store.isSimulated
-    }
-
-    // MARK: - Body
+    // MARK: Body
 
     var body: some View {
-        GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-            let inlineTabs = isLandscape && geo.size.width >= 680
-            let showTabBar = isLoading || detail != nil
-
-            VStack(spacing: 0) {
-                topChrome(
-                    width: geo.size.width,
-                    isLandscape: isLandscape,
-                    inlineTabs: inlineTabs,
-                    showTabBar: showTabBar
-                )
-
-                Rectangle()
-                    .fill(WT.hairlineSoft)
-                    .frame(height: WT.hairlineWidth)
-
-                mainContent(size: geo.size, isLandscape: isLandscape)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(contentSurface)
-
-                if showsTimeline {
-                    Rectangle()
-                        .fill(WT.hairlineSoft)
-                        .frame(height: WT.hairlineWidth)
-
-                    InspectorTimelineHost(
-                        playback: playback,
-                        duration: effectiveDuration,
-                        fps: computedActiveFPS,
-                        ticks: cachedTicks,
-                        compactRow: geo.size.width >= 560
-                    )
-                    .background(WT.sheet.ignoresSafeArea(edges: [.bottom, .horizontal]))
+        screen
+            .task(id: bundle.id) { await loadBundle() }
+            .onAppear { reopenIfNeeded() }
+            .onDisappear { closePlayback() }
+            .onChange(of: store.recordings) { _, recordings in
+                if let updated = recordings.first(where: { $0.id == bundle.id }) {
+                    currentBundle = updated
+                } else if !store.isLoadingLibrary {
+                    onClose()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(contentSurface.ignoresSafeArea())
-        }
-        .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .task(id: bundle.id) {
-            await loadBundle()
-        }
-        .onAppear {
-            if didTeardown {
-                didTeardown = false
-                if let video = activeVideo {
-                    loadVideoStream(
-                        video,
-                        look: playbackLook,
-                        seekTo: playback.currentTime,
-                        resumePlaying: false
-                    )
-                }
+            .onChange(of: selectedTab) { _, tab in
+                router.inspectorTab = tab
+                if tab == .info { pauseAll() }
+                if tab == .space { sound.pause() }
             }
-        }
-        .onDisappear {
-            didTeardown = true
-            videoLoadToken &+= 1
-            playback.teardown()
-        }
-        .onChange(of: store.recordings) { _, recordings in
-            if let updated = recordings.first(where: { $0.id == bundle.id }) {
-                currentBundle = updated
-            } else if !store.isLoadingLibrary && !didTeardown {
-                didTeardown = true
-                videoLoadToken &+= 1
-                playback.teardown()
-                onClose()
+            .onChange(of: playback.itemDuration) { _, _ in rebuildTimelineTicks() }
+            .onChange(of: router.librarySheet) { _, sheet in
+                if sheet != nil { pauseAll() }
             }
-        }
-        .onChange(of: selectedTab) { _, newTab in
-            router.inspectorTab = newTab
-            if newTab == .audio || newTab == .data {
-                playback.pause()
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { pauseAll() }
+                if phase == .background { notes.flush() }
             }
-        }
-        .onChange(of: playback.itemDuration) { _, _ in
-            rebuildTimelineTicks()
-        }
-        .onChange(of: selectedPlateIndex) { _, _ in
-            stillZoomResetToken &+= 1
-            isStillZoomed = false
-        }
-        .onChange(of: showExport) { _, presented in
-            if presented { playback.pause() }
-        }
-        .onChange(of: quickLookItem) { _, item in
-            if item != nil { playback.pause() }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { playback.pause() }
-        }
-        .sheet(isPresented: $showExport) {
-            ExportSheetView(store: store, router: router, bundle: currentBundle) {
-                showExport = false
+            .sheet(item: $quickLookItem) { item in
+                QuickLookSheet(url: item.url)
+                    .ignoresSafeArea()
+                    .preferredColorScheme(.dark)
             }
-            .presentationBackground(WT.sheet)
-            .preferredColorScheme(.dark)
-        }
-        .sheet(item: $quickLookItem) { item in
-            QuickLookSheet(url: item.url)
-                .ignoresSafeArea(edges: .bottom)
-                .preferredColorScheme(.dark)
-        }
     }
 
-    // MARK: - Top Header & Tab Switcher
+    private var screen: some View {
+        tabContent
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                // Pictures sit on black, right up under the glass toolbar.
+                if selectedTab != .info { Color.black.ignoresSafeArea() }
+            }
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if !isCompactHeight, tabs.count > 1 {
+                    tabPicker
+                        .frame(maxWidth: 480)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
+                }
+            }
+            .overlay(alignment: .top) { LibraryToast(store: store) }
+            .navigationTitle(currentBundle.displayTitle(for: store.setupMode))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbarContent }
+            .modifier(RecordingPrompts(store: store, state: $prompt, willDelete: {
+                notes.discard()
+                pauseAll()
+            }))
+    }
 
     @ViewBuilder
-    private func topChrome(
-        width: CGFloat,
-        isLandscape: Bool,
-        inlineTabs: Bool,
-        showTabBar: Bool
-    ) -> some View {
-        Group {
-            if inlineTabs {
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text(headerTitle)
-                            .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(WT.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        HealthBadge(grade: currentHealth, compact: width < 720)
-                    }
-                    .frame(minWidth: 80, alignment: .leading)
-
-                    Spacer(minLength: 6)
-
-                    if showTabBar {
-                        tabSwitcher(compact: true, scrollable: false)
-                            .frame(width: min(352, max(296, width * 0.44)))
-                            .layoutPriority(1)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    headerActions
-                        .layoutPriority(2)
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .padding(.vertical, 2)
-            } else {
-                VStack(spacing: 2) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(headerTitle)
-                                    .font(.system(size: 17, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(WT.ink)
-                                    .lineLimit(1)
-                                HealthBadge(grade: currentHealth)
-                            }
-                            if !headerSubtitle.isEmpty {
-                                Text(headerSubtitle)
-                                    .font(.system(size: 11.5).monospacedDigit())
-                                    .foregroundStyle(WT.inkSecondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        headerActions
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 6)
-                    .padding(.top, isLandscape ? 2 : 8)
-
-                    if showTabBar {
-                        tabSwitcher(
-                            compact: isLandscape,
-                            scrollable: (width - 24) < 350
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 6)
-                    } else {
-                        Spacer().frame(height: 6)
-                    }
-                }
-            }
-        }
-        .background(WT.sheet.ignoresSafeArea(edges: [.top, .horizontal]))
-    }
-
-    private var headerActions: some View {
-        HStack(spacing: 0) {
-            Button(action: toggleFlag) {
-                Image(systemName: currentBundle.flagged ? "flag.fill" : "flag")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(currentBundle.flagged ? WT.warn : WT.inkSecondary)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        currentBundle.flagged ? WT.warn.opacity(0.14) : WT.row,
-                        in: .circle
-                    )
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel(currentBundle.flagged ? "Remove flag" : "Flag take")
-            .accessibilityAddTraits(currentBundle.flagged ? .isSelected : [])
-            .accessibilityIdentifier("inspector.flag")
-
-            Button {
-                WT.hapticLight()
-                showExport = true
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .frame(width: 34, height: 34)
-                    .background(WT.row, in: .circle)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Export")
-            .accessibilityIdentifier("inspector.export")
-
-            Button {
-                WT.hapticLight()
-                videoLoadToken &+= 1
-                playback.teardown()
-                InspectorPlaybackAudioSession.restoreIfNeeded(store: store)
-                onClose()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(WT.inkSecondary)
-                    .frame(width: 34, height: 34)
-                    .background(WT.row, in: .circle)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Done")
-            .accessibilityIdentifier("inspector.close")
+    private var tabContent: some View {
+        switch selectedTab {
+        case .preview: previewTab
+        case .space: spaceTab
+        case .info: infoTab
         }
     }
 
-    private func tabSwitcher(compact: Bool, scrollable: Bool) -> some View {
-        let options = InspectorTab.allCases.map { tab in
-            InspectorSegmentOption(
-                value: tab,
-                label: tab.label,
-                accessibilityID: "inspector.tab.\(tab.rawValue)",
-                dimmed: !hasContent(for: tab)
+    // MARK: Tabs
+
+    /// Only the tabs with something to show. Info is always there.
+    private var tabs: [InspectorTab] {
+        InspectorTab.allCases.filter { hasContent(for: $0) }
+    }
+
+    private func hasContent(for tab: InspectorTab) -> Bool {
+        switch tab {
+        case .info:
+            return true
+        case .preview:
+            if let detail { return !Self.sources(in: detail).isEmpty }
+            return isLoading && Self.mayHavePreview(currentBundle)
+        case .space:
+            let hasModel = currentBundle.hasMesh || currentBundle.hasObjectScan || currentBundle.hasRoomPlan
+            guard let detail else { return isLoading && hasModel }
+            if !mesh.isEmpty || modelURL(in: detail) != nil { return true }
+            return isLoadingMesh && detail.meshURL != nil
+        }
+    }
+
+    private var tabPicker: some View {
+        Picker("View", selection: Binding(get: { selectedTab }, set: pickTab)) {
+            ForEach(tabs) { tab in
+                Text(tab.label).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityIdentifier("inspector.tabs")
+    }
+
+    private func pickTab(_ tab: InspectorTab) {
+        userPickedTab = true
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { selectedTab = tab }
+    }
+
+    /// Moves off a tab that turned out to be empty.
+    private func settleTab() {
+        guard !hasContent(for: selectedTab) else { return }
+        selectedTab = tabs.first ?? .info
+    }
+
+    // MARK: Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        if isCompactHeight, tabs.count > 1 {
+            ToolbarItem(placement: .principal) {
+                tabPicker.frame(width: 280)
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            moreMenu
+        }
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Export") { router.openExport(currentBundle) }
+                .fontWeight(.semibold)
+                .accessibilityIdentifier("inspector.export")
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button(
+                currentBundle.flagged ? "Remove Circle" : "Circle Take",
+                systemImage: currentBundle.flagged ? "circle.slash" : "checkmark.circle",
+                action: toggleCircle
             )
-        }
-        return InspectorSegmentedStrip(
-            options: options,
-            selection: selectedTab,
-            fillEqual: !scrollable,
-            scrollable: scrollable,
-            compact: compact
-        ) { tab in
-            userPickedTab = true
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                selectedTab = tab
+            Button("Rename", systemImage: "pencil") {
+                prompt.rename(currentBundle, setup: store.setupMode)
             }
-            WT.hapticSelect()
+            Button("Browse Files", systemImage: "folder") {
+                router.openFiles(currentBundle)
+            }
+            Menu("Add to This Take", systemImage: "plus") {
+                if store.gear.laser || store.isSimulated {
+                    Button("3D Scan", systemImage: "cube", action: addScan)
+                }
+                Button("Room Tone", systemImage: "waveform", action: addRoomTone)
+            }
+            Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") {
+                router.openOffload(currentBundle)
+            }
+            Divider()
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                prompt.deleting = currentBundle
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .accessibilityIdentifier("inspector.more")
+    }
+
+    private func toggleCircle() {
+        WT.hapticSelect()
+        let target = currentBundle
+        currentBundle.flagged.toggle()
+        Task {
+            await store.backend?.toggleFlag(target)
+            if let updated = store.recordings.first(where: { $0.id == target.id }) {
+                currentBundle = updated
+            }
         }
     }
 
-    // MARK: - Main Content
+    private func addScan() {
+        let target = currentBundle
+        let backend = store.backend
+        notes.flush()
+        closePlayback()
+        router.dismissAll()
+        Task {
+            await Task.yield()
+            backend?.startAppendCapture(into: target, mode: .scan, submode: ScanSubmode.lidar.rawValue)
+        }
+    }
+
+    /// Opens the sound sheet with this take as its target. The camera's mode stays as it is.
+    private func addRoomTone() {
+        notes.flush()
+        closePlayback()
+        store.backend?.selectAudioSubmode(.roomTone)
+        store.appendTarget = currentBundle
+        router.openSheet(.audio)
+    }
+
+    // MARK: - Preview
 
     @ViewBuilder
-    private func mainContent(size: CGSize, isLandscape: Bool) -> some View {
-        if isLoading {
-            VStack(spacing: 10) {
-                ProgressView()
-                    .tint(WT.inkSecondary)
-                Text("Loading take…")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(WT.inkSecondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let detail {
-            let contentWidth = max(160, size.width - 20)
-            switch selectedTab {
-            case .split:
-                splitPane(detail: detail, isLandscape: isLandscape, contentWidth: contentWidth)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-            case .video:
-                videoPane(detail: detail, compact: false, availableWidth: contentWidth)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-            case .space:
-                spacePane(detail: detail, compact: false, availableWidth: contentWidth)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-            case .depth:
+    private var previewTab: some View {
+        if let detail, let source {
+            previewPicture(source, detail: detail)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .bottom, spacing: 8) {
+                    previewControls(source, detail: detail)
+                }
+        } else if isLoading {
+            ProgressView()
+                .accessibilityLabel("Loading recording")
+        } else {
+            ContentUnavailableView("Nothing to preview", systemImage: "film")
+        }
+    }
+
+    @ViewBuilder
+    private func previewPicture(_ source: PreviewSource, detail: RecordingDetail) -> some View {
+        switch source {
+        case .video:
+            videoPicture
+        case .depth(let id):
+            if let stream = detail.depthStreams.first(where: { $0.id == id }) {
                 InspectorDepthHost(
                     store: store,
-                    streams: detail.depthStreams,
+                    stream: stream,
                     videos: detail.videos,
                     playback: playback,
-                    duration: effectiveDuration
+                    duration: effectiveDuration,
+                    palette: depthPalette,
+                    showsConfidence: showsConfidence
                 )
-            case .audio:
-                InspectorAudioPane(
-                    store: store,
-                    detail: detail
-                )
-            case .data:
-                InspectorDataPane(
-                    store: store,
-                    detail: detail,
-                    onJumpToTime: { seconds in
-                        handleJumpToTime(seconds, detail: detail)
-                    },
-                    onAppend: { mode, sub in
-                        handleAppend(mode: mode, submode: sub)
-                    },
-                    onDeleted: {
-                        videoLoadToken &+= 1
-                        playback.teardown()
-                        onClose()
-                    }
-                )
+                .id(stream.id)
             }
-        } else {
-            fallbackView
-        }
-    }
-
-    // MARK: - Split Pane
-
-    @ViewBuilder
-    private func splitPane(detail: RecordingDetail, isLandscape: Bool, contentWidth: CGFloat) -> some View {
-        let hasVideo = !detail.videos.isEmpty
-        let hasStills = detail.hdriPreviewURL != nil || !detail.cleanPlateURLs.isEmpty
-        let hasVisual = hasVideo || hasStills
-        let hasSpace = !mesh.isEmpty || isLoadingMesh || detail.meshURL != nil
-            || detail.objectUSDZURL != nil || detail.roomPlanUSDZURL != nil
-        let hasDepth = !detail.depthStreams.isEmpty
-        let slotWidth = isLandscape ? max(120, (contentWidth - 8) * 0.5) : contentWidth
-
-        if hasVisual && hasSpace {
-            splitPair(isLandscape: isLandscape) {
-                videoPane(detail: detail, compact: true, availableWidth: slotWidth)
-            } secondary: {
-                spacePane(detail: detail, compact: true, availableWidth: slotWidth)
-            }
-        } else if hasVisual && hasDepth {
-            splitPair(isLandscape: isLandscape) {
-                videoPane(detail: detail, compact: true, availableWidth: slotWidth)
-            } secondary: {
-                embeddedDepthPane(detail: detail)
-            }
-        } else if hasVideo && hasStills {
-            let stillMode: VisualMediaMode = detail.hdriPreviewURL != nil ? .hdri : .plates
-            splitPair(isLandscape: isLandscape) {
-                videoPane(detail: detail, compact: true, availableWidth: slotWidth, forcedMode: .video)
-            } secondary: {
-                videoPane(detail: detail, compact: true, availableWidth: slotWidth, forcedMode: stillMode)
-            }
-        } else if !hasVisual && hasSpace && hasDepth {
-            splitPair(isLandscape: isLandscape) {
-                embeddedDepthPane(detail: detail)
-            } secondary: {
-                spacePane(detail: detail, compact: true, availableWidth: slotWidth)
-            }
-        } else if hasVisual {
-            VStack(spacing: 6) {
-                videoPane(detail: detail, compact: false, availableWidth: contentWidth)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if canAppendScan {
-                    HStack(spacing: 8) {
-                        Image(systemName: "cube")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(WT.inkTertiary)
-                        Text("No 3D scan in this take")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(WT.inkSecondary)
-                        Spacer(minLength: 8)
-                        Button {
-                            handleAppend(mode: .scan, submode: ScanSubmode.lidar.rawValue)
-                        } label: {
-                            Text("Add 3D Scan")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(WT.ink)
-                                .padding(.horizontal, 12)
-                                .frame(height: 30)
-                                .background(WT.row, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-                                }
-                                .frame(minHeight: WT.hitMin)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(WitnessPressStyle())
-                        .accessibilityIdentifier("inspector.space.add_scan")
-                    }
-                    .padding(.horizontal, 4)
-                }
-            }
-        } else if hasSpace {
-            spacePane(detail: detail, compact: false, availableWidth: contentWidth)
-        } else if hasDepth {
-            embeddedDepthPane(detail: detail)
-        } else {
-            let hasAudio = !detail.audioTracks.isEmpty || detail.roomTone != nil
-                || !detail.irSnapshots.isEmpty || !detail.wildTracks.isEmpty
-            emptyViewport(
-                symbol: "rectangle.split.2x1",
-                title: "No video or 3D capture",
-                subtitle: "Open \(hasAudio ? "Audio" : "Data") to inspect this bundle.",
-                actionTitle: hasAudio ? "Open Audio" : "Open Data",
-                actionID: "inspector.split.open_alt"
-            ) {
-                userPickedTab = true
-                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                    selectedTab = hasAudio ? .audio : .data
-                }
-            }
-        }
-    }
-
-    private func splitPair<First: View, Second: View>(
-        isLandscape: Bool,
-        @ViewBuilder primary: () -> First,
-        @ViewBuilder secondary: () -> Second
-    ) -> some View {
-        let layout = isLandscape
-            ? AnyLayout(HStackLayout(spacing: 8))
-            : AnyLayout(VStackLayout(spacing: 8))
-        return layout {
-            primary()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            secondary()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func embeddedDepthPane(detail: RecordingDetail) -> some View {
-        InspectorDepthHost(
-            store: store,
-            streams: detail.depthStreams,
-            videos: detail.videos,
-            playback: playback,
-            duration: effectiveDuration
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WT.canvas)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(WT.hairline, lineWidth: 1)
-        }
-    }
-
-    // MARK: - Video / HDRI / Clean Plates Pane
-
-    private func availableMediaModes(for detail: RecordingDetail) -> [VisualMediaMode] {
-        var modes: [VisualMediaMode] = []
-        if !detail.videos.isEmpty { modes.append(.video) }
-        if detail.hdriPreviewURL != nil { modes.append(.hdri) }
-        if !detail.cleanPlateURLs.isEmpty { modes.append(.plates) }
-        return modes
-    }
-
-    @ViewBuilder
-    private func videoPane(
-        detail: RecordingDetail,
-        compact: Bool,
-        availableWidth: CGFloat,
-        forcedMode: VisualMediaMode? = nil
-    ) -> some View {
-        let modes = availableMediaModes(for: detail)
-        let mode = forcedMode ?? (modes.contains(mediaMode) ? mediaMode : (modes.first ?? .video))
-        let showModePicker = forcedMode == nil && modes.count > 1
-
-        VStack(spacing: compact ? 2 : 6) {
-            ZStack {
-                WT.canvas
-
-                switch mode {
-                case .video:
-                    videoViewportContent(detail: detail)
-                case .hdri:
-                    hdriViewportContent(detail: detail)
-                case .plates:
-                    platesViewportContent(detail: detail)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(WT.hairline, lineWidth: 1)
-            }
-
-            if !modes.isEmpty {
-                if compact {
-                    compactVideoControls(
-                        detail: detail,
-                        mode: mode,
-                        modes: modes,
-                        showModePicker: showModePicker
-                    )
-                } else {
-                    fullVideoControls(
-                        detail: detail,
-                        mode: mode,
-                        modes: modes,
-                        showModePicker: showModePicker,
-                        availableWidth: availableWidth
-                    )
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func videoViewportContent(detail: RecordingDetail) -> some View {
-        if let video = activeVideo {
-            ZStack {
-                InspectorPlayerLayerView(player: playback.player)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if let error = playback.videoError {
-                    VStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(WT.inkTertiary)
-                        Text(error)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(WT.inkSecondary)
-                            .multilineTextAlignment(.center)
-                        Text(video.url.lastPathComponent)
-                            .font(WT.mono(11, weight: .regular))
-                            .foregroundStyle(WT.inkTertiary)
-                    }
-                    .padding(16)
-                } else if !playback.isItemReady {
-                    ProgressView()
-                        .tint(WT.inkSecondary)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard effectiveDuration > 0, playback.videoError == nil else { return }
-                WT.hapticLight()
-                playback.togglePlayPause()
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(video.label) video preview, \(playbackLook.label)")
-            .accessibilityHint(playback.isPlaying ? "Tap to pause" : "Tap to play")
-        } else {
-            emptyViewport(
-                symbol: "video.slash",
-                title: "No video or stills in this take",
-                subtitle: nil,
-                actionTitle: detail.hdriPreviewURL == nil ? "Capture HDRI" : nil,
-                actionID: "inspector.video.add_hdri",
-                bordered: false
-            ) {
-                handleAppend(mode: .hdri, submode: HDRISubmode.probe.rawValue)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func hdriViewportContent(detail: RecordingDetail) -> some View {
-        if let image = hdriImage {
-            ZoomableImageView(
-                image: image,
-                isZoomed: $isStillZoomed,
-                resetToken: stillZoomResetToken
+        case .light:
+            stillPicture(Self.lightURL(in: detail), label: "Light map", exposed: exposure == 0 ? nil : exposedLight)
+                .task(id: exposure) { await exposeLight(Self.lightURL(in: detail)) }
+        case .plates:
+            platePictures(detail.cleanPlateURLs)
+        case .sound(let id):
+            let shown = soundTracks(for: id, in: detail)
+            InspectorSoundPane(
+                tracks: shown,
+                names: InspectorNames.sounds(detail.audioTracks),
+                selectedID: id,
+                waveforms: waveforms,
+                failedIDs: failedWaveforms,
+                player: sound,
+                duration: soundDuration(shown),
+                onScrub: { sound.seek(to: $0) }
             )
-            .accessibilityLabel("HDRI equirectangular preview")
-        } else if !didLoadStills {
+            .task(id: shown.map(\.id)) { await loadWaveforms(shown) }
+        }
+    }
+
+    private var videoPicture: some View {
+        ZStack {
+            InspectorPlayerLayerView(player: playback.player)
+            if let error = playback.videoError {
+                ContentUnavailableView("This video can’t be played", systemImage: "film", description: Text(error))
+            } else if !playback.isItemReady {
+                ProgressView()
+            }
+        }
+        .contentShape(.rect)
+        .onTapGesture {
+            guard effectiveDuration > 0, playback.videoError == nil else { return }
+            playback.togglePlayPause()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(activeVideo.map { InspectorNames.camera($0.id) } ?? "Video")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(playback.isPlaying ? "Pauses" : "Plays")
+        .accessibilityIdentifier("inspector.video")
+    }
+
+    @ViewBuilder
+    private func stillPicture(_ url: URL?, label: String, exposed: UIImage? = nil) -> some View {
+        if let url, let image = exposed ?? stills[url] {
+            ZoomableImageView(image: image, isZoomed: $isStillZoomed, resetToken: stillZoomResetToken)
+                .accessibilityLabel(label)
+        } else if let url, !failedStills.contains(url) {
             ProgressView()
-                .tint(WT.inkSecondary)
+                .task(id: url) { await loadStill(url) }
         } else {
-            VStack(spacing: 6) {
-                Image(systemName: "sun.max")
-                    .font(.system(size: 22, weight: .regular))
-                    .foregroundStyle(WT.inkTertiary)
-                Text("HDRI preview unavailable")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
-                if let url = detail.hdriEXRURL ?? detail.hdriHDRURL {
-                    Text(url.lastPathComponent)
-                        .font(WT.mono(11, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                }
-            }
-            .padding(16)
+            ContentUnavailableView("This picture can’t be shown", systemImage: "photo")
         }
     }
 
-    @ViewBuilder
-    private func platesViewportContent(detail: RecordingDetail) -> some View {
-        let urls = detail.cleanPlateURLs
-        if urls.isEmpty {
-            Text("No clean plates")
-                .font(.system(size: 13.5))
-                .foregroundStyle(WT.inkSecondary)
-        } else {
-            let safeIndex = min(max(selectedPlateIndex, 0), urls.count - 1)
-            let selectedURL = urls[safeIndex]
-            TabView(selection: $selectedPlateIndex) {
-                ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
-                    Group {
-                        if let image = plateImages[url] {
-                            ZoomableImageView(
-                                image: image,
-                                isZoomed: $isStillZoomed,
-                                resetToken: stillZoomResetToken
-                            )
-                        } else if !failedPlateURLs.contains(url) {
-                            ProgressView()
-                                .tint(WT.inkSecondary)
-                        } else {
-                            VStack(spacing: 6) {
-                                Image(systemName: "photo")
-                                    .font(.system(size: 20))
-                                    .foregroundStyle(WT.inkTertiary)
-                                Text(url.lastPathComponent)
-                                    .font(WT.mono(11, weight: .regular))
-                                    .foregroundStyle(WT.inkSecondary)
-                            }
-                        }
-                    }
+    private func platePictures(_ urls: [URL]) -> some View {
+        TabView(selection: $plateIndex) {
+            ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
+                stillPicture(url, label: "Clean plate \(index + 1) of \(urls.count)")
                     .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .task(id: selectedURL) {
-                await loadCleanPlateIfNeeded(at: selectedURL)
             }
         }
+        .tabViewStyle(.page(indexDisplayMode: .automatic))
+        .onChange(of: plateIndex) { _, _ in resetZoom() }
     }
 
-    @ViewBuilder
-    private func compactVideoControls(
-        detail: RecordingDetail,
-        mode: VisualMediaMode,
-        modes: [VisualMediaMode],
-        showModePicker: Bool
-    ) -> some View {
-        HStack(spacing: 6) {
-            if showModePicker {
-                Menu {
-                    ForEach(modes) { candidate in
-                        Button {
-                            selectMediaMode(candidate)
-                        } label: {
-                            if candidate == mode {
-                                Label(candidate.label, systemImage: "checkmark")
-                            } else {
-                                Text(candidate.label)
-                            }
-                        }
-                    }
-                } label: {
-                    InspectorMenuChipLabel(title: mode.label)
-                }
-                .accessibilityLabel("Media source: \(mode.label)")
-                .accessibilityIdentifier("inspector.media_mode.menu")
-            }
+    // MARK: Preview controls
 
-            switch mode {
-            case .video:
-                if detail.videos.count > 1 {
-                    if detail.videos.count <= 2 && !showModePicker {
-                        streamSegmentedStrip(videos: detail.videos, fillEqual: false, compact: true)
+    /// One glass bar and at most two menus, floating below the picture.
+    private func previewControls(_ source: PreviewSource, detail: RecordingDetail) -> some View {
+        let sources = Self.sources(in: detail)
+
+        return GlassEffectContainer(spacing: 10) {
+            if isCompactHeight {
+                HStack(spacing: 10) {
+                    if sources.count > 1 { sourceMenu(source, sources: sources, detail: detail) }
+                    if hasTimeline(source) {
+                        playbackBar(source, detail: detail)
                     } else {
-                        Menu {
-                            ForEach(detail.videos) { stream in
-                                Button {
-                                    switchVideo(to: stream)
-                                } label: {
-                                    if stream.id == activeVideo?.id {
-                                        Label(stream.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(stream.label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            InspectorMenuChipLabel(title: activeVideo?.label ?? "Camera", symbol: "video")
-                        }
-                        .accessibilityLabel("Camera stream: \(activeVideo?.label ?? "Camera")")
-                        .accessibilityIdentifier("inspector.stream.menu")
-                    }
-                } else if let video = activeVideo {
-                    Text("\(video.label) · \(WT.colorSpaceShort(video.colorSpace))")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .padding(.leading, showModePicker ? 2 : 4)
-                }
-
-                Spacer(minLength: 4)
-
-                if isApplyingLook {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(WT.inkSecondary)
-                }
-
-                Menu {
-                    ForEach(Self.reviewLooks, id: \.self) { look in
-                        Button {
-                            switchLook(to: look)
-                        } label: {
-                            if look == playbackLook {
-                                Label(look.label, systemImage: "checkmark")
-                            } else {
-                                Text(look.label)
-                            }
-                        }
-                    }
-                } label: {
-                    InspectorMenuChipLabel(title: playbackLook.label)
-                }
-                .accessibilityLabel("Preview look: \(playbackLook.label)")
-                .accessibilityIdentifier("inspector.look.menu")
-
-            case .hdri:
-                Text(hdriMetaText(detail: detail))
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(WT.inkSecondary)
-                    .lineLimit(1)
-                    .padding(.leading, 4)
-                Spacer(minLength: 4)
-                if isStillZoomed {
-                    resetZoomButton
-                }
-
-            case .plates:
-                plateControlsRow(detail: detail, compact: true)
-            }
-        }
-        .frame(height: WT.hitMin)
-    }
-
-    @ViewBuilder
-    private func fullVideoControls(
-        detail: RecordingDetail,
-        mode: VisualMediaMode,
-        modes: [VisualMediaMode],
-        showModePicker: Bool,
-        availableWidth: CGFloat
-    ) -> some View {
-        let isWide = availableWidth >= 560
-        VStack(spacing: 4) {
-            if showModePicker && !(isWide && availableWidth >= 680) {
-                HStack {
-                    mediaModeStrip(modes: modes, current: mode, fillEqual: false)
-                    Spacer(minLength: 0)
-                }
-            }
-
-            switch mode {
-            case .video:
-                if isWide {
-                    HStack(spacing: 8) {
-                        if showModePicker && availableWidth >= 680 {
-                            mediaModeStrip(modes: modes, current: mode, fillEqual: false)
-                        }
-                        if detail.videos.count > 1 {
-                            streamSegmentedStrip(videos: detail.videos, fillEqual: false, compact: true)
-                        } else if let video = activeVideo {
-                            HStack(spacing: 8) {
-                                Text(videoSpecLine(video))
-                                    .font(.system(size: 12).monospacedDigit())
-                                    .foregroundStyle(WT.inkSecondary)
-                                    .lineLimit(1)
-                                if video.droppedCount > 0 {
-                                    Text("\(video.droppedCount) \(video.droppedCount == 1 ? "drop" : "drops")")
-                                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(WT.tally)
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                            }
-                            .padding(.leading, 4)
-                        }
-                        Spacer(minLength: 6)
-                        if isApplyingLook {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(WT.inkSecondary)
-                        }
-                        lookSegmentedStrip(fillEqual: false, compact: true)
-                    }
-                    if detail.videos.count > 1, let video = activeVideo {
-                        videoSpecRow(video)
-                    }
-                } else {
-                    if detail.videos.count > 1 {
-                        streamSegmentedStrip(
-                            videos: detail.videos,
-                            fillEqual: detail.videos.count <= 4,
-                            compact: true
-                        )
-                    }
-                    HStack(spacing: 8) {
-                        lookSegmentedStrip(fillEqual: true, compact: true)
-                        if isApplyingLook {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(WT.inkSecondary)
-                        }
-                    }
-                    if let video = activeVideo {
-                        videoSpecRow(video)
-                    }
-                }
-
-            case .hdri:
-                HStack(spacing: 8) {
-                    if showModePicker && isWide && availableWidth >= 680 {
-                        mediaModeStrip(modes: modes, current: mode, fillEqual: false)
-                    }
-                    Text(hdriMetaText(detail: detail))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .padding(.leading, 4)
-                    Spacer(minLength: 4)
-                    if isStillZoomed {
-                        resetZoomButton
-                    }
-                }
-                .frame(minHeight: WT.hitMin)
-
-            case .plates:
-                HStack(spacing: 8) {
-                    if showModePicker && isWide && availableWidth >= 680 {
-                        mediaModeStrip(modes: modes, current: mode, fillEqual: false)
-                    }
-                    plateControlsRow(detail: detail, compact: false)
-                }
-                .frame(minHeight: WT.hitMin)
-            }
-        }
-    }
-
-    private func mediaModeStrip(
-        modes: [VisualMediaMode],
-        current: VisualMediaMode,
-        fillEqual: Bool
-    ) -> some View {
-        let options = modes.map { m in
-            InspectorSegmentOption(
-                value: m,
-                label: m.label,
-                accessibilityID: "inspector.media_mode.\(m.rawValue)"
-            )
-        }
-        return InspectorSegmentedStrip(
-            options: options,
-            selection: current,
-            fillEqual: fillEqual,
-            scrollable: false,
-            compact: true
-        ) { picked in
-            selectMediaMode(picked)
-        }
-    }
-
-    private func streamSegmentedStrip(
-        videos: [VideoStreamRef],
-        fillEqual: Bool,
-        compact: Bool
-    ) -> some View {
-        let options = videos.map { v in
-            InspectorSegmentOption(
-                value: v.id,
-                label: v.label,
-                accessibilityID: "inspector.stream.\(v.id)"
-            )
-        }
-        let selected = activeVideo?.id ?? videos.first?.id ?? ""
-        return InspectorSegmentedStrip(
-            options: options,
-            selection: selected,
-            fillEqual: fillEqual,
-            scrollable: videos.count > 4,
-            compact: compact
-        ) { id in
-            if let target = videos.first(where: { $0.id == id }) {
-                switchVideo(to: target)
-            }
-        }
-    }
-
-    private func lookSegmentedStrip(fillEqual: Bool, compact: Bool) -> some View {
-        let options = Self.reviewLooks.map { look in
-            InspectorSegmentOption(
-                value: look,
-                label: look.label,
-                accessibilityID: "inspector.look.\(look.rawValue)"
-            )
-        }
-        return InspectorSegmentedStrip(
-            options: options,
-            selection: playbackLook,
-            fillEqual: fillEqual,
-            scrollable: false,
-            compact: compact
-        ) { look in
-            switchLook(to: look)
-        }
-    }
-
-    private func videoSpecRow(_ video: VideoStreamRef) -> some View {
-        HStack(spacing: 8) {
-            Text(videoSpecLine(video))
-                .font(.system(size: 11.5).monospacedDigit())
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            if video.droppedCount > 0 {
-                Text("\(video.droppedCount) \(video.droppedCount == 1 ? "drop" : "drops")")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(WT.tally)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.bottom, 2)
-    }
-
-    @ViewBuilder
-    private func plateControlsRow(detail: RecordingDetail, compact: Bool) -> some View {
-        let urls = detail.cleanPlateURLs
-        let count = urls.count
-        let safeIndex = min(max(selectedPlateIndex, 0), max(0, count - 1))
-        let filename = urls.indices.contains(safeIndex) ? urls[safeIndex].lastPathComponent : "Clean Plate"
-
-        HStack(spacing: 0) {
-            if !compact || count <= 1 {
-                Text(filename)
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(WT.inkSecondary)
-                    .lineLimit(1)
-                    .padding(.leading, 4)
-            }
-            Spacer(minLength: 4)
-            if isStillZoomed {
-                resetZoomButton
-            }
-            if count > 1 {
-                Button {
-                    guard safeIndex > 0 else { return }
-                    WT.hapticSelect()
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        selectedPlateIndex = safeIndex - 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(safeIndex > 0 ? WT.ink : WT.inkTertiary)
-                        .frame(width: 32, height: 32)
-                        .background(WT.row, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .frame(width: WT.hitMin, height: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .disabled(safeIndex == 0)
-                .accessibilityLabel("Previous clean plate")
-                .accessibilityIdentifier("inspector.plate.prev")
-
-                Text("\(safeIndex + 1) / \(count)")
-                    .font(WT.mono(12, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .padding(.horizontal, 6)
-
-                Button {
-                    guard safeIndex + 1 < count else { return }
-                    WT.hapticSelect()
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        selectedPlateIndex = safeIndex + 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(safeIndex + 1 < count ? WT.ink : WT.inkTertiary)
-                        .frame(width: 32, height: 32)
-                        .background(WT.row, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .frame(width: WT.hitMin, height: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .disabled(safeIndex + 1 >= count)
-                .accessibilityLabel("Next clean plate")
-                .accessibilityIdentifier("inspector.plate.next")
-            }
-        }
-    }
-
-    private var resetZoomButton: some View {
-        Button {
-            WT.hapticSelect()
-            stillZoomResetToken &+= 1
-        } label: {
-            Text("1×")
-                .font(WT.mono(12, weight: .semibold))
-                .foregroundStyle(WT.ink)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(WT.row, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-                }
-                .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel("Reset zoom")
-        .accessibilityIdentifier("inspector.still.reset_zoom")
-    }
-
-    // MARK: - 3D Space Pane
-
-    @ViewBuilder
-    private func spacePane(
-        detail: RecordingDetail,
-        compact: Bool,
-        availableWidth: CGFloat
-    ) -> some View {
-        let hasUSDZ = detail.objectUSDZURL != nil || detail.roomPlanUSDZURL != nil
-
-        VStack(spacing: compact ? 2 : 6) {
-            ZStack(alignment: .topLeading) {
-                WT.canvas
-
-                if !mesh.isEmpty {
-                    let currentVideo = activeVideo
-                    let isTracked = isTrackedVideo(currentVideo, in: detail)
-                    InspectorSpaceHost(
-                        mesh: mesh,
-                        playback: playback,
-                        tracksTime: !mesh.poses.isEmpty && (currentVideo == nil || isTracked),
-                        showGlimpse: isTracked,
-                        shading: shading,
-                        cutCeiling: cutCeiling,
-                        showSurvey: showSurvey,
-                        showSun: showSun,
-                        resetTrigger: spaceResetTrigger,
-                        videoRotationOverride: currentVideo.map { $0.rotationInFile ?? $0.rotation }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if compact, !spaceStatsLine.isEmpty {
-                        Text(spaceStatsLine)
-                            .font(WT.mono(10.5, weight: .medium))
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .padding(8)
-                            .allowsHitTesting(false)
-                    }
-                } else if isLoadingMesh {
-                    VStack(spacing: 8) {
-                        ProgressView()
-                            .tint(WT.inkSecondary)
-                        Text("Loading 3D space…")
-                            .font(.system(size: 13))
-                            .foregroundStyle(WT.inkSecondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if hasUSDZ {
-                    VStack(spacing: 12) {
-                        Image(systemName: "cube")
-                            .font(.system(size: 26, weight: .regular))
-                            .foregroundStyle(WT.inkSecondary)
-                        Text("USDZ Model Ready")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(WT.ink)
-                        HStack(spacing: 8) {
-                            if let objURL = detail.objectUSDZURL {
-                                usdzButton(
-                                    title: "Object USDZ",
-                                    url: objURL,
-                                    primary: true,
-                                    id: "inspector.space.object_usdz"
-                                )
-                            }
-                            if let roomURL = detail.roomPlanUSDZURL {
-                                usdzButton(
-                                    title: "Room USDZ",
-                                    url: roomURL,
-                                    primary: detail.objectUSDZURL == nil,
-                                    id: "inspector.space.room_usdz"
-                                )
-                            }
-                        }
-                    }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    emptyViewport(
-                        symbol: "cube",
-                        title: "No 3D mesh in this take",
-                        subtitle: nil,
-                        actionTitle: canAppendScan ? "Add 3D Scan" : nil,
-                        actionID: "inspector.space.add_scan",
-                        bordered: false
-                    ) {
-                        handleAppend(mode: .scan, submode: ScanSubmode.lidar.rawValue)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(WT.hairline, lineWidth: 1)
-            }
-
-            if !mesh.isEmpty {
-                if compact {
-                    compactSpaceControls(detail: detail)
-                } else {
-                    fullSpaceControls(detail: detail, availableWidth: availableWidth)
-                }
-            }
-        }
-    }
-
-    private func compactSpaceControls(detail: RecordingDetail) -> some View {
-        HStack(spacing: 0) {
-            Menu {
-                ForEach(SpaceShadingMode.allCases) { mode in
-                    let unavailable = isShadingUnavailable(mode)
-                    Button {
-                        WT.hapticSelect()
-                        shading = mode
-                    } label: {
-                        let title = unavailable ? "\(mode.label) (Unavailable)" : mode.label
-                        if mode == shading {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-                    .disabled(unavailable)
-                }
-            } label: {
-                InspectorMenuChipLabel(title: shading.label, symbol: "cube")
-            }
-            .accessibilityLabel("3D shading: \(shading.label)")
-            .accessibilityIdentifier("inspector.space.shading.menu")
-
-            Spacer(minLength: 4)
-
-            if let objURL = detail.objectUSDZURL, let roomURL = detail.roomPlanUSDZURL {
-                Menu {
-                    Button("Object USDZ") { quickLookItem = QuickLookItem(url: objURL) }
-                    Button("Room USDZ") { quickLookItem = QuickLookItem(url: roomURL) }
-                } label: {
-                    InspectorMenuChipLabel(title: "USDZ")
-                }
-                .accessibilityLabel("Quick Look USDZ models")
-                .accessibilityIdentifier("inspector.space.usdz_menu")
-            } else if let objURL = detail.objectUSDZURL {
-                InspectorIconButton(
-                    symbol: "arkit",
-                    label: "Object USDZ",
-                    isOn: false,
-                    isAction: true,
-                    accessibilityID: "inspector.space.object_usdz"
-                ) {
-                    WT.hapticLight()
-                    quickLookItem = QuickLookItem(url: objURL)
-                }
-            } else if let roomURL = detail.roomPlanUSDZURL {
-                InspectorIconButton(
-                    symbol: "arkit",
-                    label: "Room USDZ",
-                    isOn: false,
-                    isAction: true,
-                    accessibilityID: "inspector.space.room_usdz"
-                ) {
-                    WT.hapticLight()
-                    quickLookItem = QuickLookItem(url: roomURL)
-                }
-            }
-
-            spaceToggleButtons
-        }
-        .frame(height: WT.hitMin)
-    }
-
-    @ViewBuilder
-    private func fullSpaceControls(detail: RecordingDetail, availableWidth: CGFloat) -> some View {
-        let isWide = availableWidth >= 600
-        let hasUSDZ = detail.objectUSDZURL != nil || detail.roomPlanUSDZURL != nil
-
-        if isWide {
-            VStack(spacing: 2) {
-                HStack(spacing: 8) {
-                    shadingSegmentedStrip(fillEqual: false)
-                    if !spaceStatsLine.isEmpty && !hasUSDZ {
-                        Text(spaceStatsLine)
-                            .font(WT.mono(11.5, weight: .regular))
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                            .padding(.leading, 4)
-                    }
-                    Spacer(minLength: 4)
-                    if let objURL = detail.objectUSDZURL {
-                        usdzButton(title: "Object USDZ", url: objURL, primary: false, id: "inspector.space.object_usdz")
-                    }
-                    if let roomURL = detail.roomPlanUSDZURL {
-                        usdzButton(title: "Room USDZ", url: roomURL, primary: false, id: "inspector.space.room_usdz")
-                    }
-                    spaceToggleButtons
-                }
-                if !spaceStatsLine.isEmpty && hasUSDZ {
-                    HStack {
-                        Text(spaceStatsLine)
-                            .font(WT.mono(11.5, weight: .regular))
-                            .foregroundStyle(WT.inkSecondary)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 4)
-                }
-            }
-        } else {
-            VStack(spacing: 2) {
-                shadingSegmentedStrip(fillEqual: true)
-                HStack(spacing: 0) {
-                    Text(spaceStatsLine)
-                        .font(WT.mono(11, weight: .regular))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .padding(.leading, 4)
-                    Spacer(minLength: 4)
-                    spaceToggleButtons
-                }
-                .frame(minHeight: WT.hitMin)
-
-                if hasUSDZ {
-                    HStack(spacing: 8) {
-                        if let objURL = detail.objectUSDZURL {
-                            usdzButton(title: "Object USDZ", url: objURL, primary: false, id: "inspector.space.object_usdz")
-                        }
-                        if let roomURL = detail.roomPlanUSDZURL {
-                            usdzButton(title: "Room USDZ", url: roomURL, primary: false, id: "inspector.space.room_usdz")
-                        }
                         Spacer(minLength: 0)
                     }
+                    if hasViewOptions(source, detail: detail) { viewMenu(source, detail: detail) }
                 }
-            }
-        }
-    }
-
-    private func shadingSegmentedStrip(fillEqual: Bool) -> some View {
-        let options = SpaceShadingMode.allCases.map { mode in
-            InspectorSegmentOption(
-                value: mode,
-                label: mode.label,
-                accessibilityID: "inspector.space.shading.\(mode.rawValue)",
-                dimmed: isShadingUnavailable(mode)
-            )
-        }
-        return InspectorSegmentedStrip(
-            options: options,
-            selection: shading,
-            fillEqual: fillEqual,
-            scrollable: false,
-            compact: true
-        ) { mode in
-            guard !isShadingUnavailable(mode) else { return }
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                shading = mode
-            }
-            WT.hapticSelect()
-        }
-    }
-
-    private var spaceToggleButtons: some View {
-        HStack(spacing: 0) {
-            InspectorIconButton(
-                symbol: "square.topthird.inset.filled",
-                label: "Ceiling cutaway",
-                isOn: cutCeiling,
-                accessibilityID: "inspector.space.ceiling"
-            ) {
-                WT.hapticSelect()
-                cutCeiling.toggle()
-            }
-
-            if !mesh.surveyPoints.isEmpty {
-                InspectorIconButton(
-                    symbol: "mappin.and.ellipse",
-                    label: "Survey pins",
-                    isOn: showSurvey,
-                    accessibilityID: "inspector.space.survey"
-                ) {
-                    WT.hapticSelect()
-                    showSurvey.toggle()
-                }
-            }
-
-            if mesh.sunDirection != nil {
-                InspectorIconButton(
-                    symbol: "sun.max",
-                    label: "Sun direction",
-                    isOn: showSun,
-                    accessibilityID: "inspector.space.sun"
-                ) {
-                    WT.hapticSelect()
-                    showSun.toggle()
-                }
-            }
-
-            InspectorIconButton(
-                symbol: "arrow.counterclockwise",
-                label: "Reset 3D camera",
-                isOn: false,
-                isAction: true,
-                accessibilityID: "inspector.space.reset"
-            ) {
-                WT.hapticLight()
-                spaceResetTrigger &+= 1
-            }
-        }
-    }
-
-    private func usdzButton(title: String, url: URL, primary: Bool, id: String) -> some View {
-        Button {
-            WT.hapticLight()
-            quickLookItem = QuickLookItem(url: url)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "cube")
-                    .font(.system(size: 12.5, weight: .medium))
-                Text(title)
-                    .font(.system(size: 13, weight: primary ? .semibold : .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(primary ? WT.base : WT.ink)
-            .padding(.horizontal, 12)
-            .frame(height: primary ? 38 : 32)
-            .background(
-                primary ? WT.ink : WT.row,
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-            )
-            .overlay {
-                if !primary {
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-                }
-            }
-            .frame(minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel("Quick Look \(title)")
-        .accessibilityIdentifier(id)
-    }
-
-    private func isShadingUnavailable(_ mode: SpaceShadingMode) -> Bool {
-        switch mode {
-        case .color: return !mesh.hasColors
-        case .classes: return !mesh.hasClasses
-        case .clay, .wire: return false
-        }
-    }
-
-    private var spaceStatsLine: String {
-        var parts: [String] = []
-        if !mesh.vertices.isEmpty {
-            parts.append("\(Self.compactCount(mesh.vertices.count)) v")
-        }
-        if mesh.triangleCount > 0 {
-            parts.append("\(Self.compactCount(mesh.triangleCount)) t")
-        }
-        if !mesh.poses.isEmpty {
-            let unit = mesh.poses.count == 1 ? "pose" : "poses"
-            parts.append("\(Self.compactCount(mesh.poses.count)) \(unit)")
-        }
-        if shading == .color && !mesh.hasColors && !mesh.vertices.isEmpty {
-            parts.append("No vertex color")
-        } else if shading == .classes && !mesh.hasClasses && mesh.triangleCount > 0 {
-            parts.append("No face classes")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    // MARK: - Empty & Fallback Views
-
-    private func emptyViewport(
-        symbol: String,
-        title: String,
-        subtitle: String?,
-        actionTitle: String?,
-        actionID: String,
-        bordered: Bool = true,
-        action: @escaping () -> Void
-    ) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 24, weight: .regular))
-                .foregroundStyle(WT.inkTertiary)
-            Text(title)
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
-            if let subtitle {
-                Text(subtitle)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(WT.inkTertiary)
-                    .multilineTextAlignment(.center)
-            }
-            if let actionTitle {
-                Button(action: action) {
-                    Text(actionTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(WT.base)
-                        .padding(.horizontal, 16)
-                        .frame(height: 36)
-                        .background(WT.ink, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WitnessPressStyle())
-                .accessibilityIdentifier(actionID)
-                .padding(.top, 2)
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WT.canvas)
-        .clipShape(RoundedRectangle(cornerRadius: bordered ? 12 : 0, style: .continuous))
-        .overlay {
-            if bordered {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(WT.hairline, lineWidth: 1)
-            }
-        }
-    }
-
-    private var fallbackView: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 26, weight: .regular))
-                        .foregroundStyle(WT.inkTertiary)
-                    Text("Take Details Unavailable")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(WT.ink)
-                    Text("Bundle metadata could not be read. You can still export or delete the package.")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(WT.inkSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.top, 20)
-                .padding(.horizontal, 12)
-
-                WitnessSection(title: "Bundle") {
-                    WitnessValueRow(title: "Name", value: currentBundle.name, monospaced: false)
-                    WitnessDivider()
-                    WitnessValueRow(title: "Recorded", value: Self.dateTimeFormatter.string(from: currentBundle.date))
-                    if !currentBundle.modeName.isEmpty {
-                        WitnessDivider()
-                        WitnessValueRow(title: "Mode", value: currentBundle.modeName, monospaced: false)
-                    }
-                    if !currentBundle.formatSummary.isEmpty {
-                        WitnessDivider()
-                        WitnessValueRow(title: "Format", value: currentBundle.formatSummary)
-                    }
-                    if currentBundle.durationSeconds > 0 {
-                        WitnessDivider()
-                        WitnessValueRow(
-                            title: "Duration",
-                            value: Formatters.duration(currentBundle.durationSeconds, showTenths: true)
-                        )
-                    }
-                    WitnessDivider()
-                    WitnessValueRow(title: "Size", value: Formatters.bytes(currentBundle.sizeBytes))
-                    WitnessDivider()
-                    WitnessValueRow(
-                        title: "Health",
-                        value: currentBundle.healthSummary,
-                        valueColor: currentBundle.health == .clean ? WT.inkSecondary : WT.healthColor(currentBundle.health),
-                        monospaced: false
-                    )
-                    if currentBundle.unfinished || currentBundle.recovered {
-                        WitnessDivider()
-                        WitnessValueRow(
-                            title: "State",
-                            value: currentBundle.unfinished ? "Unfinished" : "Recovered",
-                            valueColor: WT.warn,
-                            monospaced: false
-                        )
-                    }
-                    WitnessDivider()
-                    WitnessValueRow(
-                        title: "Storage",
-                        value: currentBundle.isExternal ? "External" : "iPhone",
-                        monospaced: false
-                    )
-                    if !currentBundle.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        WitnessDivider()
-                        WitnessValueRow(title: "Notes", value: currentBundle.notes, monospaced: false)
-                    }
-                }
-
+            } else {
                 VStack(spacing: 10) {
-                    Button {
-                        WT.hapticLight()
-                        showExport = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 14, weight: .semibold))
-                            Text("Export Bundle")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .foregroundStyle(WT.base)
-                        .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                        .background(WT.ink, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-                        .contentShape(Rectangle())
+                    HStack(spacing: 10) {
+                        if sources.count > 1 { sourceMenu(source, sources: sources, detail: detail) }
+                        Spacer(minLength: 0)
+                        if hasViewOptions(source, detail: detail) { viewMenu(source, detail: detail) }
                     }
-                    .buttonStyle(WitnessPressStyle())
-                    .accessibilityIdentifier("inspector.fallback.export")
-
-                    Button {
-                        WT.hapticLight()
-                        videoLoadToken &+= 1
-                        playback.teardown()
-                        onClose()
-                    } label: {
-                        Text("Done")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(WT.ink)
-                            .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                            .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                                    .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-                            }
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WitnessPressStyle())
-                    .accessibilityIdentifier("inspector.fallback.done")
-
-                    InPlaceConfirmButton(
-                        title: "Delete Recording",
-                        confirmTitle: "Delete",
-                        prompt: "Permanently delete \(currentBundle.name)? This cannot be undone.",
-                        accessibilityID: "inspector.fallback.delete"
-                    ) {
-                        let target = currentBundle
-                        Task { @MainActor in
-                            await store.backend?.deleteRecording(target)
-                            videoLoadToken &+= 1
-                            playback.teardown()
-                            onClose()
-                        }
-                    }
+                    if hasTimeline(source) { playbackBar(source, detail: detail) }
                 }
             }
-            .frame(maxWidth: 560)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 28)
         }
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .frame(maxWidth: 820)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
-    // MARK: - Loading & Actions
+    private func sourceMenu(_ source: PreviewSource, sources: [PreviewSource], detail: RecordingDetail) -> some View {
+        Menu {
+            Picker("Source", selection: Binding(get: { source }, set: { show($0) })) {
+                ForEach(sources, id: \.self) { item in
+                    Label(name(of: item, in: detail), systemImage: item.symbol).tag(item)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            FloatingMenuLabel(title: name(of: source, in: detail), symbol: source.symbol)
+        }
+        .buttonStyle(.glass)
+        .accessibilityLabel("Source: \(name(of: source, in: detail))")
+        .accessibilityIdentifier("inspector.source")
+    }
 
-    @MainActor
-    private func loadBundle() async {
-        videoLoadToken &+= 1
-        playback.clearVideo(resetTime: true)
+    private func hasViewOptions(_ source: PreviewSource, detail: RecordingDetail) -> Bool {
+        switch source {
+        case .video, .depth, .light: true
+        case .plates: isStillZoomed
+        case .sound(let id): canCompareMicrophones(id, in: detail)
+        }
+    }
 
-        let synced = store.recordings.first(where: { $0.id == bundle.id }) ?? bundle
-        currentBundle = synced
-        detail = nil
-        mesh = MeshData()
-        isLoading = true
-        isLoadingMesh = false
-        userPickedTab = false
-        selectedVideoID = nil
-        isApplyingLook = false
-        mediaMode = .video
-        hdriImage = nil
-        hdriPixelSize = nil
-        plateImages = [:]
-        failedPlateURLs = []
-        didLoadStills = false
-        meshPoseSource = .none
-        playback.store = store
-        selectedPlateIndex = 0
+    /// Only the options that change what is on screen now.
+    private func viewMenu(_ source: PreviewSource, detail: RecordingDetail) -> some View {
+        Menu {
+            switch source {
+            case .video:
+                Picker("Look", selection: Binding(get: { look }, set: switchLook)) {
+                    ForEach(Self.looks, id: \.self) { item in
+                        Text(item == .raw ? "Original" : item.label).tag(item)
+                    }
+                }
+                .pickerStyle(.inline)
+            case .depth(let id):
+                Picker("Colors", selection: $depthPalette) {
+                    ForEach(DepthPalette.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+                if detail.depthStreams.first(where: { $0.id == id })?.confidenceBinURL != nil {
+                    Toggle("Mark Low Confidence", isOn: $showsConfidence)
+                }
+            case .light:
+                Picker("Exposure", selection: $exposure) {
+                    ForEach([2, 1, 0, -1, -2], id: \.self) { stops in
+                        Text(Self.exposureName(stops)).tag(stops)
+                    }
+                }
+                .pickerStyle(.inline)
+            case .plates:
+                EmptyView()
+            case .sound:
+                Toggle("Show Both Microphones", isOn: $comparesMicrophones)
+            }
+            if source.isStill, isStillZoomed {
+                Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: resetZoom)
+            }
+        } label: {
+            FloatingMenuLabel(title: "View", symbol: "slider.horizontal.3")
+        }
+        .buttonStyle(.glass)
+        .accessibilityIdentifier("inspector.view")
+    }
+
+    private static func exposureName(_ stops: Int) -> String {
+        switch stops {
+        case 2: "Two Stops Brighter"
+        case 1: "One Stop Brighter"
+        case -1: "One Stop Darker"
+        case -2: "Two Stops Darker"
+        default: "As Captured"
+        }
+    }
+
+    private func hasTimeline(_ source: PreviewSource) -> Bool {
+        switch source {
+        case .video, .depth: effectiveDuration > 0
+        case .light, .plates: false
+        case .sound: true
+        }
+    }
+
+    @ViewBuilder
+    private func playbackBar(_ source: PreviewSource, detail: RecordingDetail) -> some View {
+        Group {
+            if case .sound(let id) = source {
+                if let track = detail.audioTracks.first(where: { $0.id == id }) {
+                    SoundTimelineHost(
+                        store: store,
+                        sound: sound,
+                        track: track,
+                        duration: soundDuration(soundTracks(for: id, in: detail)),
+                        isCompact: isCompactHeight
+                    )
+                }
+            } else {
+                InspectorTimelineHost(
+                    playback: playback,
+                    duration: effectiveDuration,
+                    ticks: ticks,
+                    waveform: takeSound(in: detail).flatMap { waveforms[$0.id] },
+                    isCompact: isCompactHeight
+                )
+                .task(id: takeSound(in: detail)?.id) {
+                    if let track = takeSound(in: detail) { await loadWaveforms([track]) }
+                }
+            }
+        }
+        .glassEffect(.regular, in: .rect(cornerRadius: isCompactHeight ? 22 : 26, style: .continuous))
+    }
+
+    // MARK: Preview sources
+
+    private static func sources(in detail: RecordingDetail) -> [PreviewSource] {
+        var sources = detail.videos.map { PreviewSource.video($0.id) }
+        sources += detail.depthStreams.map { PreviewSource.depth($0.id) }
+        if lightURL(in: detail) != nil { sources.append(.light) }
+        if !detail.cleanPlateURLs.isEmpty { sources.append(.plates) }
+        sources += detail.audioTracks.map { PreviewSource.sound($0.id) }
+        return sources
+    }
+
+    /// Pictures come before data, so depth and sound open only when there is nothing else to see.
+    private static func openingSource(in detail: RecordingDetail) -> PreviewSource? {
+        let all = sources(in: detail)
+        if let main = detail.videos.first(where: \.isMain) ?? detail.videos.first { return .video(main.id) }
+        return all.first(where: \.isStill) ?? all.first
+    }
+
+    private static func lightURL(in detail: RecordingDetail) -> URL? {
+        detail.hdriPreviewURL ?? detail.hdriHDRURL ?? detail.hdriEXRURL
+    }
+
+    private func name(of source: PreviewSource, in detail: RecordingDetail) -> String {
+        switch source {
+        case .video(let id):
+            return InspectorNames.camera(id)
+        case .depth(let id):
+            guard let stream = detail.depthStreams.first(where: { $0.id == id }) else { return "Depth" }
+            return InspectorNames.depth(stream, among: detail.depthStreams)
+        case .light:
+            return "Light Map"
+        case .plates:
+            return detail.cleanPlateURLs.count == 1 ? "Clean Plate" : "Clean Plates"
+        case .sound(let id):
+            return InspectorNames.sounds(detail.audioTracks)[id] ?? "Sound"
+        }
+    }
+
+    private func show(_ next: PreviewSource) {
+        guard next != source, let detail else { return }
+        resetZoom()
+        switch next {
+        case .video(let id):
+            sound.pause()
+            switchVideo(to: id, in: detail)
+        case .depth(let id):
+            sound.pause()
+            // Depth follows the clock of the video it was recorded with.
+            let isScanDepth = id.hasPrefix("scan/")
+            if isScanDepth != (activeVideo?.id == "scan"),
+               let match = detail.videos.first(where: { ($0.id == "scan") == isScanDepth }) {
+                switchVideo(to: match.id, in: detail)
+            }
+        case .light, .plates:
+            pauseAll()
+        case .sound(let id):
+            pauseAll()
+            if let track = detail.audioTracks.first(where: { $0.id == id }) {
+                sound.select(track, store: store)
+            }
+        }
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { source = next }
+    }
+
+    private func resetZoom() {
+        stillZoomResetToken &+= 1
         isStillZoomed = false
-        cachedTicks = []
+    }
 
-        let startTab = initialTab ?? Self.defaultTab(for: synced)
-        selectedTab = startTab
-        router.inspectorTab = startTab
+    private func pauseAll() {
+        if playback.isPlaying { playback.pause() }
+        if sound.isPlaying { sound.pause() }
+    }
 
-        let loaded = await store.backend?.loadDetail(for: synced)
+    // MARK: Sound
+
+    private func canCompareMicrophones(_ id: String, in detail: RecordingDetail) -> Bool {
+        let roles = detail.audioTracks.map(\.role)
+        guard roles.contains("front"), roles.contains("back"),
+              let role = detail.audioTracks.first(where: { $0.id == id })?.role else { return false }
+        return role == "front" || role == "back"
+    }
+
+    private func soundTracks(for id: String, in detail: RecordingDetail) -> [AudioTrackRef] {
+        if comparesMicrophones, canCompareMicrophones(id, in: detail) {
+            return ["front", "back"].compactMap { role in detail.audioTracks.first { $0.role == role } }
+        }
+        return detail.audioTracks.filter { $0.id == id }
+    }
+
+    private func soundDuration(_ tracks: [AudioTrackRef]) -> Double {
+        let lengths = tracks.map { max(waveforms[$0.id]?.durationSeconds ?? 0, $0.durationSeconds) }
+        return max(lengths.max() ?? 0, 0.001)
+    }
+
+    /// The sound recorded with the take, drawn under its timeline.
+    private func takeSound(in detail: RecordingDetail) -> AudioTrackRef? {
+        guard let video = activeVideo, video.id != "scan" else { return nil }
+        let order = video.id == "face" ? ["front", "mov", "back"] : ["back", "mov", "front"]
+        return (order + ["stereo", "foa", "external"]).lazy
+            .compactMap { role in detail.audioTracks.first { $0.role == role } }
+            .first
+    }
+
+    private func loadWaveforms(_ tracks: [AudioTrackRef]) async {
+        for track in tracks where waveforms[track.id] == nil && !failedWaveforms.contains(track.id) {
+            let waveform = await store.backend?.loadWaveform(track: track, buckets: 240)
+            guard !Task.isCancelled else { return }
+            if let waveform {
+                waveforms[track.id] = waveform
+            } else {
+                failedWaveforms.insert(track.id)
+            }
+        }
+    }
+
+    // MARK: Pictures
+
+    private func loadStill(_ url: URL) async {
+        let work = Task.detached(priority: .userInitiated) { Self.downsampleStill(at: url, maxPixelSize: 2048) }
+        let image = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
         guard !Task.isCancelled else { return }
-
-        detail = loaded
-        if let loaded {
-            meshPoseSource = Self.resolveMeshPoseSource(for: loaded)
-        }
-        isLoading = false
-
-        guard let loaded else {
-            syncPlaybackMetrics()
+        guard let image else {
+            failedStills.insert(url)
             return
         }
+        // Keep the light map, this plate and its neighbours, so a long set of plates never fills memory.
+        let light = detail.flatMap(Self.lightURL)
+        let nearby = (detail?.cleanPlateURLs ?? []).enumerated()
+            .filter { abs($0.offset - plateIndex) <= 1 }
+            .map(\.element)
+        stills = stills.filter { $0.key == light || nearby.contains($0.key) }
+        stills[url] = image
+        if url == light, exposure != 0 { await exposeLight(url) }
+    }
 
-        if let latest = store.recordings.first(where: { $0.id == bundle.id }) {
-            currentBundle = latest
-        } else {
-            currentBundle = loaded.bundle
-        }
-
-        let initialVideo = loaded.videos.first(where: \.isMain) ?? loaded.videos.first
-        selectedVideoID = initialVideo?.id
-
-        if !loaded.videos.isEmpty {
-            mediaMode = .video
-        } else if loaded.hdriPreviewURL != nil {
-            mediaMode = .hdri
-        } else if !loaded.cleanPlateURLs.isEmpty {
-            mediaMode = .plates
-        }
-
-        if let initialVideo {
-            loadVideoStream(initialVideo, look: playbackLook, seekTo: 0, resumePlaying: false)
-        } else {
-            playback.clearVideo(resetTime: true)
-        }
-
-        syncPlaybackMetrics()
-        rebuildTimelineTicks()
-
-        isLoadingMesh = true
-        let meshTask = Task { @MainActor in
-            await store.backend?.loadMesh(for: loaded) ?? MeshData()
-        }
-        let stillsTask = Task { @MainActor in
-            await loadStillImages(for: loaded)
-        }
-
-        let loadedMesh = await withTaskCancellationHandler {
-            await meshTask.value
-        } onCancel: {
-            meshTask.cancel()
-            stillsTask.cancel()
-        }
-
-        guard !Task.isCancelled else {
-            stillsTask.cancel()
+    private func exposeLight(_ url: URL?) async {
+        guard exposure != 0, let url, let image = stills[url] else {
+            exposedLight = nil
             return
         }
+        let stops = Float(exposure)
+        let result = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let input = CIImage(image: image) else { return nil }
+            let filter = CIFilter.exposureAdjust()
+            filter.inputImage = input
+            filter.ev = stops
+            guard let output = filter.outputImage,
+                  let picture = CIContext().createCGImage(output, from: input.extent) else { return nil }
+            return UIImage(cgImage: picture)
+        }.value
+        guard !Task.isCancelled else { return }
+        exposedLight = result
+    }
 
-        mesh = loadedMesh
-        isLoadingMesh = false
-
-        if initialTab == nil && !userPickedTab {
-            let refined = Self.defaultTab(for: loaded, mesh: loadedMesh)
-            selectedTab = refined
-            router.inspectorTab = refined
+    nonisolated private static func downsampleStill(at url: URL, maxPixelSize: Int = 1600) -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+              !Task.isCancelled else {
+            return nil
         }
-
-        syncPlaybackMetrics()
-        rebuildTimelineTicks()
-
-        await withTaskCancellationHandler {
-            await stillsTask.value
-        } onCancel: {
-            stillsTask.cancel()
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
         }
+        return UIImage(cgImage: cgImage)
+    }
+
+    // MARK: - 3D
+
+    @ViewBuilder
+    private var spaceTab: some View {
+        if let detail, !mesh.isEmpty {
+            let tracked = isTrackedVideo(activeVideo, in: detail)
+            let followsTime = !mesh.poses.isEmpty && (activeVideo == nil || tracked)
+
+            ZStack(alignment: .bottom) {
+                InspectorSpaceHost(
+                    mesh: mesh,
+                    playback: playback,
+                    tracksTime: followsTime,
+                    showGlimpse: tracked,
+                    shading: shading,
+                    cutCeiling: !showsCeiling,
+                    showSurvey: showsMeasurements,
+                    showSun: showsSun,
+                    resetTrigger: spaceResetTrigger,
+                    videoRotationOverride: activeVideo.map { $0.rotationInFile ?? $0.rotation }
+                )
+                .ignoresSafeArea()
+
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        if followsTime, effectiveDuration > 0 {
+                            CameraPathButton(playback: playback)
+                        }
+                        Spacer(minLength: 0)
+                        spaceMenu(detail)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+        } else if isLoading || isLoadingMesh {
+            ProgressView()
+                .accessibilityLabel("Loading 3D")
+        } else if let detail, let url = modelURL(in: detail) {
+            ZStack(alignment: .bottomTrailing) {
+                ModelFileView(url: url, resetTrigger: spaceResetTrigger)
+                    .ignoresSafeArea()
+                Menu {
+                    Button("Reset View", systemImage: "arrow.counterclockwise") { spaceResetTrigger &+= 1 }
+                    quickLookButtons(detail)
+                } label: {
+                    FloatingMenuLabel(title: "View", symbol: "slider.horizontal.3")
+                }
+                .buttonStyle(.glass)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("inspector.space.view")
+            }
+        } else {
+            ContentUnavailableView("No 3D in this take", systemImage: "cube")
+        }
+    }
+
+    private func spaceMenu(_ detail: RecordingDetail) -> some View {
+        Menu {
+            if mesh.triangleCount > 0 {
+                Picker("Surface", selection: $shading) {
+                    ForEach(shadings) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+            }
+            Section {
+                if mesh.triangleCount > 0 {
+                    Toggle("Ceiling", isOn: $showsCeiling)
+                }
+                if !mesh.surveyPoints.isEmpty {
+                    Toggle("Measurements", isOn: $showsMeasurements)
+                }
+                if mesh.sunDirection != nil {
+                    Toggle("Sun", isOn: $showsSun)
+                }
+            }
+            Section {
+                Button("Reset View", systemImage: "arrow.counterclockwise") { spaceResetTrigger &+= 1 }
+                quickLookButtons(detail)
+            }
+        } label: {
+            FloatingMenuLabel(title: "View", symbol: "slider.horizontal.3")
+        }
+        .buttonStyle(.glass)
+        .accessibilityIdentifier("inspector.space.view")
+    }
+
+    private var shadings: [SpaceShadingMode] {
+        [.color, .clay, .classes, .wire].filter { mode in
+            switch mode {
+            case .color: mesh.hasColors
+            case .classes: mesh.hasClasses
+            case .clay, .wire: true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quickLookButtons(_ detail: RecordingDetail) -> some View {
+        if let url = detail.objectUSDZURL {
+            Button("Quick Look Object", systemImage: "eye") { quickLookItem = QuickLookItem(url: url) }
+        }
+        if let url = detail.roomPlanUSDZURL {
+            Button("Quick Look Room", systemImage: "eye") { quickLookItem = QuickLookItem(url: url) }
+        }
+    }
+
+    private func modelURL(in detail: RecordingDetail) -> URL? {
+        detail.objectUSDZURL ?? detail.roomPlanUSDZURL
     }
 
     private func isTrackedVideo(_ video: VideoStreamRef?, in detail: RecordingDetail) -> Bool {
@@ -1932,146 +860,163 @@ struct InspectorView: View {
         return .none
     }
 
-    nonisolated private static func downsampleStill(at url: URL, maxPixelSize: Int = 1600) -> UIImage? {
-        guard !Task.isCancelled else { return nil }
-        let sourceOptions: [CFString: Any] = [
-            kCGImageSourceShouldCache: false
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
-              !Task.isCancelled else {
-            return nil
-        }
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-            return nil
-        }
-        return UIImage(cgImage: cgImage)
+    // MARK: - Info
+
+    private var infoTab: some View {
+        InspectorInfoPane(
+            store: store,
+            bundle: currentBundle,
+            detail: detail,
+            mesh: InspectorMeshCounts(
+                points: mesh.vertices.count,
+                triangles: mesh.triangleCount,
+                cameraPositions: mesh.poses.count
+            ),
+            notes: notes,
+            onToggleCircle: toggleCircle,
+            onJumpToTime: jump
+        )
     }
 
-    nonisolated private static func imagePixelSize(at url: URL) -> CGSize? {
-        let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, opts as CFDictionary),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? NSNumber,
-              let h = props[kCGImagePropertyPixelHeight] as? NSNumber,
-              w.doubleValue.isFinite, h.doubleValue.isFinite,
-              w.doubleValue > 0, h.doubleValue > 0 else {
-            return nil
-        }
-        return CGSize(width: w.doubleValue, height: h.doubleValue)
+    /// Shows the moment a problem happened.
+    private func jump(to seconds: Double) {
+        guard let video = activeVideo else { return }
+        sound.pause()
+        source = .video(video.id)
+        pickTab(.preview)
+        playback.pause()
+        playback.seek(to: max(0, seconds))
     }
 
-    @MainActor
-    private func loadStillImages(for loaded: RecordingDetail) async {
-        let hdriURL = loaded.hdriPreviewURL
-        let plateURLs = loaded.cleanPlateURLs
-        let initialIndex = min(max(selectedPlateIndex, 0), max(0, plateURLs.count - 1))
-        let initialPlateURL = plateURLs.indices.contains(initialIndex) ? plateURLs[initialIndex] : nil
-        guard hdriURL != nil || initialPlateURL != nil else {
-            didLoadStills = true
+    // MARK: - Loading
+
+    private func loadBundle() async {
+        guard loadedBundleID != bundle.id else { return }
+        videoLoadToken &+= 1
+        playback.clearVideo(resetTime: true)
+        playback.store = store
+
+        let synced = store.recordings.first { $0.id == bundle.id } ?? bundle
+        currentBundle = synced
+        notes.load(synced, store: store)
+        detail = nil
+        mesh = MeshData()
+        isLoading = true
+        router.inspectorTab = selectedTab
+
+        let loaded = await store.backend?.loadDetail(for: synced)
+        guard !Task.isCancelled else { return }
+
+        detail = loaded
+        isLoadingMesh = loaded != nil
+        isLoading = false
+        guard let loaded else {
+            settleTab()
             return
         }
-        let work = Task.detached(priority: .userInitiated) { () -> (UIImage?, CGSize?, UIImage?) in
-            let hdri = hdriURL.flatMap { Self.downsampleStill(at: $0, maxPixelSize: 1600) }
-            let hdriSize = hdriURL.flatMap { Self.imagePixelSize(at: $0) }
-            guard !Task.isCancelled else { return (hdri, hdriSize, nil) }
-            let plate = initialPlateURL.flatMap { Self.downsampleStill(at: $0, maxPixelSize: 1600) }
-            return (hdri, hdriSize, plate)
+
+        currentBundle = store.recordings.first { $0.id == bundle.id } ?? loaded.bundle
+        meshPoseSource = Self.resolveMeshPoseSource(for: loaded)
+        selectedVideoID = (loaded.videos.first(where: \.isMain) ?? loaded.videos.first)?.id
+        source = Self.openingSource(in: loaded)
+        if case .sound(let id) = source, let track = loaded.audioTracks.first(where: { $0.id == id }) {
+            sound.select(track, store: store)
         }
-        let decoded = await withTaskCancellationHandler {
-            await work.value
-        } onCancel: {
-            work.cancel()
+        if let video = activeVideo {
+            loadVideoStream(video, seekTo: 0, resumePlaying: false)
         }
+        syncPlaybackMetrics()
+        rebuildTimelineTicks()
+
+        if initialTab == nil, !userPickedTab {
+            selectedTab = Self.defaultTab(for: loaded.bundle)
+        }
+        // The camera path is only known once the 3D data is read, so leave that tab alone for now.
+        if selectedTab != .space { settleTab() }
+
+        let loadedMesh = await store.backend?.loadMesh(for: loaded) ?? MeshData()
         guard !Task.isCancelled else { return }
-        hdriImage = decoded.0
-        hdriPixelSize = decoded.1
-        if let initialPlateURL, plateImages[initialPlateURL] == nil {
-            let currentURLs = detail?.cleanPlateURLs ?? plateURLs
-            let currentIndex = min(max(selectedPlateIndex, 0), max(0, currentURLs.count - 1))
-            if currentURLs.indices.contains(currentIndex), currentURLs[currentIndex] == initialPlateURL {
-                if let img = decoded.2 {
-                    plateImages = [initialPlateURL: img]
-                    failedPlateURLs.remove(initialPlateURL)
-                } else {
-                    failedPlateURLs.insert(initialPlateURL)
-                }
-            }
-        }
-        didLoadStills = true
+        mesh = loadedMesh
+        shading = loadedMesh.hasColors ? .color : .clay
+        isLoadingMesh = false
+        loadedBundleID = bundle.id
+        settleTab()
+        syncPlaybackMetrics()
+        rebuildTimelineTicks()
     }
 
-    @MainActor
-    private func loadCleanPlateIfNeeded(at url: URL) async {
-        guard plateImages[url] == nil, !failedPlateURLs.contains(url) else { return }
-        let work = Task.detached(priority: .userInitiated) { () -> UIImage? in
-            Self.downsampleStill(at: url, maxPixelSize: 1600)
-        }
-        let image = await withTaskCancellationHandler {
-            await work.value
-        } onCancel: {
-            work.cancel()
-        }
-        guard !Task.isCancelled else { return }
-        if let image {
-            // Retain only the selected downsampled plate to prevent OOM on large plate sets.
-            plateImages = [url: image]
-            failedPlateURLs.remove(url)
-        } else {
-            failedPlateURLs.insert(url)
+    /// Brings the video back after Files or Technical Details covered this screen.
+    private func reopenIfNeeded() {
+        guard didTeardown else { return }
+        didTeardown = false
+        if let video = activeVideo {
+            loadVideoStream(video, seekTo: playback.currentTime, resumePlaying: false)
         }
     }
 
-    private func loadVideoStream(
-        _ video: VideoStreamRef,
-        look: Setup.Screen.PreviewLook,
-        seekTo: Double?,
-        resumePlaying: Bool
-    ) {
+    private func closePlayback() {
+        didTeardown = true
+        videoLoadToken &+= 1
+        sound.stop()
+        playback.teardown()
+        InspectorPlaybackAudioSession.restoreIfNeeded(store: store)
+    }
+
+    private static func mayHavePreview(_ bundle: RecordingBundle) -> Bool {
+        bundle.hasVideo || bundle.hasHDRI || bundle.hasCleanPlate || bundle.hasDepth
+            || bundle.hasRoomTone || bundle.hasIR || LibraryView.hasAudioStems(in: bundle)
+    }
+
+    private static func defaultTab(for bundle: RecordingBundle) -> InspectorTab {
+        let hasModel = bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan
+        if bundle.isScan, hasModel { return .space }
+        if mayHavePreview(bundle) { return .preview }
+        return hasModel ? .space : .info
+    }
+
+    // MARK: Video
+
+    private var activeVideo: VideoStreamRef? {
+        guard let detail else { return nil }
+        return detail.videos.first { $0.id == selectedVideoID }
+            ?? detail.videos.first(where: \.isMain)
+            ?? detail.videos.first
+    }
+
+    private func loadVideoStream(_ video: VideoStreamRef, seekTo: Double?, resumePlaying: Bool) {
         videoLoadToken &+= 1
         let token = videoLoadToken
-        isApplyingLook = true
-        Task { @MainActor in
+        Task {
             let composition = await store.backend?.makePlaybackComposition(for: video, look: look)
             guard token == videoLoadToken else { return }
-            isApplyingLook = false
             playback.loadVideo(
                 video,
                 composition: composition,
                 seekTo: seekTo,
-                resumePlaying: resumePlaying && selectedTab != .audio && selectedTab != .data
+                resumePlaying: resumePlaying && selectedTab != .info
             )
             syncPlaybackMetrics()
             rebuildTimelineTicks()
         }
     }
 
-    private func switchVideo(to video: VideoStreamRef) {
-        guard video.id != selectedVideoID else { return }
-        WT.hapticSelect()
-        let savedTime = playback.currentTime
+    private func switchVideo(to id: String, in detail: RecordingDetail) {
+        guard id != activeVideo?.id, let video = detail.videos.first(where: { $0.id == id }) else { return }
+        let time = playback.currentTime
         let wasPlaying = playback.isPlaying
-        selectedVideoID = video.id
-        loadVideoStream(video, look: playbackLook, seekTo: savedTime, resumePlaying: wasPlaying)
+        selectedVideoID = id
+        loadVideoStream(video, seekTo: time, resumePlaying: wasPlaying)
     }
 
-    private func switchLook(to look: Setup.Screen.PreviewLook) {
-        guard look != playbackLook else { return }
-        WT.hapticSelect()
-        playbackLook = look
+    private func switchLook(to next: Setup.Screen.PreviewLook) {
+        guard next != look else { return }
+        look = next
         guard let video = activeVideo else { return }
         videoLoadToken &+= 1
         let token = videoLoadToken
-        isApplyingLook = true
-        Task { @MainActor in
-            let composition = await store.backend?.makePlaybackComposition(for: video, look: look)
+        Task {
+            let composition = await store.backend?.makePlaybackComposition(for: video, look: next)
             guard token == videoLoadToken else { return }
-            isApplyingLook = false
             if playback.activeVideoID == video.id {
                 playback.applyComposition(composition)
             } else {
@@ -2085,89 +1030,54 @@ struct InspectorView: View {
         }
     }
 
-    private func selectMediaMode(_ mode: VisualMediaMode) {
-        guard mode != mediaMode else { return }
-        WT.hapticSelect()
-        stillZoomResetToken &+= 1
-        isStillZoomed = false
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            mediaMode = mode
-        }
+    // MARK: Timeline
+
+    private var effectiveDuration: Double {
+        if playback.hasVideoItem, playback.itemDuration > 0 { return playback.itemDuration }
+        return fallbackDuration
     }
 
-    private func toggleFlag() {
-        WT.hapticSelect()
-        let target = currentBundle
-        currentBundle.flagged.toggle()
-        Task { @MainActor in
-            await store.backend?.toggleFlag(target)
-            if let updated = store.recordings.first(where: { $0.id == target.id }) {
-                currentBundle = updated
-            }
+    /// Best known length before the video has opened, or for a recording without one.
+    private var fallbackDuration: Double {
+        var lengths = [detail?.bundle.durationSeconds ?? 0, currentBundle.durationSeconds]
+        if let video = activeVideo, video.frameCount > 0, video.fps > 0 {
+            lengths.append(Double(video.frameCount) / video.fps)
         }
+        if let first = mesh.poses.first, let last = mesh.poses.last {
+            lengths.append(last.tHost - first.tHost)
+        }
+        lengths.append(detail?.streamStats.map { $0.lastTHost - $0.firstTHost }.filter(\.isFinite).max() ?? 0)
+        if let depth = detail?.depthStreams.first, depth.frameCount > 1 {
+            lengths.append(Double(depth.frameCount) / 30)
+        }
+        return lengths.first { $0.isFinite && $0 > 0 } ?? 0
     }
 
-    private func handleJumpToTime(_ seconds: Double, detail: RecordingDetail) {
-        let hasMeshContent = !mesh.isEmpty || currentBundle.hasMesh || detail.meshURL != nil
-        let hasVideoContent = !detail.videos.isEmpty || currentBundle.hasVideo
-        let targetTab: InspectorTab
-        if hasMeshContent && hasVideoContent {
-            targetTab = .split
-        } else if hasVideoContent {
-            targetTab = .video
-        } else if hasMeshContent {
-            targetTab = .space
-        } else if !detail.depthStreams.isEmpty {
-            targetTab = .depth
-        } else {
-            targetTab = .video
-        }
-        if !detail.videos.isEmpty {
-            mediaMode = .video
-        }
-        userPickedTab = true
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            selectedTab = targetTab
-        }
-        router.inspectorTab = targetTab
-        playback.pause()
-        playback.seek(to: max(0, seconds))
-        WT.hapticLight()
-    }
-
-    private func handleAppend(mode: CaptureMode, submode: String?) {
-        let target = currentBundle
-        let backend = store.backend
-        videoLoadToken &+= 1
-        playback.teardown()
-        onClose()
-        router.dismissAll()
-        Task { @MainActor in
-            await Task.yield()
-            backend?.startAppendCapture(into: target, mode: mode, submode: submode)
-        }
+    private var frameRate: Double {
+        if let video = activeVideo, video.fps.isFinite, video.fps > 0 { return video.fps }
+        return detail?.streamStats.map(\.nominalFPS).first { $0.isFinite && $0 > 0 } ?? 30
     }
 
     private func syncPlaybackMetrics() {
-        playback.updateMetrics(fallbackDuration: computedFallbackDuration, fps: computedActiveFPS)
+        playback.updateMetrics(fallbackDuration: fallbackDuration, fps: frameRate)
     }
 
     private func rebuildTimelineTicks() {
         guard let detail, effectiveDuration > 0 else {
-            cachedTicks = []
+            ticks = []
             return
         }
         let duration = effectiveDuration
         let t0 = detail.firstHostTime
         var seen = Set<Int>()
-        var ticks: [TimelineTick] = []
+        var found: [TimelineTick] = []
 
         func appendTick(seconds: Double, kind: TimelineTick.Kind) {
             guard seconds.isFinite, seconds >= -0.05, seconds <= duration + 0.05 else { return }
             let frac = min(max(seconds / duration, 0), 1)
             let bucket = Int((frac * 600).rounded()) * 4 + kind.rawValue
             if seen.insert(bucket).inserted {
-                ticks.append(TimelineTick(fraction: frac, kind: kind))
+                found.append(TimelineTick(fraction: frac, kind: kind))
             }
         }
 
@@ -2196,144 +1106,30 @@ struct InspectorView: View {
             appendTick(seconds: drop.tHost - t0, kind: .drop)
         }
 
-        ticks.sort { $0.kind.rawValue < $1.kind.rawValue }
-        cachedTicks = ticks
+        found.sort { $0.kind.rawValue < $1.kind.rawValue }
+        ticks = found
     }
 
-    // MARK: - Formatting & Tab Helpers
-
-    private func hasContent(for tab: InspectorTab) -> Bool {
-        guard let detail else {
-            switch tab {
-            case .split:
-                return currentBundle.hasVideo || currentBundle.hasMesh || currentBundle.hasHDRI
-                    || currentBundle.hasCleanPlate || currentBundle.hasDepth
-            case .video:
-                return currentBundle.hasVideo || currentBundle.hasHDRI || currentBundle.hasCleanPlate
-            case .space:
-                return currentBundle.hasMesh || currentBundle.hasObjectScan || currentBundle.hasRoomPlan
-            case .depth:
-                return currentBundle.hasDepth
-            case .audio:
-                return currentBundle.hasRoomTone || currentBundle.hasIR || currentBundle.hasVideo
-            case .data:
-                return true
-            }
-        }
-        let hasStills = detail.hdriPreviewURL != nil || !detail.cleanPlateURLs.isEmpty
-        let hasVisual = !detail.videos.isEmpty || hasStills
-        let hasSpace = !mesh.isEmpty || isLoadingMesh || detail.meshURL != nil
-            || detail.objectUSDZURL != nil || detail.roomPlanUSDZURL != nil
-        let hasDepth = !detail.depthStreams.isEmpty
-        let hasAudio = !detail.audioTracks.isEmpty || detail.roomTone != nil
-            || !detail.irSnapshots.isEmpty || !detail.wildTracks.isEmpty
-        switch tab {
-        case .split:
-            return (hasVisual && hasSpace) || (hasVisual && hasDepth)
-                || (hasSpace && hasDepth) || (!detail.videos.isEmpty && hasStills)
-        case .video:
-            return hasVisual
-        case .space:
-            return hasSpace
-        case .depth:
-            return hasDepth
-        case .audio:
-            return hasAudio
-        case .data:
-            return true
-        }
-    }
-
-    private func videoSpecLine(_ video: VideoStreamRef) -> String {
-        var parts: [String] = []
-        if video.width > 0 && video.height > 0 {
-            parts.append("\(video.width)×\(video.height)")
-        }
-        if video.fps > 0 {
-            parts.append("\(Setup.Camera.formatFPS(video.fps)) fps")
-        }
-        parts.append(WT.colorSpaceLabel(video.colorSpace))
-        if video.bitDepth > 0 {
-            let sub = video.chromaSubsampling.isEmpty ? "" : " \(video.chromaSubsampling)"
-            parts.append("\(video.bitDepth)-bit\(sub)")
-        }
-        if !video.codec.isEmpty {
-            parts.append(video.codec)
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func hdriMetaText(detail: RecordingDetail) -> String {
-        var parts: [String] = ["2:1 Equirectangular"]
-        if let px = hdriPixelSize, px.width.isFinite, px.height.isFinite {
-            let w = Int(px.width.rounded())
-            let h = Int(px.height.rounded())
-            if w > 0 && h > 0 {
-                parts.append("\(w)×\(h)")
-            }
-        } else if let image = hdriImage {
-            let w = Int((image.size.width * image.scale).rounded())
-            let h = Int((image.size.height * image.scale).rounded())
-            if w > 0 && h > 0 {
-                parts.append("\(w)×\(h)")
-            }
-        }
-        if detail.hdriEXRURL != nil { parts.append("EXR") }
-        if detail.hdriHDRURL != nil { parts.append("HDR") }
-        return parts.joined(separator: " · ")
-    }
-
-    private static func defaultTab(for b: RecordingBundle) -> InspectorTab {
-        if b.hasVideo && b.hasMesh { return .split }
-        if b.hasVideo || b.hasHDRI || b.hasCleanPlate { return .video }
-        if b.hasMesh || b.hasObjectScan || b.hasRoomPlan { return .space }
-        if b.hasDepth { return .depth }
-        if b.hasRoomTone || b.hasIR { return .audio }
-        return .data
-    }
-
-    private static func defaultTab(for detail: RecordingDetail, mesh: MeshData) -> InspectorTab {
-        let b = detail.bundle
-        let hasVideo = !detail.videos.isEmpty || b.hasVideo
-        let hasMesh = !mesh.isEmpty || b.hasMesh || detail.meshURL != nil
-        let hasHDRI = detail.hdriPreviewURL != nil || b.hasHDRI
-        let hasCleanPlate = !detail.cleanPlateURLs.isEmpty || b.hasCleanPlate
-        let hasObject = detail.objectUSDZURL != nil || b.hasObjectScan
-        let hasRoom = detail.roomPlanUSDZURL != nil || b.hasRoomPlan
-        let hasDepth = !detail.depthStreams.isEmpty || b.hasDepth
-        let hasAudio = b.hasRoomTone || b.hasIR || detail.roomTone != nil
-            || !detail.irSnapshots.isEmpty || !detail.audioTracks.isEmpty || !detail.wildTracks.isEmpty
-        if hasVideo && hasMesh { return .split }
-        if hasVideo || hasHDRI || hasCleanPlate { return .video }
-        if hasMesh || hasObject || hasRoom { return .space }
-        if hasDepth { return .depth }
-        if hasAudio { return .audio }
-        return .data
-    }
-
-    private static func compactCount(_ count: Int) -> String {
-        if count >= 1_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        if count >= 1_000 {
-            let k = Double(count) / 1_000.0
-            return k >= 100 ? String(format: "%.0fk", k) : String(format: "%.1fk", k)
-        }
-        return "\(count)"
-    }
 }
 
 // MARK: - Supporting Models
 
-private enum VisualMediaMode: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case video, hdri, plates
+private enum PreviewSource: Hashable {
+    case video(String)
+    case depth(String)
+    case light
+    case plates
+    case sound(String)
 
-    var id: String { rawValue }
-    var label: String {
+    var isStill: Bool { self == .light || self == .plates }
+
+    var symbol: String {
         switch self {
-        case .video: "Video"
-        case .hdri: "HDRI"
-        case .plates: "Plates"
+        case .video: "video"
+        case .depth: "square.3.layers.3d"
+        case .light: "sun.max"
+        case .plates: "photo"
+        case .sound: "waveform"
         }
     }
 }
@@ -2351,6 +1147,19 @@ private struct TimelineTick: Equatable, Sendable {
     }
     let fraction: Double
     let kind: Kind
+}
+
+private struct FloatingMenuLabel: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .frame(minHeight: 30)
+    }
 }
 
 // MARK: - Playback Controller
@@ -2889,58 +1698,75 @@ private final class InspectorPlaybackController {
     }
 }
 
-// MARK: - Shared Frame-Accurate Timeline Scrubber
+// MARK: - Playback Hosts
 
-/// Isolates high-frequency `playback.currentTime` observation so `InspectorView.body`
-/// (and `MeshData` diffing) does not re-run on every playback tick.
+/// These read the playback time so InspectorView does not have to, which keeps its body (and the mesh
+/// it compares) from running again on every frame.
 private struct InspectorTimelineHost: View {
     let playback: InspectorPlaybackController
     let duration: Double
-    let fps: Double
     let ticks: [TimelineTick]
-    let compactRow: Bool
+    let waveform: WaveformData?
+    let isCompact: Bool
 
     var body: some View {
         InspectorTimelineBar(
             currentTime: playback.currentTime,
             duration: duration,
-            fps: fps,
             isPlaying: playback.isPlaying,
             ticks: ticks,
-            compactRow: compactRow,
-            onTogglePlay: {
-                WT.hapticLight()
-                playback.togglePlayPause()
-            },
-            onStep: { delta in
-                WT.hapticSelect()
-                playback.step(frames: delta)
-            },
+            waveform: waveform,
+            isCompact: isCompact,
+            onTogglePlay: { playback.togglePlayPause() },
             onScrubChanged: { seconds in
                 playback.beginScrub()
                 playback.scrub(to: seconds)
             },
-            onScrubEnded: { seconds in
-                playback.endScrub(at: seconds)
-            }
+            onScrubEnded: { playback.endScrub(at: $0) }
+        )
+    }
+}
+
+private struct SoundTimelineHost: View {
+    let store: WitnessStore
+    let sound: InspectorSoundPlayer
+    let track: AudioTrackRef
+    let duration: Double
+    let isCompact: Bool
+
+    var body: some View {
+        InspectorTimelineBar(
+            currentTime: sound.time,
+            duration: duration,
+            isPlaying: sound.isPlaying,
+            ticks: [],
+            waveform: nil,
+            isCompact: isCompact,
+            onTogglePlay: { sound.toggle(track, store: store) },
+            onScrubChanged: { sound.scrub(to: $0) },
+            onScrubEnded: { sound.endScrub(at: $0, track: track) }
         )
     }
 }
 
 private struct InspectorDepthHost: View {
     let store: WitnessStore
-    let streams: [DepthStreamRef]
+    let stream: DepthStreamRef
     let videos: [VideoStreamRef]
     let playback: InspectorPlaybackController
     let duration: Double
+    let palette: DepthPalette
+    let showsConfidence: Bool
 
     var body: some View {
         InspectorDepthPane(
             store: store,
-            streams: streams,
+            stream: stream,
             currentTime: playback.currentTime,
             duration: duration,
-            videos: videos
+            videos: videos,
+            palette: palette,
+            showsConfidence: showsConfidence
         )
     }
 }
@@ -2973,240 +1799,244 @@ private struct InspectorSpaceHost: View {
     }
 }
 
+/// Plays the camera's movement through the 3D scene.
+private struct CameraPathButton: View {
+    let playback: InspectorPlaybackController
+
+    var body: some View {
+        Button {
+            playback.togglePlayPause()
+        } label: {
+            Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 30, height: 30)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .accessibilityLabel(playback.isPlaying ? "Pause camera movement" : "Play camera movement")
+        .accessibilityIdentifier("inspector.space.play")
+    }
+}
+
+// MARK: - Timeline
+
 private struct InspectorTimelineBar: View {
     let currentTime: Double
     let duration: Double
-    let fps: Double
     let isPlaying: Bool
     let ticks: [TimelineTick]
-    let compactRow: Bool
+    let waveform: WaveformData?
+    let isCompact: Bool
     let onTogglePlay: () -> Void
-    let onStep: (Int) -> Void
     let onScrubChanged: (Double) -> Void
     let onScrubEnded: (Double) -> Void
 
-    @State private var isDragging: Bool = false
+    @State private var isDragging = false
     @State private var lastScrubSeconds: Double?
-    @GestureState private var isGestureActive: Bool = false
+    @GestureState private var isGestureActive = false
 
-    private var currentText: String {
-        Formatters.duration(currentTime, showTenths: true)
-    }
+    private static let inset: CGFloat = 6
+    private static let trackCenter: CGFloat = 22
+    private static let waveformTop: CGFloat = 38
+    private static let waveformHeight: CGFloat = 26
 
-    private var durationText: String {
-        Formatters.duration(duration, showTenths: true)
-    }
-
-    private var frameIndex: Int {
-        max(0, Int((currentTime * max(1, fps)).rounded()))
-    }
-
-    private var frameText: String {
-        String(format: "F %04d", frameIndex)
-    }
+    private var showsWaveform: Bool { !isCompact && waveform?.peaks.isEmpty == false }
+    private var elapsed: String { Formatters.duration(currentTime, showTenths: true) }
+    private var total: String { Formatters.duration(duration, showTenths: true) }
 
     var body: some View {
-        if compactRow {
-            HStack(spacing: 8) {
-                transportButtons
-                timeReadout
-                scrubberTrack
-                    .frame(maxWidth: .infinity)
-                Text(frameText)
-                    .font(WT.mono(11.5, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.leading, 6)
-            .padding(.trailing, 14)
-            .padding(.vertical, 2)
-        } else {
-            VStack(spacing: 0) {
-                scrubberTrack
-                    .padding(.horizontal, 12)
-                HStack(spacing: 8) {
-                    transportButtons
-                    Spacer(minLength: 4)
-                    timeReadout
-                    Rectangle()
-                        .fill(WT.hairlineStrong)
-                        .frame(width: 1, height: 11)
-                    Text(frameText)
-                        .font(WT.mono(11.5, weight: .medium))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize()
+        Group {
+            if isCompact {
+                HStack(spacing: 10) {
+                    playButton
+                    Text(elapsed)
+                    scrubber
+                    Text(total).foregroundStyle(.secondary)
                 }
-                .padding(.leading, 6)
-                .padding(.trailing, 14)
+                .padding(.leading, 4)
+                .padding(.trailing, 16)
+            } else {
+                VStack(spacing: 0) {
+                    scrubber
+                    ZStack {
+                        HStack {
+                            Text(elapsed)
+                            Spacer()
+                            Text(total).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, Self.inset)
+                        playButton
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 2)
                 .padding(.bottom, 4)
             }
         }
-    }
-
-    private var transportButtons: some View {
-        HStack(spacing: 0) {
-            Button {
-                onStep(-1)
-            } label: {
-                Image(systemName: "backward.frame")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Previous frame")
-            .accessibilityIdentifier("inspector.step_back")
-
-            Button(action: onTogglePlay) {
-                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(WT.base)
-                    .offset(x: isPlaying ? 0 : 1)
-                    .frame(width: 34, height: 34)
-                    .background(WT.ink, in: .circle)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel(isPlaying ? "Pause" : "Play")
-            .accessibilityIdentifier("inspector.play_pause")
-
-            Button {
-                onStep(1)
-            } label: {
-                Image(systemName: "forward.frame")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(WT.ink)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Next frame")
-            .accessibilityIdentifier("inspector.step_fwd")
-        }
-    }
-
-    private var timeReadout: some View {
-        HStack(spacing: 0) {
-            Text(currentText)
-                .foregroundStyle(WT.ink)
-            Text(" / \(durationText)")
-                .foregroundStyle(WT.inkTertiary)
-        }
-        .font(WT.mono(12, weight: .medium))
+        .font(.footnote.weight(.medium))
+        .monospacedDigit()
         .lineLimit(1)
-        .fixedSize()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
-    private var scrubberTrack: some View {
-        let inset: CGFloat = 6
-        let fraction = duration > 0 ? min(max(currentTime / duration, 0), 1) : 0
+    private var playButton: some View {
+        Button(action: onTogglePlay) {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                .font(.title2)
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(.primary)
+                .frame(width: 48, height: WT.hitMin)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
+        .accessibilityIdentifier("inspector.play_pause")
+    }
 
-        return GeometryReader { geo in
-            Canvas { ctx, size in
-                let usable = max(1, size.width - inset * 2)
-                let midY = size.height * 0.5
-                let trackH: CGFloat = 6
-                let trackRect = CGRect(x: inset, y: midY - trackH * 0.5, width: usable, height: trackH)
-                let trackPath = Path(roundedRect: trackRect, cornerRadius: trackH * 0.5)
-                ctx.fill(trackPath, with: .color(WT.row))
-                ctx.stroke(trackPath, with: .color(WT.hairlineSoft), lineWidth: 0.5)
-
-                let fillW = usable * CGFloat(fraction)
-                if fillW > 0.5 {
-                    let fillRect = CGRect(x: inset, y: midY - trackH * 0.5, width: fillW, height: trackH)
-                    ctx.fill(
-                        Path(roundedRect: fillRect, cornerRadius: trackH * 0.5),
-                        with: .color(WT.ink.opacity(0.65))
-                    )
-                }
-
-                for tick in ticks {
-                    let x = inset + usable * CGFloat(tick.fraction)
-                    let tickH: CGFloat
-                    let color: Color
-                    switch tick.kind {
-                    case .marker:
-                        tickH = 12
-                        color = WT.ink
-                    case .slate:
-                        tickH = 14
-                        color = WT.warn
-                    case .drop:
-                        tickH = 16
-                        color = WT.tally
-                    }
-                    let rect = CGRect(x: x - 0.75, y: midY - tickH * 0.5, width: 1.5, height: tickH)
-                    ctx.fill(Path(rect), with: .color(color))
-                }
-
-                let thumbX = inset + fillW
-                let thumbW: CGFloat = 4
-                let thumbH: CGFloat = isDragging ? 16 : 12
-                let thumbRect = CGRect(
-                    x: thumbX - thumbW * 0.5,
-                    y: midY - thumbH * 0.5,
-                    width: thumbW,
-                    height: thumbH
-                )
-                let thumbPath = Path(roundedRect: thumbRect, cornerRadius: thumbW * 0.5)
-                ctx.stroke(thumbPath, with: .color(WT.canvas), lineWidth: 1.5)
-                ctx.fill(thumbPath, with: .color(WT.ink))
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($isGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { value in
-                        if !isDragging { isDragging = true }
-                        let usable = max(1, geo.size.width - inset * 2)
-                        let f = min(max((value.location.x - inset) / usable, 0), 1)
-                        let target = Double(f) * duration
-                        lastScrubSeconds = target
-                        onScrubChanged(target)
-                    }
-                    .onEnded { value in
-                        isDragging = false
-                        lastScrubSeconds = nil
-                        let usable = max(1, geo.size.width - inset * 2)
-                        let f = min(max((value.location.x - inset) / usable, 0), 1)
-                        onScrubEnded(Double(f) * duration)
-                    }
-            )
-            .onChange(of: isGestureActive) { _, active in
-                if !active, isDragging {
+    private var scrubber: some View {
+        GeometryReader { geo in
+            Canvas { context, size in draw(in: &context, size: size) }
+                .contentShape(.rect)
+                .gesture(scrubGesture(width: geo.size.width))
+                .onChange(of: isGestureActive) { _, active in
+                    // The system can cancel a drag without ending it.
+                    guard !active, isDragging else { return }
                     isDragging = false
                     let target = lastScrubSeconds ?? currentTime
                     lastScrubSeconds = nil
                     onScrubEnded(target)
                 }
-            }
         }
-        .frame(height: WT.hitMin)
+        .frame(height: showsWaveform ? Self.waveformTop + Self.waveformHeight + 2 : WT.hitMin)
         .accessibilityElement()
-        .accessibilityLabel("Timeline scrubber")
-        .accessibilityValue("\(currentText) of \(durationText), frame \(frameIndex)")
+        .accessibilityLabel("Timeline")
+        .accessibilityValue("\(elapsed) of \(total)")
         .accessibilityIdentifier("inspector.scrubber")
         .accessibilityAdjustableAction { direction in
-            let delta = max(1.0 / max(1, fps), duration * 0.05)
-            switch direction {
-            case .increment:
-                let next = min(duration, currentTime + delta)
-                onScrubChanged(next)
-                onScrubEnded(next)
-            case .decrement:
-                let prev = max(0, currentTime - delta)
-                onScrubChanged(prev)
-                onScrubEnded(prev)
-            @unknown default:
-                break
+            let step = max(0.1, duration * 0.05)
+            let target = direction == .increment ? min(duration, currentTime + step) : max(0, currentTime - step)
+            onScrubChanged(target)
+            onScrubEnded(target)
+        }
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize) {
+        let inset = Self.inset
+        let usable = max(1, size.width - inset * 2)
+        let middle = Self.trackCenter
+        let fraction = duration > 0 ? min(max(currentTime / duration, 0), 1) : 0
+        let headX = inset + usable * CGFloat(fraction)
+
+        let height: CGFloat = isDragging ? 8 : 6
+        let track = CGRect(x: inset, y: middle - height / 2, width: usable, height: height)
+        context.fill(Path(roundedRect: track, cornerRadius: height / 2), with: .color(.white.opacity(0.22)))
+        var played = track
+        played.size.width = max(height, headX - inset)
+        context.fill(Path(roundedRect: played, cornerRadius: height / 2), with: .color(.white.opacity(0.85)))
+
+        for tick in ticks {
+            let tall: CGFloat = tick.kind == .drop ? 16 : 13
+            let color: Color = switch tick.kind {
+            case .marker: .white
+            case .slate: WT.warn
+            case .drop: WT.tally
+            }
+            let x = inset + usable * CGFloat(tick.fraction)
+            context.fill(
+                Path(roundedRect: CGRect(x: x - 1, y: middle - tall / 2, width: 2, height: tall), cornerRadius: 1),
+                with: .color(color)
+            )
+        }
+
+        if showsWaveform, let waveform {
+            let length = waveform.durationSeconds > 0 && duration > 0
+                ? min(1, waveform.durationSeconds / duration) : 1
+            let bars = max(1, Int(usable * CGFloat(length) / 3))
+            let center = Self.waveformTop + Self.waveformHeight / 2
+            for bar in 0..<bars {
+                let first = bar * waveform.peaks.count / bars
+                let last = max(first + 1, (bar + 1) * waveform.peaks.count / bars)
+                let peak = waveform.peaks[first..<min(last, waveform.peaks.count)]
+                    .reduce(Float(0)) { max($0, $1.isFinite ? abs($1) : 0) }
+                // A square root keeps quiet speech visible at this size.
+                let tall = max(2, CGFloat(min(1, peak).squareRoot()) * Self.waveformHeight)
+                let x = inset + CGFloat(bar) * 3
+                context.fill(
+                    Path(roundedRect: CGRect(x: x, y: center - tall / 2, width: 2, height: tall), cornerRadius: 1),
+                    with: .color(.white.opacity(x < headX ? 0.8 : 0.3))
+                )
             }
         }
+
+        let knob: CGFloat = isDragging ? 18 : 14
+        context.fill(
+            Path(ellipseIn: CGRect(x: headX - knob / 2, y: middle - knob / 2, width: knob, height: knob)),
+            with: .color(.white)
+        )
+    }
+
+    private func scrubGesture(width: CGFloat) -> some Gesture {
+        func seconds(at x: CGFloat) -> Double {
+            let usable = max(1, width - Self.inset * 2)
+            return Double(min(max((x - Self.inset) / usable, 0), 1)) * duration
+        }
+        return DragGesture(minimumDistance: 0)
+            .updating($isGestureActive) { _, state, _ in state = true }
+            .onChanged { value in
+                isDragging = true
+                let target = seconds(at: value.location.x)
+                lastScrubSeconds = target
+                onScrubChanged(target)
+            }
+            .onEnded { value in
+                isDragging = false
+                lastScrubSeconds = nil
+                onScrubEnded(seconds(at: value.location.x))
+            }
+    }
+}
+
+// MARK: - 3D Model Files
+
+/// Shows an object or room model that has no scanned mesh beside it. Drag to turn, pinch to zoom.
+private struct ModelFileView: View {
+    let url: URL
+    let resetTrigger: Int
+
+    @State private var isReady = false
+    @State private var didFail = false
+
+    var body: some View {
+        RealityView { content in
+            content.camera = .virtual
+            do {
+                let model = try await Entity(contentsOf: url)
+                // Fit any size, from a mug to a warehouse, into the same view.
+                let bounds = model.visualBounds(relativeTo: nil)
+                let scale = 1 / max(bounds.extents.max(), 0.001)
+                model.scale *= scale
+                model.position -= bounds.center * scale
+                content.add(model)
+
+                let camera = PerspectiveCamera()
+                camera.look(at: .zero, from: [0.9, 0.9, 1.5], relativeTo: nil)
+                content.add(camera)
+                isReady = true
+            } catch {
+                didFail = true
+            }
+        }
+        .realityViewCameraControls(.orbit)
+        .id(resetTrigger)
+        .overlay {
+            if didFail {
+                ContentUnavailableView("This model can’t be shown", systemImage: "cube")
+            } else if !isReady {
+                ProgressView()
+            }
+        }
+        .accessibilityLabel("3D model. Drag to turn, pinch to zoom.")
+        .accessibilityIdentifier("inspector.space.model")
     }
 }
 
@@ -3302,7 +2132,7 @@ private struct ZoomableImageView: View {
         .onChange(of: resetToken) { _, _ in
             reset(animated: true)
         }
-        .onChange(of: ObjectIdentifier(image)) { _, _ in
+        .onChange(of: image.size) { _, _ in
             reset(animated: false)
         }
     }
@@ -3335,175 +2165,5 @@ private struct ZoomableImageView: View {
             width: min(max(raw.width, -maxX), maxX),
             height: min(max(raw.height, -maxY), maxY)
         )
-    }
-}
-
-// MARK: - Monochrome Inspector Controls
-
-private struct InspectorSegmentOption<Value: Hashable>: Identifiable {
-    let value: Value
-    let label: String
-    let accessibilityID: String
-    var dimmed: Bool = false
-    var id: Value { value }
-}
-
-private struct InspectorSegmentedStrip<Value: Hashable>: View {
-    let options: [InspectorSegmentOption<Value>]
-    let selection: Value
-    var fillEqual: Bool = true
-    var scrollable: Bool = false
-    var compact: Bool = false
-    let onSelect: (Value) -> Void
-
-    @Namespace private var ns
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var trackHeight: CGFloat { compact ? 34 : 38 }
-    private var pillHeight: CGFloat { compact ? 28 : 32 }
-
-    var body: some View {
-        Group {
-            if scrollable {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal) {
-                        rowContent
-                            .padding(.horizontal, 3)
-                    }
-                    .scrollIndicators(.hidden)
-                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                    .mask(EdgeFadeMask(leading: 10, trailing: 18))
-                    .onChange(of: selection) { _, newValue in
-                        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                            proxy.scrollTo(newValue, anchor: .center)
-                        }
-                    }
-                }
-            } else {
-                rowContent
-                    .padding(.horizontal, 3)
-            }
-        }
-        .frame(height: WT.hitMin)
-        .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(WT.base)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-                }
-                .frame(height: trackHeight)
-        }
-    }
-
-    private var rowContent: some View {
-        HStack(spacing: 2) {
-            ForEach(options) { option in
-                let isSelected = option.value == selection
-                Button {
-                    guard !isSelected else { return }
-                    onSelect(option.value)
-                } label: {
-                    Text(option.label)
-                        .font(.system(size: compact ? 12.5 : 13, weight: isSelected ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(
-                            isSelected ? WT.base : (option.dimmed ? WT.inkTertiary : WT.inkSecondary)
-                        )
-                        .lineLimit(1)
-                        .fixedSize(horizontal: !fillEqual, vertical: false)
-                        .minimumScaleFactor(0.82)
-                        .padding(.horizontal, fillEqual ? 4 : 11)
-                        .frame(maxWidth: fillEqual ? .infinity : nil)
-                        .frame(height: pillHeight)
-                        .background {
-                            if isSelected {
-                                if reduceMotion {
-                                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                        .fill(WT.ink)
-                                } else {
-                                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                        .fill(WT.ink)
-                                        .matchedGeometryEffect(id: "inspector_seg", in: ns)
-                                }
-                            }
-                        }
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .id(option.value)
-                .accessibilityLabel(option.label)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .accessibilityIdentifier(option.accessibilityID)
-            }
-        }
-    }
-}
-
-private struct InspectorMenuChipLabel: View {
-    let title: String
-    var symbol: String? = nil
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if let symbol {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
-            }
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(WT.ink)
-                .lineLimit(1)
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(WT.inkSecondary)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(WT.row, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-        }
-        .frame(minHeight: WT.hitMin)
-        .contentShape(Rectangle())
-    }
-}
-
-private struct InspectorIconButton: View {
-    let symbol: String
-    let label: String
-    let isOn: Bool
-    var isAction: Bool = false
-    let accessibilityID: String
-    let action: () -> Void
-
-    var body: some View {
-        let active = isOn && !isAction
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(active ? WT.ink : (isAction ? WT.ink : WT.inkSecondary))
-                .frame(width: 34, height: 34)
-                .background(
-                    active ? WT.ink.opacity(0.16) : WT.row,
-                    in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .strokeBorder(
-                            active ? WT.ink.opacity(0.45) : WT.hairline,
-                            lineWidth: active ? 1 : WT.hairlineWidth
-                        )
-                }
-                .frame(width: WT.hitMin, height: WT.hitMin)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel(label)
-        .accessibilityValue(isAction ? "" : (isOn ? "On" : "Off"))
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .accessibilityIdentifier(accessibilityID)
     }
 }

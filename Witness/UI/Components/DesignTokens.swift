@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Witness v2 Design Tokens
 
-/// Flat, cinema-instrument palette and motion constants anchored on `icon.svg`.
+/// Flat, cinema-instrument palette and motion constants.
 /// Zero default iOS blue or green; signal vermilion is reserved strictly for
 /// record/tally, 3D camera trajectory, audio clip, and destructive actions.
 enum WT {
@@ -36,12 +36,10 @@ enum WT {
     static let warn = Color(hex: 0xFFD60A)
     static let caution = Color(hex: 0xFF9F0A)
 
-    // MARK: Liquid Glass Tints (sunlight-readable over bright skies and dark sets)
-    static let glassTint = Color.black.opacity(0.48)
-    static let glassTintStrong = Color.black.opacity(0.66)
-    static var chromeGlass: Glass { .regular.tint(glassTint) }
-    static var interactiveGlass: Glass { .regular.tint(glassTint).interactive() }
-    static var strongGlass: Glass { .regular.tint(glassTintStrong) }
+    // MARK: Liquid Glass (never tinted; a soft scrim on the picture keeps text readable)
+    static var chromeGlass: Glass { .regular }
+    static var interactiveGlass: Glass { .regular.interactive() }
+    static var strongGlass: Glass { .regular }
 
     // MARK: Radii & Spacing
     static let radiusXS: CGFloat = 6
@@ -53,7 +51,7 @@ enum WT {
     static let hitMin: CGFloat = 44
     static let shutterSize: CGFloat = 74
     static let hairlineWidth: CGFloat = 0.5
-    static let sideInspectorWidth: CGFloat = 352
+    static let sideInspectorWidth: CGFloat = 340
 
     // MARK: Zero-Bounce Motion (anomaly-ui)
     static let quick: Animation = .spring(duration: 0.25, bounce: 0)
@@ -483,7 +481,7 @@ struct GlassIconButton: View {
             .frame(width: hit, height: hit)
             .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .modifier(OptionalAccessibilityID(id: id))
@@ -954,45 +952,46 @@ struct EdgeFadeMask: View {
     }
 }
 
-// MARK: - Witness Vector Mark (exact geometry of `icon.svg`, viewBox 1024×1024)
+// MARK: - Witness Mark (the real app icon)
 
 struct WitnessMark: View {
     var size: CGFloat = 48
+    /// Kept for existing callers. The icon always brings its own tile.
     var showTile: Bool = true
 
     var body: some View {
-        Canvas { ctx, sz in
-            let s = min(sz.width, sz.height) / 1024.0
-            let ox = (sz.width - 1024.0 * s) * 0.5
-            let oy = (sz.height - 1024.0 * s) * 0.5
-
-            if showTile {
-                let tile = CGRect(x: ox, y: oy, width: 1024 * s, height: 1024 * s)
-                let path = Path(roundedRect: tile, cornerRadius: 228 * s, style: .continuous)
-                ctx.fill(path, with: .color(WT.base))
-                ctx.stroke(path, with: .color(WT.hairlineStrong), lineWidth: max(0.75, 10 * s))
+        let shape = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+        Group {
+            if let icon = Self.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .scaledToFill()
+            } else {
+                shape.fill(WT.tally)
+                    .overlay {
+                        Text("W")
+                            .font(.system(size: size * 0.56, weight: .black))
+                            .foregroundStyle(.white)
+                    }
             }
-
-            // Outer lens ring: cx=512, cy=640, r=236, stroke-width=56
-            let ringR = 236 * s
-            let ringRect = CGRect(x: ox + 512 * s - ringR, y: oy + 640 * s - ringR, width: ringR * 2, height: ringR * 2)
-            ctx.stroke(Path(ellipseIn: ringRect), with: .color(WT.ink), lineWidth: 56 * s)
-
-            // Inner aperture dot: cx=512, cy=640, r=104
-            let coreR = 104 * s
-            let coreRect = CGRect(x: ox + 512 * s - coreR, y: oy + 640 * s - coreR, width: coreR * 2, height: coreR * 2)
-            ctx.fill(Path(ellipseIn: coreRect), with: .color(WT.ink))
-
-            // Tally dot: cx=512, cy=262, r=92
-            let tallyR = 92 * s
-            let tallyRect = CGRect(x: ox + 512 * s - tallyR, y: oy + 262 * s - tallyR, width: tallyR * 2, height: tallyR * 2)
-            ctx.fill(Path(ellipseIn: tallyRect), with: .color(WT.tally))
         }
         .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1) }
         .accessibilityHidden(true)
     }
-}
 
+    /// Uses the 2x/3x `WitnessIcon` asset (128/192 px) so the mark stays crisp up to 64 pt, falling back to `CFBundleIconFiles`.
+    private static let icon: UIImage? = {
+        if let crisp = UIImage(named: "WitnessIcon") { return crisp }
+        let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any]
+        let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
+        let file = (primary?["CFBundleIconFiles"] as? [String])?.last
+        return file.flatMap { UIImage(named: $0) } ?? UIImage(named: "AppIcon")
+    }()
+}
 // MARK: - Crisp QR Code (nearest-neighbor CIQRCodeGenerator)
 
 struct QRCodeView: View {
@@ -1273,5 +1272,78 @@ struct HostedUIView: UIViewRepresentable {
             view.topAnchor.constraint(equalTo: container.topAnchor),
             view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
+    }
+}
+
+// MARK: - Liquid Glass helpers
+
+/// White glass with black text. The color is set on the label itself, because `.glassProminent`
+/// picks its own text color and `AccentColor` is near-white.
+struct WitnessProminentButtonStyle: PrimitiveButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role) {
+            configuration.trigger()
+        } label: {
+            configuration.label
+                .fontWeight(.semibold)
+                .foregroundStyle(isEnabled ? AnyShapeStyle(Color.black) : AnyShapeStyle(.secondary))
+        }
+        .buttonStyle(.glassProminent)
+        .tint(.white)
+    }
+}
+
+private struct LibraryZoomKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
+extension EnvironmentValues {
+    /// Set by `RootView`. Library posters use it with `.matchedTransitionSource(id: bundle.id, in:)`.
+    var libraryZoom: Namespace.ID? {
+        get { self[LibraryZoomKey.self] }
+        set { self[LibraryZoomKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// The one main action on a screen. Add `.frame(maxWidth: .infinity)` to the label for a full-width button.
+    func witnessProminent() -> some View {
+        buttonStyle(WitnessProminentButtonStyle()).controlSize(.large)
+    }
+
+    /// Every native switch. `WT.ink` would draw a white knob on a white track.
+    func witnessSwitch() -> some View { toggleStyle(.switch).tint(WT.ok) }
+
+    /// Lets the system sheet glass show through a `Form` or `List`.
+    func witnessSheetForm() -> some View {
+        scrollContentBackground(.hidden).scrollEdgeEffectStyle(.soft, for: .all)
+    }
+}
+
+/// Same Quality menu in Controls and Settings.
+struct VideoQualityMenu: View {
+    let store: WitnessStore
+
+    var body: some View {
+        Menu {
+            ForEach(VideoQualityPreset.allCases) { preset in
+                Button {
+                    store.updateSetup { preset.apply(to: &$0, gear: store.gear) }
+                } label: {
+                    if store.videoQuality == preset { Image(systemName: "checkmark") }
+                    Text(preset.label)
+                    Text(preset.detail(tracked: !store.setup.beside))
+                }
+            }
+        } label: {
+            LabeledContent("Quality") {
+                HStack(spacing: 4) {
+                    Text(store.videoQuality?.label ?? "Custom").lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                }
+            }
+        }
     }
 }

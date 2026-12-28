@@ -15,7 +15,7 @@ Public TestFlight beta coming soon · [Privacy Policy](PRIVACY.md) · [Support](
 - **Light and plates:** Guided 14-position bracketed HDRI to OpenEXR and Radiance HDR, clean plates, chart and ball stills, and a flicker analyzer.
 - **Set tools:** Timecode slate with an audio sync tone, on-screen tracking markers, AR ruler, lens calibration, A-Cam report, voice-following teleprompter and practical light.
 - **Monitoring:** Metal histogram, waveform and RGB parade, false color, zebras, focus peaking and `.cube` LUTs.
-- **Files:** Record to a USB-C drive or offload over local Wi-Fi. Export USDZ, GLB, PLY, OBJ, COLMAP, OpenEXR, Radiance HDR and WAV, or a shot pack for USD, After Effects and Blender.
+- **Files:** Record to a USB-C drive, browse bundle files in-app, or send to a Mac over local Wi-Fi (PIN-protected by default). Export raw ZIP64 archives, packs for Blender, After Effects, Premiere Pro, DaVinci Resolve, Final Cut Pro, Houdini, OpenUSD and Nuke, 2D floor plans (PDF/SVG), VFX set reports (PDF/CSV), Live Link Face CSV, USDZ, GLB, PLY, OBJ, COLMAP/3DGS, OpenEXR, Radiance HDR and audio.
 
 ## Requirements
 

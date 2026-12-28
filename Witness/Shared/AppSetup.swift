@@ -1,0 +1,368 @@
+import Foundation
+
+// MARK: - Setup (the one onboarding choice; an app preference, never part of `Setup`)
+
+enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
+    case companion, solo, scan
+
+    static let defaultsKey = "witness.setupMode.v1"
+
+    /// Saved choice, or the closest match for people who used Witness before this choice existed.
+    static func saved(in defaults: UserDefaults = .standard) -> AppSetupMode {
+        if let raw = defaults.string(forKey: defaultsKey), let mode = AppSetupMode(rawValue: raw) { return mode }
+        switch defaults.string(forKey: "way") {
+        case "other": return .companion
+        case "room": return .scan
+        default: return .solo
+        }
+    }
+
+    func save(in defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.defaultsKey) }
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .companion: "VFX with another camera"
+        case .solo: "VFX on this iPhone"
+        case .scan: "Scan rooms & 3D"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .companion: "Mount this iPhone on your main camera to record the room, movement and sound."
+        case .solo: "Film with camera tracking and depth built in."
+        case .scan: "Turn rooms and objects into 3D models and floor plans."
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .companion: "video.badge.plus"
+        case .solo: "iphone.gen3"
+        case .scan: "cube.transparent"
+        }
+    }
+
+    /// Built-in preset that carries this setup.
+    var wayID: String { self == .companion ? "other" : "go" }
+    var openingMode: ViewfinderMode { self == .scan ? .scan : .capture }
+
+    /// First supported scan type for this setup; nil when the iPhone cannot scan.
+    func openingScan(gear: Gear) -> ScanSubmode? {
+        let order: [ScanSubmode] = self == .scan ? [.room, .lidar, .object, .face] : [.lidar, .room, .object, .face]
+        return order.first { gear.supports($0) }
+    }
+
+    /// Writes capture defaults only. Never touches exposure, looks, storage or Photos preferences.
+    func apply(to setup: inout Setup, gear: Gear) {
+        setup.what = .take
+        setup.live = true
+        setup.lidar = true
+        setup.depth = true
+        setup.sound.both = true
+        setup.scan.face = false
+        switch self {
+        case .companion:
+            setup.main = .other
+            setup.face.on = gear.supportsMultiCam
+            setup.sound.beep = true
+        case .solo, .scan:
+            setup.main = .phone
+        }
+    }
+}
+
+// MARK: - Viewfinder modes
+
+/// The three modes people see, mapped onto the engine's `CaptureMode`.
+enum ViewfinderMode: String, CaseIterable, Identifiable, Sendable {
+    case capture, scan, light
+
+    init(_ mode: CaptureMode) {
+        switch mode {
+        case .take, .dual, .doItAll, .audio: self = .capture
+        case .scan: self = .scan
+        case .hdri: self = .light
+        }
+    }
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .capture: "Capture"
+        case .scan: "Scan"
+        case .light: "Light"
+        }
+    }
+}
+
+/// Jobs opened from Tools that borrow the viewfinder and hide the mode strip until they end.
+enum ToolCapture: String, CaseIterable, Identifiable, Sendable {
+    case guidedSet, cleanPlate, chart
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .guidedSet: "Guided Set Capture"
+        case .cleanPlate: "Clean Plate"
+        case .chart: "Color Chart"
+        }
+    }
+}
+
+enum CaptureCameraChoice: String, CaseIterable, Identifiable, Sendable {
+    case back, both, front
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .back: "Back"
+        case .both: "Both"
+        case .front: "Front"
+        }
+    }
+}
+
+/// "Lock for VFX": exposure, focus and white balance held together.
+struct VFXLockState: Equatable, Sendable {
+    var exposure: Bool
+    var focus: Bool
+    var whiteBalance: Bool
+    var isOn: Bool { exposure && focus && whiteBalance }
+}
+// MARK: - Video quality
+
+enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
+    case bestForVFX, smoothMotion, readyToShare
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .bestForVFX: "Best for VFX"
+        case .smoothMotion: "Smooth Motion"
+        case .readyToShare: "Ready to Share"
+        }
+    }
+    /// `tracked` is false beside another camera, where the iPhone never records its position.
+    func detail(tracked: Bool) -> String {
+        switch self {
+        case .bestForVFX: tracked ? "4K 30, Log color, 3D tracking" : "4K 30, Log color"
+        case .smoothMotion: tracked ? "4K 60, Log color, no 3D tracking" : "4K 60, Log color"
+        case .readyToShare: tracked ? "4K 30, standard color, 3D tracking" : "4K 30, standard color"
+        }
+    }
+
+    private var fps: Double { self == .smoothMotion ? 60 : 30 }
+    private var colour: Setup.Colour { self == .readyToShare ? .normal : .log }
+    private var tracks: Bool { self != .smoothMotion }
+
+    private func dress(_ camera: inout Setup.Camera) {
+        camera.width = 3840
+        camera.height = 2160
+        camera.fps = fps
+        camera.colour = colour
+        camera.codec = .hevc
+        camera.megabits = 0
+    }
+
+    func apply(to setup: inout Setup, gear: Gear) {
+        setup.live = tracks
+        setup.lidar = tracks
+        setup.depth = tracks
+        let leads: [WritableKeyPath<Setup, Setup.Camera>] = setup.beside ? [\.room] : [\.back, \.face]
+        for path in leads {
+            dress(&setup[keyPath: path])
+            let formats = gear.formats(setup, path)
+            if !formats.isEmpty { setup[keyPath: path] = Gear.nearest(formats, setup[keyPath: path]) }
+        }
+    }
+
+    /// nil means Custom: something was changed in Pro.
+    static func matching(_ setup: Setup, gear: Gear) -> VideoQualityPreset? {
+        let lead: WritableKeyPath<Setup, Setup.Camera> = setup.beside ? \.room : \.back
+        return allCases.first { preset in
+            var target = setup
+            preset.apply(to: &target, gear: gear)
+            return target[keyPath: lead] == setup[keyPath: lead] && target.live == setup.live
+        }
+    }
+}
+
+// MARK: - Hardware support
+
+extension Gear {
+    func supports(_ scan: ScanSubmode) -> Bool {
+        if isSimulated { return true }
+        switch scan {
+        case .room: return supportsRoomPlan
+        case .lidar: return supportsSceneReconstruction
+        case .object: return supportsObjectCapture
+        case .face: return supportsFaceTracking
+        }
+    }
+
+    /// Clamps a two-camera setup to 4K 30 plus HD 60, using formats that can run side by side.
+    func fittingTwoCameras(_ setup: Setup, front: Bool) -> Setup {
+        var s = setup
+        let used = cameras(s, front: front)
+        guard used.count > 1 else { return s }
+        for (index, path) in used.enumerated() {
+            var camera = s[keyPath: path]
+            let size = index == 0 ? (width: 3840, height: 2160) : (width: 1920, height: 1080)
+            if camera.width * camera.height > size.width * size.height {
+                camera.width = size.width
+                camera.height = size.height
+            }
+            camera.fps = min(camera.fps, index == 0 ? 30 : 60)
+            let options = formats(s, path)
+            s[keyPath: path] = options.contains(where: \.beside) ? Gear.nearest(options, camera, beside: true) : camera
+        }
+        return s
+    }
+}
+
+// MARK: - Preferences shared by every preset
+
+extension Setup {
+    /// Keeps the person's own choices when the app moves to another built-in preset.
+    mutating func adoptPreferences(from old: Setup) {
+        files = old.files
+        screen = old.screen
+        script = old.script
+        elevator = old.elevator
+        hdri = old.hdri
+        light.mains = old.light.mains
+        sound.bluetooth = old.sound.bluetooth
+        sound.windNoiseRemoval = old.sound.windNoiseRemoval
+        sound.foaFlipX = old.sound.foaFlipX
+        sound.roomToneSeconds = old.sound.roomToneSeconds
+    }
+
+    /// Resets every control that no longer has a switch, so nobody keeps a hidden value.
+    mutating func resetRetiredControls() {
+        let fresh = Setup()
+        let cameras: [WritableKeyPath<Setup, Camera>] = [\.face, \.back, \.room]
+        for path in cameras {
+            self[keyPath: path].megabits = 0
+            self[keyPath: path].stabilisation = 0
+            self[keyPath: path].straightened = false
+            self[keyPath: path].lowLightNR = false
+            self[keyPath: path].lockFrameDuration = true
+        }
+        room.lens = fresh.room.lens
+        light.lockSecondary = true
+        light.warnOnShift = true
+        sound.side = fresh.sound.side
+        sound.strategy = fresh.sound.strategy
+        sound.polar = fresh.sound.polar
+        sound.both = true
+        sound.meter = true
+        sound.saveWAVStems = true
+        sound.saveRawFOA = true
+        sound.beep = true
+        sound.volume = fresh.sound.volume
+        scan = fresh.scan
+        elevator.seconds = fresh.elevator.seconds
+        screen.crosshair = false
+        screen.safeAreas = false
+        screen.pip = true
+        screen.me = false
+        screen.zebraThreshold = fresh.screen.zebraThreshold
+        screen.zebraRGB = true
+        screen.peakingSensitivity = fresh.screen.peakingSensitivity
+        screen.peakingColor = fresh.screen.peakingColor
+        screen.matteOpacity = fresh.screen.matteOpacity
+        files.computeManifest = true
+        files.fragmentSeconds = fresh.files.fragmentSeconds
+        files.smudgeDetection = true
+        let width = hdri.resolutionWidth
+        hdri = fresh.hdri
+        hdri.resolutionWidth = width
+        doItAllSteps = fresh.doItAllSteps
+    }
+}
+
+// MARK: - Store state derived from the engine's own fields
+
+@MainActor
+extension WitnessStore {
+    var viewfinderMode: ViewfinderMode { ViewfinderMode(mode) }
+
+    /// The tool that currently owns the viewfinder, if any.
+    var toolCapture: ToolCapture? {
+        if mode == .doItAll { return .guidedSet }
+        guard mode == .hdri else { return nil }
+        switch hdriSubmode {
+        case .probe: return nil
+        case .cleanPlate: return .cleanPlate
+        case .chart: return .chart
+        }
+    }
+
+    var captureCameras: CaptureCameraChoice {
+        if setup.beside { return setup.face.on && gear.supportsMultiCam ? .both : .back }
+        if mode == .dual { return .both }
+        return isFront ? .front : .back
+    }
+
+    var cameraChoices: [CaptureCameraChoice] {
+        if setup.beside { return gear.supportsMultiCam ? [.back, .both] : [.back] }
+        return gear.supportsMultiCam ? [.back, .both, .front] : [.back, .front]
+    }
+
+    var scanChoices: [ScanSubmode] {
+        [ScanSubmode.room, .lidar, .object, .face].filter { gear.supports($0) }
+    }
+
+    /// Manual values already hold still, so they count as locked.
+    var vfxLock: VFXLockState {
+        VFXLockState(
+            exposure: reading.aeLocked || setup.light.way == .hand,
+            focus: reading.afLocked || setup.light.focus == .fixed,
+            whiteBalance: reading.awbLocked || setup.light.whiteByHand
+        )
+    }
+
+    var videoQuality: VideoQualityPreset? { VideoQualityPreset.matching(setup, gear: gear) }
+
+    /// One definition of what the cameras really run, for the engine and the viewfinder.
+    func effectiveSetup(from base: Setup? = nil) -> Setup {
+        var s = base ?? setup
+        if !s.beside, s.back.lens != "wide" { s.live = false }
+        if s.beside {
+            if mode == .dual { s.live = false; s.face.on = true }
+            if !gear.supportsMultiCam { s.face.on = false }
+        } else if mode == .dual {
+            s.live = false
+            s.room.on = true
+            if !isFront, s.back.lens == s.room.lens, let other = alternateBackLens(excluding: s.back.lens) {
+                s.room.lens = other
+            }
+        } else if mode == .take || mode == .doItAll {
+            s.room.on = false
+        }
+        return gear.isEmpty ? s : gear.fittingTwoCameras(s, front: effectiveIsFront(for: s))
+    }
+
+    func effectiveIsFront(for s: Setup) -> Bool {
+        if s.beside { return false }
+        if mode == .dual, !isFront, s.back.lens == s.room.lens { return true }
+        return isFront
+    }
+
+    /// True when the next take saves the camera's position as well as its picture.
+    var tracksCamera: Bool {
+        guard mode == .take || mode == .doItAll else { return false }
+        let s = effectiveSetup()
+        return gear.tracks(s, front: effectiveIsFront(for: s))
+    }
+
+    func alternateBackLens(excluding lens: String) -> String? {
+        let available = gear.names(front: false)
+        if available.isEmpty {
+            guard !didDiscoverGear else { return nil }
+            return lens == "ultra wide" ? "wide" : "ultra wide"
+        }
+        return ["ultra wide", "wide", "telephoto"].first { $0 != lens && available.contains($0) }
+            ?? available.first { $0 != lens }
+    }
+}

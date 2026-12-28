@@ -6,17 +6,14 @@ struct PrompterEditorSheet: View {
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var text: String
     @State private var lastCommittedText: String
     @State private var selection: TextSelection?
+    @State private var isConfirmingClear = false
     @State private var actionFeedbackCount = 0
     @State private var commitTask: Task<Void, Never>?
     @FocusState private var isEditorFocused: Bool
-
-    private static let scriptSectionID = "prompter.script.section"
-    private static let placeholderText = "Write or paste your script. Add [ride] or [doors] on its own line to trigger practical light cues."
 
     init(store: WitnessStore, onClose: @escaping () -> Void) {
         self.store = store
@@ -27,389 +24,161 @@ struct PrompterEditorSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Teleprompter",
-                subtitle: headerSubtitle,
-                onClose: {
-                    isEditorFocused = false
-                    commit()
-                    onClose()
-                },
-                closeID: "prompter.editor.close"
-            )
-            .monospacedDigit()
-
-            GeometryReader { proxy in
-                let useTwoColumns = proxy.size.width >= 680
-                let leftColumnWidth = min(340, max(280, (proxy.size.width - 48) * 0.43))
-                let editorMaxHeight = maxEditorHeight(
-                    availableHeight: proxy.size.height,
-                    twoColumns: useTwoColumns
-                )
-                let layout = useTwoColumns
-                    ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
-                    : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
-
-                ScrollViewReader { scrollProxy in
-                    ScrollView(.vertical) {
-                        layout {
-                            settingsSection
-                                .frame(
-                                    maxWidth: useTwoColumns ? leftColumnWidth : .infinity,
-                                    alignment: .topLeading
-                                )
-
-                            scriptColumn(maxEditorHeight: editorMaxHeight)
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
-                                .id(Self.scriptSectionID)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 28)
-                        .animation(
-                            WT.motion(WT.spring, reduce: reduceMotion),
-                            value: store.setup.script.move
-                        )
-                        .animation(
-                            WT.motion(WT.spring, reduce: reduceMotion),
-                            value: store.permissions.speech
-                        )
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Show Teleprompter", isOn: showBinding)
+                        .witnessSwitch()
+                        .accessibilityIdentifier("prompter.toggle")
+                }
+                scriptSection
+                scrollingSection
+            }
+            .witnessSheetForm()
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Teleprompter")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") {
+                        isEditorFocused = false
+                        commit()
+                        onClose()
                     }
-                    .scrollDismissesKeyboard(.interactively)
-                    .scrollEdgeEffectStyle(.soft, for: .vertical)
-                    .onChange(of: isEditorFocused) { _, focused in
-                        guard focused, !useTwoColumns else { return }
-                        withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                            scrollProxy.scrollTo(Self.scriptSectionID, anchor: .top)
-                        }
+                    .accessibilityIdentifier("prompter.editor.close")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    cueMenu
+                    Spacer()
+                    Button("Done") {
+                        isEditorFocused = false
+                        commit()
                     }
-                    .onChange(of: proxy.size.height) { oldHeight, newHeight in
-                        guard newHeight < oldHeight, isEditorFocused, !useTwoColumns else { return }
-                        withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                            scrollProxy.scrollTo(Self.scriptSectionID, anchor: .top)
-                        }
-                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("prompter.editor.done")
                 }
             }
         }
-        .background(WT.sheet.ignoresSafeArea())
-        .presentationBackground(WT.sheet)
         .tint(WT.ink)
-        .preferredColorScheme(.dark)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.setup.script.move)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.permissions.speech)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: actionFeedbackCount)
-        .onChange(of: text) { _, _ in
-            scheduleCommit()
-        }
-        .onDisappear {
-            commit()
+        .onChange(of: text) { _, _ in scheduleCommit() }
+        .onDisappear { commit() }
+    }
+
+    // MARK: - Script
+
+    private var scriptSection: some View {
+        Section {
+            TextEditor(text: $text, selection: $selection)
+                .lineSpacing(4)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 180, maxHeight: 320)
+                .focused($isEditorFocused)
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("Write or paste your script")
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 8)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityLabel("Script")
+                .accessibilityIdentifier("prompter.editor.text")
+            cueMenu
+            if !text.isEmpty {
+                Button("Back to Start", systemImage: "arrow.counterclockwise") {
+                    store.backend?.prompterReset()
+                    actionFeedbackCount += 1
+                }
+                .accessibilityIdentifier("prompter.editor.reset")
+                Button("Clear Script", systemImage: "trash", role: .destructive) { isConfirmingClear = true }
+                    .foregroundStyle(WT.tally)
+                    .accessibilityIdentifier("prompter.editor.clear")
+                    .confirmationDialog("Remove the whole script?", isPresented: $isConfirmingClear, titleVisibility: .visible) {
+                        Button("Clear Script", role: .destructive, action: clearScript)
+                    }
+            }
+        } header: {
+            Text("Script")
+        } footer: {
+            Text(scriptLength).monospacedDigit()
         }
     }
 
-    private var settingsSection: some View {
+    private var cueMenu: some View {
+        Menu("Add Light Cue", systemImage: "lightbulb.max") {
+            Button("Start the practical light") { insertCue("[ride]") }
+                .accessibilityIdentifier("prompter.cue.ride")
+            Button("Open the elevator doors") { insertCue("[doors]") }
+                .accessibilityIdentifier("prompter.cue.doors")
+        }
+        .accessibilityIdentifier("prompter.cue")
+    }
+
+    // MARK: - Scrolling
+
+    private var scrollingSection: some View {
         let script = store.setup.script
-
-        return WitnessSection {
-            Toggle("Show Teleprompter", isOn: showBinding)
-                .toggleStyle(.witness)
-                .accessibilityIdentifier("prompter.toggle")
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 50)
-                .contentShape(Rectangle())
-
-            WitnessDivider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Scroll Mode")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(WT.inkSecondary)
-
-                WitnessSegmentedBar(
-                    items: Setup.Script.Move.allCases,
-                    selection: moveBinding,
-                    label: { Self.moveTitle($0) },
-                    idPrefix: "prompter.move"
-                )
+        return Section("Scrolling") {
+            Picker("Scroll With", selection: moveBinding) {
+                ForEach(Setup.Script.Move.allCases, id: \.self) { Text(Self.moveTitle($0)).tag($0) }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .tint(.secondary)
+            .accessibilityIdentifier("prompter.move")
 
-            if script.move == .voice && store.permissions.speech != .granted {
-                WitnessDivider()
-                speechPermissionRow
-            }
-
-            WitnessDivider()
-
-            WitnessSliderRow(
-                title: "Text Size",
-                valueText: "\(Int(Double(script.size).rounded())) pt",
-                value: sizeBinding,
-                range: 18...56,
-                step: 2
-            )
-            .monospacedDigit()
-            .accessibilityIdentifier("prompter.size")
+            if script.move == .voice, store.permissions.speech != .granted { speechPermissionRow }
 
             if script.move == .speed {
-                WitnessDivider()
-
-                WitnessSliderRow(
-                    title: "Pace",
-                    valueText: "\(Int(Double(script.pace).rounded())) WPM",
-                    value: paceBinding,
-                    range: 80...220,
-                    step: 5
-                )
-                .monospacedDigit()
-                .accessibilityIdentifier("prompter.pace")
+                sliderRow("Pace", value: "\(Int(script.pace.rounded())) words a minute", binding: paceBinding, range: 80...220, id: "prompter.pace")
             }
-
-            WitnessDivider()
-
+            sliderRow("Text Size", value: "\(Int(script.size.rounded())) pt", binding: sizeBinding, range: 18...56, id: "prompter.size")
             Toggle("Mirror Text", isOn: mirroredBinding)
-                .toggleStyle(.witness)
+                .witnessSwitch()
                 .accessibilityIdentifier("prompter.mirror")
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(WT.ink)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 50)
-                .contentShape(Rectangle())
+        }
+    }
+
+    private func sliderRow(
+        _ title: String, value: String, binding: Binding<Double>, range: ClosedRange<Double>, id: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            LabeledContent(title, value: value)
+                .monospacedDigit()
+                .accessibilityHidden(true)
+            Slider(value: binding, in: range) { Text(title) }
+                .labelsHidden()
+                .accessibilityValue(value)
+                .accessibilityIdentifier(id)
         }
     }
 
     private var speechPermissionRow: some View {
-        let canRequest = store.permissions.speech == .undetermined
-
-        return HStack(alignment: .center, spacing: 12) {
-            Circle()
-                .fill(WT.warn)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-
-            Text("On-device speech follow needs Speech Recognition.")
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(WT.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if canRequest {
-                Button {
+        let canAsk = store.permissions.speech == .undetermined
+        return LabeledContent {
+            Button(canAsk ? "Allow" : "Settings") {
+                if canAsk {
                     Task { await store.backend?.requestOptionalPermission(.speech) }
-                } label: {
-                    Text("Allow")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(WT.base)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 14)
-                        .frame(height: 30)
-                        .background(WT.ink, in: Capsule())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("prompter.speech.allow")
-                .accessibilityLabel("Allow Speech Recognition")
-            } else {
-                Button {
+                } else {
                     WT.openAppSettings()
-                } label: {
-                    Text("Settings")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(WT.ink)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(WT.elevated, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(WT.hairline, lineWidth: 0.5)
-                        }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("prompter.speech.settings")
-                .accessibilityLabel("Open Settings for Speech Recognition")
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .frame(minHeight: 52)
-    }
-
-    private func scriptColumn(maxEditorHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            cueChipsRow
-            scriptHeader
-            scriptEditor(maxHeight: maxEditorHeight)
-            if !text.isEmpty {
-                InPlaceConfirmButton(
-                    title: "Clear Script",
-                    confirmTitle: "Clear",
-                    prompt: "Remove all text from the teleprompter?",
-                    accessibilityID: "prompter.editor.clear"
-                ) {
-                    clearScript()
-                }
-                .padding(.top, 4)
-                .transition(.opacity)
-            }
+            .fontWeight(.medium)
+            .accessibilityLabel(canAsk ? "Allow Speech Recognition" : "Open Settings for Speech Recognition")
+            .accessibilityIdentifier(canAsk ? "prompter.speech.allow" : "prompter.speech.settings")
+        } label: {
+            Text("Following your voice needs Speech Recognition")
         }
     }
 
-    private var cueChipsRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                insertCue("[ride]")
-            } label: {
-                Text("+ [ride]")
-                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .buttonStyle(PrompterChipButtonStyle(isSecondary: false))
-            .accessibilityIdentifier("prompter.cue.ride")
-            .accessibilityLabel("Insert ride cue")
-            .accessibilityHint("Adds [ride] on its own line in the script.")
-
-            Button {
-                insertCue("[doors]")
-            } label: {
-                Text("+ [doors]")
-                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .buttonStyle(PrompterChipButtonStyle(isSecondary: false))
-            .accessibilityIdentifier("prompter.cue.doors")
-            .accessibilityLabel("Insert doors cue")
-            .accessibilityHint("Adds [doors] on its own line in the script.")
-
-            Spacer(minLength: 4)
-
-            Button {
-                store.backend?.prompterReset()
-                actionFeedbackCount += 1
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("Reset Position")
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-            }
-            .buttonStyle(PrompterChipButtonStyle(isSecondary: true))
-            .accessibilityIdentifier("prompter.editor.reset")
-            .accessibilityLabel("Reset Position")
-            .accessibilityHint("Returns the teleprompter to the start of the script.")
-        }
-    }
-
-    private var scriptHeader: some View {
-        HStack(spacing: 8) {
-            Text("Script")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
-                .padding(.leading, 4)
-
-            Spacer(minLength: 8)
-
-
-
-            if isEditorFocused {
-                Button {
-                    isEditorFocused = false
-                    commit()
-                } label: {
-                    Text("Done")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(WT.base)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(WT.ink, in: Capsule())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("prompter.editor.done")
-                .accessibilityLabel("Done editing script")
-                .transition(.opacity)
-            }
-        }
-        .frame(minHeight: 44)
-        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: text.isEmpty)
-        .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isEditorFocused)
-    }
-
-    private func scriptEditor(maxHeight: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-
-        let sample = text.prefix(1000)
-        let newlineCount = sample.reduce(0) { $1.isNewline ? $0 + 1 : $0 }
-        let approxLines = max(1, sample.count / 40 + newlineCount + 1)
-        let editorHeight = min(max(220, maxHeight), max(220, CGFloat(approxLines) * 24 + 36))
-
-        return Color.clear
-            .frame(maxWidth: .infinity)
-            .frame(height: editorHeight)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .background {
-                shape
-                    .fill(WT.row)
-                    .contentShape(shape)
-                    .onTapGesture {
-                        isEditorFocused = true
-                    }
-            }
-            .overlay(alignment: .topLeading) {
-                if text.isEmpty {
-                    Text(Self.placeholderText)
-                        .font(.system(size: 16, weight: .regular))
-                        .lineSpacing(4)
-                        .foregroundStyle(WT.inkTertiary)
-                        .padding(.horizontal, 17)
-                        .padding(.vertical, 18)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .overlay {
-                TextEditor(text: $text, selection: $selection)
-                    .font(.system(size: 16, weight: .regular))
-                    .lineSpacing(4)
-                    .foregroundStyle(WT.ink)
-                    .tint(WT.ink)
-                    .scrollContentBackground(.hidden)
-                    .focused($isEditorFocused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("prompter.editor.text")
-                    .accessibilityLabel("Teleprompter script")
-                    .accessibilityHint(Self.placeholderText)
-            }
-            .clipShape(shape)
-            .overlay {
-                shape
-                    .strokeBorder(isEditorFocused ? WT.hairline : WT.hairlineSoft, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-    }
-
-    private var headerSubtitle: String {
+    private var scriptLength: String {
         let count = Self.countSpokenWords(in: text)
         let unit = count == 1 ? "word" : "words"
-        return "\(count) \(unit) · ~\(estimatedDuration(for: count))"
+        return count == 0 ? "" : "\(count) \(unit), about \(estimatedDuration(for: count))"
     }
 
     private func estimatedDuration(for words: Int) -> String {
@@ -420,12 +189,12 @@ struct PrompterEditorSheet: View {
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         if minutes == 0 {
-            return "\(seconds)s"
+            return "\(seconds) sec"
         }
         if seconds == 0 {
-            return "\(minutes)m"
+            return "\(minutes) min"
         }
-        return "\(minutes)m \(seconds)s"
+        return "\(minutes) min \(seconds) sec"
     }
 
     private var showBinding: Binding<Bool> {
@@ -478,16 +247,6 @@ struct PrompterEditorSheet: View {
                 updateScript { $0.mirrored = newValue }
             }
         )
-    }
-
-    private func maxEditorHeight(availableHeight: CGFloat, twoColumns: Bool) -> CGFloat {
-        if twoColumns {
-            return max(220, min(420, availableHeight - 120))
-        }
-        if verticalSizeClass == .compact {
-            return 240
-        }
-        return isEditorFocused ? 280 : 420
     }
 
     private func updateScript(_ mutate: (inout Setup.Script) -> Void) {
@@ -589,9 +348,9 @@ struct PrompterEditorSheet: View {
     nonisolated private static func moveTitle(_ move: Setup.Script.Move) -> String {
         switch move {
         case .voice:
-            return "Voice"
+            return "Your voice"
         case .speed:
-            return "Speed"
+            return "Steady speed"
         case .tap:
             return "Tap"
         }
@@ -617,31 +376,5 @@ struct PrompterEditorSheet: View {
         return !inner.isEmpty && inner.allSatisfy {
             $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-"
         }
-    }
-}
-
-private struct PrompterChipButtonStyle: ButtonStyle {
-    let isSecondary: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-
-        return configuration.label
-            .foregroundStyle(
-                isSecondary
-                    ? (configuration.isPressed ? WT.ink : WT.inkSecondary)
-                    : WT.ink
-            )
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(configuration.isPressed ? WT.elevated : WT.row, in: shape)
-            .overlay {
-                shape.strokeBorder(
-                    isSecondary ? WT.hairlineSoft : WT.hairline,
-                    lineWidth: 0.5
-                )
-            }
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
     }
 }

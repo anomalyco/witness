@@ -29,6 +29,16 @@ protocol WitnessBackend: AnyObject {
     func selectHDRISubmode(_ sub: HDRISubmode)
     func selectAudioSubmode(_ sub: AudioSubmode)
     func setFrontCamera(_ front: Bool)
+    /// Capture, Scan or Light. Returning to Capture brings back the last Back, Both or Front.
+    func selectViewfinderMode(_ mode: ViewfinderMode)
+    /// Back, Both or Front in one session change. Ignores choices missing from `store.cameraChoices`.
+    func setCaptureCameras(_ choice: CaptureCameraChoice)
+    /// Saves the setup, applies its defaults and opens its first mode, restarting the session at most once.
+    func applySetupMode(_ mode: AppSetupMode)
+    /// "Lock for VFX". Flips only what differs from `store.vfxLock`; manual values are left alone.
+    func setVFXLock(_ on: Bool)
+    func beginToolCapture(_ tool: ToolCapture)
+    func endToolCapture()
     func selectBackLens(_ lensName: String)
     func applySetup(_ setup: Setup, previous: Setup?)
     func selectWay(_ wayID: String)
@@ -124,6 +134,10 @@ protocol WitnessBackend: AnyObject {
     func deleteRecording(_ bundle: RecordingBundle) async
     func deleteEmptyRecordings() async -> Int
     func toggleFlag(_ bundle: RecordingBundle) async
+    /// Writes `title` to `info.json`; an empty name removes it. Returns the updated recording.
+    func renameRecording(_ bundle: RecordingBundle, to title: String) async -> RecordingBundle?
+    func bundleFiles(for bundle: RecordingBundle) async -> [BundleFileGroup]
+    func exportAvailability(for bundle: RecordingBundle) async -> ExportAvailability
     func updateRecordingNotes(_ bundle: RecordingBundle, notes: String, slate: SlateMetadata?) async
     func loadDetail(for bundle: RecordingBundle) async -> RecordingDetail?
     func loadThumbnail(for bundle: RecordingBundle, maxSize: CGFloat) async -> UIImage?
@@ -199,6 +213,11 @@ final class WitnessStore {
     var shouldLockOrientation: Bool {
         if case .between = phase, isFront && !setup.beside { return false }
         return phase.isActivelyRecording || phase == .saving(label: "Saving") || phase.isWaiting
+    }
+
+    /// The onboarding choice. Change it with `backend.applySetupMode(_:)`.
+    var setupMode: AppSetupMode = AppSetupMode.saved() {
+        didSet { setupMode.save() }
     }
 
     // Active mode & session
@@ -294,7 +313,8 @@ final class WitnessStore {
 
     var currentClash: Gear.Clash? {
         guard didDiscoverGear, mode == .take || mode == .dual || mode == .doItAll else { return nil }
-        return gear.clash(setup, front: isFront)
+        let effective = effectiveSetup()
+        return gear.clash(effective, front: effectiveIsFront(for: effective))
     }
 
     var activeStorageTarget: StorageTarget? {

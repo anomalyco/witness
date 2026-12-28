@@ -2,13 +2,13 @@ import SwiftUI
 import RealityKit
 import RoomPlan
 
-/// The primary 1-tap Witness v2 viewfinder (portrait, landscapeLeft, and landscapeRight).
-/// Calm, immediate framing on the surface; full cinema/VFX precision one tap away.
+/// The camera screen: the picture, one bar above it, and the shutter below or beside it.
 struct MainViewfinderView: View {
     let store: WitnessStore
     let router: WitnessRouter
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
     @State private var liveFrameAspect: CGFloat?
     @State private var hasPrimaryLiveFrame: Bool = false
@@ -19,12 +19,13 @@ struct MainViewfinderView: View {
     @GestureState private var pipDragOffset: CGSize = .zero
     @State private var isPhonePiPSwapped: Bool = false
     @State private var ridePresentedViaCover: Bool = false
+    /// Shot count at the last automatic light shot. A failed shot leaves the count alone, which stops retries.
+    @State private var lastAutoShotCount: Int = -1
+    @Namespace private var glass
 
     private enum PiPCorner: CaseIterable {
         case topLeading, topTrailing, bottomLeading, bottomTrailing
     }
-
-    // MARK: - Derived Mode Flags
 
     private struct CameraStageSpec {
         let frame: CGRect
@@ -32,59 +33,62 @@ struct MainViewfinderView: View {
         let cornerRadius: CGFloat
         let isShrunk: Bool
         let allowFocus: Bool
-        let chromeInsets: EdgeInsets?
+        /// Room kept clear for the bars, measured from the picture's own edges.
+        let chromeInsets: EdgeInsets
+        /// How far each edge scrim reaches into the picture. Zero draws none.
+        let scrim: EdgeInsets
     }
 
-    private static let portraitDockHeight: CGFloat = 94 // 74 pt RecordButton + crisp vertical breathing room (never overlaps preview!)
-    private static let portraitStageBottomGap: CGFloat = 12
+    private static let dockHeight: CGFloat = 94
+    private static let dockGap: CGFloat = 12
+    private static let columnWidth: CGFloat = 102
+    private static let columnGap: CGFloat = 10
+    private static let panelMargin: CGFloat = 8
+    private static let stackSpacing: CGFloat = 12
 
-    private var isDoItAllScan: Bool {
-        store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .scan
-    }
-
-    private var isDoItAllRoomTone: Bool {
-        store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone
-    }
+    // MARK: - What Is On Screen
 
     private var isAudioStage: Bool {
-        store.mode == .audio || isDoItAllRoomTone
+        store.mode == .audio
+            || (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
     }
+
+    private var isGuidedStep: (scan: Bool, light: Bool, plate: Bool) {
+        guard store.mode == .doItAll, store.doItAll.active else { return (false, false, false) }
+        return (store.doItAll.current == .scan, store.doItAll.current == .hdri, store.doItAll.current == .cleanPlate)
+    }
+
+    private var isCleanPlate: Bool { store.toolCapture == .cleanPlate || isGuidedStep.plate }
 
     private var isFullBleedMode: Bool {
         if store.survey.active { return true }
         guard !isAudioStage else { return false }
-        if store.setup.beside { return true }
-        if store.mode == .scan || store.mode == .hdri { return true }
-        if store.mode == .doItAll, store.doItAll.active,
-           store.doItAll.current == .scan || store.doItAll.current == .hdri {
-            return true
-        }
-        return false
+        return store.setup.beside || store.mode == .scan || store.mode == .hdri
+            || isGuidedStep.scan || isGuidedStep.light
     }
 
-    private var isAudioCaptureActive: Bool {
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording { return true }
-        if store.isRecordingWildTrack { return true }
-        switch store.irSnapshot.phase {
-        case .armed, .capturing, .analyzing: return true
-        case .idle, .done, .failed: return false
-        }
+    private var isCapturing: Bool { store.vfIsCapturing }
+
+    /// Camera Control is showing its own full-screen overlay.
+    private var isChromeHidden: Bool { store.cameraControlFullscreen }
+
+    private var isIdleChrome: Bool { !isCapturing && !isChromeHidden }
+
+    private var showsModeStrip: Bool { isIdleChrome && store.toolCapture == nil }
+
+    private var showsScanTypes: Bool {
+        showsModeStrip && store.mode == .scan && store.scanChoices.count > 1
     }
 
-    private var isRecordingOrBusy: Bool {
-        if isAudioCaptureActive { return true }
-        if store.vfIsNativeScanActive { return true }
-        if store.phase.isActivelyRecording || store.phase.isWaiting { return true }
-        if case .countdown = store.phase { return true }
-        return false
+    /// Stays through the short preparing phase, so its glass can turn into the timer.
+    private var showsFormatPill: Bool {
+        !isChromeHidden && (!isCapturing || store.phase == .preparing) && store.toolCapture == nil && store.viewfinderMode == .capture && !isAudioStage
     }
 
-    private var isPhonePiPFeedSwapped: Bool {
-        isPhonePiPSwapped && showPiP && !store.setup.beside
-    }
-
-    private var shouldHideExtraChrome: Bool {
-        store.cameraControlFullscreen || store.phase.isActivelyRecording
+    private var showsLensZoom: Bool {
+        isIdleChrome && store.toolCapture == nil && store.mode == .take
+            && !store.setup.beside && store.captureCameras == .back
+            && store.gear.names(front: false).count > 1
     }
 
     private var showsCinemaOverlays: Bool {
@@ -93,6 +97,11 @@ struct MainViewfinderView: View {
 
     private var showsFalseColorLegend: Bool {
         showsCinemaOverlays && store.setup.screen.falseColor
+    }
+
+    private var showsPrompter: Bool {
+        guard store.setup.script.on, !isAudioStage, !store.survey.active, store.vfIsFilmMode else { return false }
+        return store.isFront || store.setup.beside || !store.prompter.script.isEmpty
     }
 
     private var isPreviewPaused: Bool {
@@ -107,55 +116,13 @@ struct MainViewfinderView: View {
     }
 
     private var showPiP: Bool {
-        guard !isAudioStage, !store.survey.active else { return false }
-        guard store.mode == .dual || store.mode == .take ||
-              (store.mode == .doItAll && (!store.doItAll.active || store.doItAll.current == .take)) else { return false }
-        guard store.setup.screen.pip else { return false }
+        guard !isAudioStage, !store.survey.active, store.vfIsFilmMode, store.setup.screen.pip else { return false }
         guard store.hasSecondaryFeed || store.isSimulated else { return false }
-        if store.mode == .dual { return true }
-        if store.hasSecondaryFeed { return true }
-        if store.vfEffectiveIsFront && store.setup.room.on { return true }
-        if store.setup.beside && store.setup.face.on { return true }
-        return false
+        return store.hasSecondaryFeed || store.captureCameras == .both
     }
 
-    private var showLensSwitcher: Bool {
-        guard !isAudioStage, !store.survey.active, !isRecordingOrBusy, !store.cameraControlFullscreen else { return false }
-        guard !store.vfEffectiveIsFront, !store.setup.beside else { return false }
-        guard store.mode == .take || store.mode == .dual ||
-              (store.mode == .doItAll && (!store.doItAll.active || store.doItAll.current == .take)) else { return false }
-        return true
-    }
-
-    private var showPrompterOverlay: Bool {
-        guard store.setup.script.on, !isAudioStage, !store.survey.active else { return false }
-        guard store.mode == .take || store.mode == .dual ||
-              (store.mode == .doItAll && (!store.doItAll.active || store.doItAll.current == .take)) else { return false }
-        return store.vfEffectiveIsFront || store.setup.beside || !store.prompter.script.isEmpty
-    }
-
-    /// Clears the top bar (including non-full-bleed `chromeTopPad`) plus any active submode/stepper rows
-    /// so the tap-to-dismiss `TimedToastView` never overlaps or swallows taps on top chrome.
-    private func toastTopOffset(isLandscape: Bool) -> CGFloat {
-        let topPad: CGFloat
-        if isAudioStage {
-            topPad = isLandscape ? 4 : 2
-        } else if isFullBleedMode {
-            topPad = isLandscape ? 10 : 8
-        } else {
-            topPad = isLandscape ? 38 : 34
-        }
-        var offset = topPad + 44 + 10 // top bar height + breathing room
-        if !shouldHideExtraChrome && (store.mode == .scan || store.mode == .hdri || store.mode == .audio) {
-            offset += 44
-        }
-        if store.mode == .doItAll && !store.cameraControlFullscreen {
-            offset += 52
-        }
-        if store.appendTarget != nil && !store.phase.isActivelyRecording {
-            offset += 34
-        }
-        return offset
+    private var isPhonePiPFeedSwapped: Bool {
+        isPhonePiPSwapped && showPiP && !store.setup.beside
     }
 
     private func effectiveAspect(isLandscape: Bool) -> CGFloat {
@@ -165,7 +132,7 @@ struct MainViewfinderView: View {
         return ViewfinderGeometry.displayAspect(
             rawAspect: store.activePreviewAspect,
             isLandscape: isLandscape,
-            camera: store.vfActiveCamera
+            camera: store.vfLeadCamera
         )
     }
 
@@ -173,116 +140,57 @@ struct MainViewfinderView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let fullSize = geo.size
+            let size = geo.size
             let safe = geo.safeAreaInsets
-            let isLandscape = fullSize.width > fullSize.height
+            let isLandscape = size.width > size.height
             let shutterOnLeft = isLandscape && router.interfaceOrientation == .landscapeLeft
-            let portraitDrawerOpen = !isLandscape && router.isProDrawerOpen
-            let landscapeDrawerOpen = isLandscape && router.isProDrawerOpen
 
             ZStack(alignment: .topLeading) {
                 WT.canvas.ignoresSafeArea()
 
-                // Single persistent cameraStage so drawer toggles, mode changes, and rotation
-                // reposition/resize MetalViewfinderView instead of destroying and recreating it.
-                // Hosted in an overlay on Color.clear so a full-bleed screenSize frame never
-                // expands the ZStack beyond the safe-area-inset `fullSize`.
+                // One persistent stage, so rotation, mode changes and Controls move the Metal view
+                // instead of recreating it. The overlay keeps a full-screen picture from growing the ZStack.
                 if !isAudioStage || store.survey.active {
                     let spec = cameraStageSpec(
-                        size: fullSize,
+                        size: size,
                         safe: safe,
                         isLandscape: isLandscape,
-                        shutterOnLeft: shutterOnLeft,
-                        drawerOpen: router.isProDrawerOpen
+                        shutterOnLeft: shutterOnLeft
                     )
                     Color.clear
                         .overlay(alignment: .topLeading) {
-                            cameraStage(
-                                containerSize: spec.frame.size,
-                                isLandscape: isLandscape,
-                                fill: spec.fill,
-                                cornerRadius: spec.cornerRadius,
-                                isShrunk: spec.isShrunk,
-                                allowFocus: spec.allowFocus,
-                                chromeInsets: spec.chromeInsets
-                            )
-                            .frame(width: spec.frame.width, height: spec.frame.height)
-                            .padding(.leading, max(0, spec.frame.minX))
-                            .padding(.top, max(0, spec.frame.minY))
+                            cameraStage(spec, isLandscape: isLandscape)
+                                .frame(width: spec.frame.width, height: spec.frame.height)
+                                .padding(.leading, max(0, spec.frame.minX))
+                                .padding(.top, max(0, spec.frame.minY))
                         }
                         .ignoresSafeArea()
+                }
 
-                    if spec.fill {
-                        Color.clear
-                            .overlay {
-                                VStack(spacing: 0) {
-                                    LinearGradient(
-                                        colors: [Color.black.opacity(0.28), .clear],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                    .frame(height: safe.top + 12)
-                                    Spacer(minLength: 0)
-                                    LinearGradient(
-                                        colors: [.clear, Color.black.opacity(0.32)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                    .frame(height: safe.bottom + 80)
-                                }
-                            }
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
+                Group {
+                    if store.survey.active {
+                        SurveyOverlayView(store: store) {
+                            store.backend?.setSurveyActive(false)
+                        }
+                    } else if isLandscape {
+                        landscapeLayout(size: size, shutterOnLeft: shutterOnLeft)
+                    } else {
+                        portraitLayout(size: size)
                     }
                 }
+                .frame(width: size.width, height: size.height)
 
-                if isLandscape {
-                    landscapeLayout(
-                        size: fullSize,
-                        safe: safe,
-                        shutterOnLeft: shutterOnLeft,
-                        drawerOpen: landscapeDrawerOpen
-                    )
-                    .frame(width: fullSize.width, height: fullSize.height)
-                } else {
-                    portraitLayout(
-                        size: fullSize,
-                        safe: safe,
-                        drawerOpen: portraitDrawerOpen
-                    )
-                    .frame(width: fullSize.width, height: fullSize.height)
-                }
-
-                // Embedded practical light during recording (when triggered without closing viewfinder).
-                // `ridePresentedViaCover` prevents mounting a duplicate overlay on the frame a `.ride`
-                // cover is externally dismissed before its `onDisappear` teardown runs.
+                // Practical light during a recording. A .ride cover shows its own copy, and
+                // ridePresentedViaCover stops a second one flashing while that cover closes.
                 if store.isRideActive && router.activeCover != .ride && !ridePresentedViaCover {
                     RideOverlayView(store: store, isEmbedded: true) {
                         store.backend?.setPracticalLightActive(false, preset: store.setup.elevator.preset)
                     }
-                    .frame(width: fullSize.width, height: fullSize.height)
+                    .frame(width: size.width, height: size.height)
                     .transition(.opacity)
-                }
-
-                // Timed status toast (strictly clear of top bar & submode/stepper rows; RootView renders toasts over sheets/covers)
-                if let toast = store.statusToast, !toast.isEmpty,
-                   router.activeSheet == nil, router.activeCover == nil, !(router.isProDrawerOpen && !router.isLandscape) {
-                    VStack {
-                        TimedToastView(message: toast) {
-                            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                                if store.statusToast == toast { store.statusToast = nil }
-                            }
-                        }
-                        .padding(.top, toastTopOffset(isLandscape: isLandscape))
-                        .padding(.horizontal, 20)
-                        Spacer()
-                    }
-                    .frame(width: fullSize.width, height: fullSize.height)
-                    .transition(.opacity)
-                    .zIndex(30)
                 }
             }
-            .frame(width: fullSize.width, height: fullSize.height)
+            .frame(width: size.width, height: size.height)
             .onAppear {
                 router.isLandscape = isLandscape
                 ridePresentedViaCover = (router.activeCover == .ride)
@@ -309,767 +217,663 @@ struct MainViewfinderView: View {
                     ridePresentedViaCover = false
                 }
             }
-            .onChange(of: store.mode) { _, _ in
-                isPhonePiPSwapped = false
+            .onChange(of: showPiP) { _, visible in
+                if !visible { isPhonePiPSwapped = false }
             }
             .onChange(of: store.setup.beside) { _, _ in
                 isPhonePiPSwapped = false
             }
-            .onChange(of: showPiP) { _, visible in
-                if !visible { isPhonePiPSwapped = false }
-            }
-            .animation(WT.motion(WT.medium, reduce: reduceMotion), value: portraitDrawerOpen)
-            .animation(WT.motion(WT.medium, reduce: reduceMotion), value: landscapeDrawerOpen)
+            .animation(WT.motion(WT.medium, reduce: reduceMotion), value: router.isControlsOpen)
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.mode)
-            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: shouldHideExtraChrome)
+            .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isCapturing)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: message)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.postTakeBanner)
         }
+        .task(id: autoShot) { await shootWhenAligned(autoShot) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("vf.root")
     }
 
-    // MARK: - Shared Stage Geometry
+    // MARK: - Stage Geometry
 
-    private func portraitDrawerAvailableHeight(size: CGSize, safe: EdgeInsets) -> CGFloat {
-        let screenH = size.height + safe.top + safe.bottom
-        let topBarBottom = safe.top + 2 + WT.hitMin
-        // iOS 26/27 portrait `.medium` sheet top sits around ~47% of physical screen height.
-        return max(180, screenH * 0.465 - topBarBottom)
+    /// Space a bar needs from the slot's edge: beside the picture when the black gap has room for it,
+    /// otherwise just inside the picture.
+    private func barPadding(gap: CGFloat) -> CGFloat {
+        gap >= 56 ? gap - 50 : gap + 10
     }
 
-    private func portraitDrawerUpperHeight(size: CGSize, safe: EdgeInsets) -> CGFloat {
-        max(180, portraitDrawerAvailableHeight(size: size, safe: safe) * 0.90)
+    private func pictureGap(slot: CGSize, inner: CGSize, isLandscape: Bool) -> (x: CGFloat, y: CGFloat) {
+        let fitted = ViewfinderGeometry.fittedRect(in: inner, aspect: effectiveAspect(isLandscape: isLandscape))
+        return (max(0, (slot.width - fitted.width) / 2), max(0, (slot.height - fitted.height) / 2))
     }
 
-    private func fittedPreviewInsets(stageSize: CGSize, innerSize: CGSize, isLandscape: Bool) -> (x: CGFloat, y: CGFloat) {
-        let fitted = ViewfinderGeometry.fittedRect(
-            in: innerSize,
-            aspect: effectiveAspect(isLandscape: isLandscape),
-            fill: false
-        )
-        return (
-            x: max(0, (stageSize.width - fitted.width) * 0.5),
-            y: max(0, (stageSize.height - fitted.height) * 0.5)
-        )
+    private func portraitSlotHeight(_ size: CGSize) -> CGFloat {
+        max(200, size.height - Self.dockHeight - Self.dockGap - 4)
     }
 
-    private func landscapeMetrics(size: CGSize, drawerOpen: Bool) -> (inspectorW: CGFloat, shutterW: CGFloat, gap: CGFloat, stageW: CGFloat, stageH: CGFloat) {
-        let inspectorW: CGFloat = drawerOpen ? min(WT.sideInspectorWidth, max(310, size.width * 0.44)) : 0
-        let shutterW: CGFloat = (drawerOpen || store.cameraControlFullscreen) ? 0 : 102
-        let gap: CGFloat = shutterW > 0 ? 10 : 0
-        let stageW = max(180, size.width - inspectorW - shutterW - gap)
-        return (inspectorW, shutterW, gap, stageW, size.height)
+    /// Height of the controls stacked at the bottom of the picture.
+    private func bottomStackHeight(isLandscape: Bool) -> CGFloat {
+        var rows: [CGFloat] = []
+        if showsFalseColorLegend { rows.append(28) }
+        if isCapturing {
+            if store.phase == .scanning || store.vfIsNativeScanActive { rows.append(60) }
+            if store.vfIsLightSessionOpen { rows.append(WT.hitMin) }
+        } else if !isChromeHidden {
+            if quietLine != nil { rows.append(20) }
+            if showsLensZoom { rows.append(WT.hitMin) }
+            if showsScanTypes { rows.append(WT.hitMin) }
+            if showsModeStrip && !isLandscape { rows.append(WT.hitMin) }
+        }
+        return rows.reduce(0, +) + CGFloat(max(0, rows.count - 1)) * Self.stackSpacing
     }
 
     private func cameraStageSpec(
         size: CGSize,
         safe: EdgeInsets,
         isLandscape: Bool,
-        shutterOnLeft: Bool,
-        drawerOpen: Bool
+        shutterOnLeft: Bool
     ) -> CameraStageSpec {
-        let screenSize = CGSize(
+        let screen = CGSize(
             width: size.width + safe.leading + safe.trailing,
             height: size.height + safe.top + safe.bottom
         )
-        let fullBleed = store.survey.active || (isFullBleedMode && !drawerOpen)
-        let canFocus = !store.survey.active && store.mode != .scan && !isDoItAllScan
+        // Keep the live viewfinder full-bleed so the Liquid Glass Controls sheet refracts it.
+        let fullBleed = isFullBleedMode
+        let canFocus = !store.survey.active && store.mode != .scan && !isGuidedStep.scan
+        let bottomStack = bottomStackHeight(isLandscape: isLandscape)
 
         if isLandscape {
-            let m = landscapeMetrics(size: size, drawerOpen: drawerOpen)
+            let column = Self.columnWidth + Self.columnGap
+            let panel = router.isControlsOpen ? WT.sideInspectorWidth + Self.panelMargin * 2 : 14
             if fullBleed {
                 return CameraStageSpec(
-                    frame: CGRect(origin: .zero, size: screenSize),
+                    frame: CGRect(origin: .zero, size: screen),
                     fill: true,
                     cornerRadius: 0,
                     isShrunk: false,
                     allowFocus: canFocus,
                     chromeInsets: EdgeInsets(
-                        top: safe.top + 92,
-                        leading: safe.leading + (shutterOnLeft ? m.shutterW + m.gap : 14),
-                        bottom: safe.bottom + (shouldHideExtraChrome ? 18 : 64),
-                        trailing: safe.trailing + (shutterOnLeft ? 14 : m.shutterW + m.gap)
+                        top: safe.top + 66,
+                        leading: safe.leading + (shutterOnLeft ? column : panel),
+                        bottom: safe.bottom + bottomStack + 20,
+                        trailing: safe.trailing + (shutterOnLeft ? panel : column)
+                    ),
+                    scrim: EdgeInsets(
+                        top: safe.top + 100,
+                        leading: shutterOnLeft ? safe.leading + column + 40 : 0,
+                        bottom: safe.bottom + 100,
+                        trailing: shutterOnLeft ? 0 : safe.trailing + column + 40
                     )
                 )
             }
-            let innerW = max(120, m.stageW - 12)
-            let innerH = max(120, m.stageH - 12)
-            let slotX = safe.leading + (shutterOnLeft && m.shutterW > 0 ? m.shutterW + m.gap : 0)
+            let slot = CGSize(width: max(180, size.width - column), height: size.height)
+            let inner = CGSize(width: max(120, slot.width - 12), height: max(120, slot.height - 12))
+            let gap = pictureGap(slot: slot, inner: inner, isLandscape: true)
+            let bar = barPadding(gap: gap.y)
             return CameraStageSpec(
                 frame: CGRect(
-                    x: slotX + (m.stageW - innerW) * 0.5,
-                    y: safe.top + (m.stageH - innerH) * 0.5,
-                    width: innerW,
-                    height: innerH
+                    x: safe.leading + (shutterOnLeft ? column : 0) + (slot.width - inner.width) / 2,
+                    y: safe.top + (slot.height - inner.height) / 2,
+                    width: inner.width,
+                    height: inner.height
                 ),
                 fill: false,
                 cornerRadius: 18,
-                isShrunk: drawerOpen,
-                allowFocus: canFocus,
-                chromeInsets: nil
-            )
-        } else {
-            let dockHeight = Self.portraitDockHeight
-            let stageBottomGap = Self.portraitStageBottomGap
-            if fullBleed {
-                return CameraStageSpec(
-                    frame: CGRect(origin: .zero, size: screenSize),
-                    fill: true,
-                    cornerRadius: 0,
-                    isShrunk: false,
-                    allowFocus: canFocus,
-                    chromeInsets: EdgeInsets(
-                        top: safe.top + 104,
-                        leading: safe.leading + 14,
-                        bottom: safe.bottom + dockHeight + stageBottomGap + (shouldHideExtraChrome ? 18 : 66),
-                        trailing: safe.trailing + 14
-                    )
-                )
-            }
-            if drawerOpen {
-                let stageW = max(120, size.width - 24)
-                let availableH = portraitDrawerAvailableHeight(size: size, safe: safe)
-                let stageH = portraitDrawerUpperHeight(size: size, safe: safe)
-                let topGap = max(6, (availableH - stageH) * 0.4)
-                return CameraStageSpec(
-                    frame: CGRect(
-                        x: safe.leading + (size.width - stageW) * 0.5,
-                        y: safe.top + 2 + WT.hitMin + topGap,
-                        width: stageW,
-                        height: stageH
-                    ),
-                    fill: false,
-                    cornerRadius: 16,
-                    isShrunk: true,
-                    allowFocus: canFocus,
-                    chromeInsets: nil
-                )
-            }
-            let stageH = max(200, size.height - dockHeight - stageBottomGap - 4)
-            let innerW = max(120, size.width - 12)
-            return CameraStageSpec(
-                frame: CGRect(
-                    x: safe.leading + (size.width - innerW) * 0.5,
-                    y: safe.top,
-                    width: innerW,
-                    height: stageH
-                ),
-                fill: false,
-                cornerRadius: 20,
                 isShrunk: false,
                 allowFocus: canFocus,
-                chromeInsets: nil
+                chromeInsets: EdgeInsets(
+                    top: max(12, bar + WT.hitMin + 12 - gap.y),
+                    leading: shutterOnLeft ? 14 : max(14, panel - gap.x),
+                    bottom: max(12, bar + bottomStack + 10 - gap.y),
+                    trailing: shutterOnLeft ? max(14, panel - gap.x) : 14
+                ),
+                scrim: EdgeInsets(top: 100, leading: 0, bottom: 100, trailing: 0)
             )
+        }
+
+        if fullBleed {
+            return CameraStageSpec(
+                frame: CGRect(origin: .zero, size: screen),
+                fill: true,
+                cornerRadius: 0,
+                isShrunk: false,
+                allowFocus: canFocus,
+                chromeInsets: EdgeInsets(
+                    top: safe.top + 66,
+                    leading: safe.leading + 16,
+                    bottom: safe.bottom + Self.dockHeight + Self.dockGap + bottomStack + 26,
+                    trailing: safe.trailing + 16
+                ),
+                scrim: EdgeInsets(
+                    top: safe.top + 110,
+                    leading: 0,
+                    bottom: safe.bottom + Self.dockHeight + bottomStack + 90,
+                    trailing: 0
+                )
+            )
+        }
+
+
+        let slot = CGSize(width: size.width, height: portraitSlotHeight(size))
+        let inner = CGSize(width: max(120, size.width - 12), height: slot.height)
+        let gap = pictureGap(slot: slot, inner: inner, isLandscape: false)
+        let bar = barPadding(gap: gap.y)
+        return CameraStageSpec(
+            frame: CGRect(
+                x: safe.leading + (size.width - inner.width) / 2,
+                y: safe.top,
+                width: inner.width,
+                height: inner.height
+            ),
+            fill: false,
+            cornerRadius: 20,
+            isShrunk: false,
+            allowFocus: canFocus,
+            chromeInsets: EdgeInsets(
+                top: max(12, bar + WT.hitMin + 12 - gap.y),
+                leading: 12,
+                bottom: max(12, bar + bottomStack + 10 - gap.y),
+                trailing: 12
+            ),
+            scrim: EdgeInsets(top: 110, leading: 0, bottom: bottomStack + 90, trailing: 0)
+        )
+    }
+
+    // MARK: - Portrait
+
+    private func portraitLayout(size: CGSize) -> some View {
+        let slot = CGSize(width: size.width, height: portraitSlotHeight(size))
+        let gap = isFullBleedMode || isAudioStage
+            ? (x: CGFloat(0), y: CGFloat(0))
+            : pictureGap(
+                slot: slot,
+                inner: CGSize(width: max(120, size.width - 12), height: slot.height),
+                isLandscape: false
+            )
+        let bar = barPadding(gap: gap.y)
+        let side = max(16, min(gap.x, 24) + 10)
+
+        return VStack(spacing: 0) {
+            if router.isControlsOpen {
+                // Controls covers the lower half. The picture above it still takes taps to focus.
+                topBar
+                    .padding(.horizontal, side)
+                    .padding(.top, bar)
+                Spacer(minLength: 0)
+            } else {
+                VStack(spacing: 0) {
+                    topBar
+                    messageSlot
+                        .padding(.top, 8)
+                    if showsPrompter && !store.setup.beside {
+                        prompter(isLandscape: false, isLandscapeLeft: false)
+                            .padding(.top, 8)
+                    }
+                    if isAudioStage {
+                        audioStage
+                            .padding(.horizontal, -side)
+                            .padding(.top, 6)
+                    } else {
+                        Spacer(minLength: 8)
+                    }
+                    bottomStack(isLandscape: false)
+                }
+                .padding(.horizontal, side)
+                .padding(.top, bar)
+                .padding(.bottom, bar)
+                .frame(width: slot.width, height: slot.height)
+
+                Spacer(minLength: Self.dockGap)
+
+                if !isChromeHidden {
+                    ShutterDockView(
+                        store: store,
+                        router: router,
+                        isVertical: false,
+                        onToggleRide: toggleRide
+                    )
+                    .frame(height: Self.dockHeight)
+                    .padding(.bottom, 4)
+                }
+            }
         }
     }
 
-    private var audioStageView: some View {
+    // MARK: - Landscape
+
+    private func landscapeLayout(size: CGSize, shutterOnLeft: Bool) -> some View {
+        let slot = CGSize(width: max(180, size.width - Self.columnWidth - Self.columnGap), height: size.height)
+        let gap = isFullBleedMode || isAudioStage
+            ? (x: CGFloat(0), y: CGFloat(0))
+            : pictureGap(
+                slot: slot,
+                inner: CGSize(width: max(120, slot.width - 12), height: max(120, slot.height - 12)),
+                isLandscape: true
+            )
+        let bar = barPadding(gap: gap.y)
+        let side = max(14, min(gap.x, 24) + 12)
+        // Bars slide out from under the panel. The picture itself never moves.
+        let panelSide = router.isControlsOpen ? WT.sideInspectorWidth + Self.panelMargin * 2 : side
+
+        return HStack(spacing: Self.columnGap) {
+            if shutterOnLeft { landscapeColumn }
+
+            VStack(spacing: 0) {
+                topBar
+                messageSlot
+                    .padding(.top, 6)
+                if showsPrompter && !store.setup.beside {
+                    prompter(isLandscape: true, isLandscapeLeft: shutterOnLeft)
+                        .frame(maxWidth: 360)
+                        .frame(maxWidth: .infinity, alignment: shutterOnLeft ? .trailing : .leading)
+                        .padding(.top, 6)
+                }
+                if isAudioStage {
+                    audioStage
+                        .padding(.top, 4)
+                } else {
+                    Spacer(minLength: 6)
+                }
+                bottomStack(isLandscape: true)
+            }
+            .padding(.leading, shutterOnLeft ? side : panelSide)
+            .padding(.trailing, shutterOnLeft ? panelSide : side)
+            .padding(.vertical, bar)
+            .frame(width: slot.width, height: slot.height)
+
+            if !shutterOnLeft { landscapeColumn }
+        }
+        .overlay(alignment: shutterOnLeft ? .trailing : .leading) {
+            if router.isControlsOpen {
+                ProDrawerView(store: store, router: router, isDockedSideInspector: true)
+                    .frame(width: WT.sideInspectorWidth)
+                    .frame(maxHeight: .infinity)
+                    .clipShape(.rect(cornerRadius: 28))
+                    .background(.black.opacity(0.48), in: .rect(cornerRadius: 28))
+                    .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                    .padding(Self.panelMargin)
+                    .transition(reduceMotion ? .opacity : .move(edge: shutterOnLeft ? .trailing : .leading))
+            }
+        }
+    }
+
+    private var landscapeColumn: some View {
+        Group {
+            if isChromeHidden {
+                Color.clear
+            } else {
+                ShutterDockView(
+                    store: store,
+                    router: router,
+                    isVertical: true,
+                    showsModeStrip: showsModeStrip,
+                    onToggleRide: toggleRide
+                )
+            }
+        }
+        .frame(width: Self.columnWidth)
+    }
+
+    // MARK: - Top Bar
+
+    private var topBar: some View {
+        GlassEffectContainer(spacing: 8) {
+            ZStack {
+                HStack(spacing: 8) {
+                    topBarLeading
+                    Spacer(minLength: 0)
+                    topBarTrailing
+                }
+                topBarCenter
+            }
+            .frame(minHeight: WT.hitMin)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    @ViewBuilder
+    private var topBarLeading: some View {
+        if showsFormatPill, !(router.isLandscape && router.isControlsOpen) {
+            FormatPill(store: store) { router.toggleControls() }
+                .glassEffectID("status", in: glass)
+                .allowsHitTesting(store.phase == .idle)
+        } else if let tool = store.toolCapture, isIdleChrome {
+            Text(tool.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .frame(minHeight: WT.hitMin)
+                .glassEffect(WT.chromeGlass, in: .capsule)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("vf.tool_title")
+        }
+    }
+
+    @ViewBuilder
+    private var topBarCenter: some View {
+        if store.phase == .recording {
+            // The format pill's glass turns into the timer. Solid red covers it: recording is a signal.
+            RecordingTimer(store: store)
+                .glassEffect(WT.chromeGlass, in: .capsule)
+                .glassEffectID("status", in: glass)
+        } else if let label = workingLabel {
+            WorkingPill(label: label)
+        }
+    }
+
+    @ViewBuilder
+    private var topBarTrailing: some View {
+        if store.phase == .recording {
+            if !isChromeHidden { meter }
+        } else if store.toolCapture != nil {
+            if isIdleChrome {
+                GlassTextButton(title: "Done", id: "vf.tool_done") { store.backend?.endToolCapture() }
+            }
+        } else if isIdleChrome {
+            if store.permissions.microphone == .denied, showsFormatPill, !router.isControlsOpen { meter }
+            if router.isLandscape || !router.isControlsOpen {
+                if store.setupMode == .companion, showsFormatPill {
+                    GlassCircleButton(symbol: "movieclapper", label: "Slate", id: "vf.slate") {
+                        router.openCover(.slate)
+                    }
+                    .glassEffectID("slate", in: glass)
+                }
+                GlassCircleButton(symbol: "slider.horizontal.3", label: "Controls", id: "vf.pro") {
+                    router.toggleControls()
+                }
+                .glassEffectID("controls", in: glass)
+                GlassCircleButton(
+                    symbol: "ellipsis",
+                    label: "Tools and Settings",
+                    id: "vf.tools",
+                    badge: store.offload.isRunning ? WT.ok : nil
+                ) {
+                    router.openSheet(.tools)
+                }
+                .glassEffectID("tools", in: glass)
+            }
+        }
+    }
+
+    private var meter: some View {
+        CompactAudioMeterButton(
+            meterHub: store.meterHub,
+            fallback: store.audioSummary,
+            micDenied: store.permissions.microphone == .denied
+        ) {
+            if store.phase.isActivelyRecording {
+                store.backend?.resetClipHold()
+            } else {
+                router.openSheet(.audio)
+            }
+        }
+    }
+
+    private var workingLabel: String? {
+        guard case .processing = store.phase else {
+            if case .saving = store.phase { return "Saving" }
+            return nil
+        }
+        return store.vfIsLightProbe ? "Building the light map" : "Finishing up"
+    }
+
+    // MARK: - Message Slot
+
+    /// One line at a time: errors, then news about what just happened, then warnings, then hints.
+    private var message: ViewfinderMessage? {
+        if let error = store.sessionError, !error.isEmpty {
+            return ViewfinderMessage(
+                id: "session",
+                text: error,
+                tone: .error,
+                actionLabel: "Retry",
+                actionID: "retry_session"
+            )
+        }
+        if let error = captureError {
+            return ViewfinderMessage(id: "capture", text: error, tone: .error)
+        }
+        // RootView shows toasts over sheets, so this one waits its turn.
+        if let toast = store.statusToast, !toast.isEmpty, router.activeSheet == nil, router.activeCover == nil {
+            return ViewfinderMessage(id: "toast_\(toast)", text: toast, isTemporary: true)
+        }
+        if let warning { return warning }
+        guard !isChromeHidden else { return nil }
+        if case .between(let prompt) = store.phase, !prompt.isEmpty {
+            return ViewfinderMessage(id: "between", text: prompt)
+        }
+        if let hint = store.coachHint, !router.isControlsOpen, store.appendTarget == nil {
+            return ViewfinderMessage(
+                id: "hint_\(hint.id)",
+                text: hint.text,
+                tone: hint.tone == .warn || hint.tone == .alert ? .warning : .plain,
+                actionLabel: hint.actionLabel,
+                actionID: hint.actionID
+            )
+        }
+        return nil
+    }
+
+    private var captureError: String? {
+        guard store.mode == .scan else { return nil }
+        let error = switch store.scanSubmode {
+        case .room: store.roomPlan.errorMessage
+        case .object: store.objectCapture.errorMessage
+        case .lidar, .face: String?.none
+        }
+        return error?.isEmpty == false ? error : nil
+    }
+
+    private var warning: ViewfinderMessage? {
+        let telemetry = store.telemetry
+        if telemetry.thermalLevel >= 3 {
+            return ViewfinderMessage(id: "hot", text: "iPhone is too hot. Recording may stop.", tone: .warning)
+        }
+        if store.phase == .recording, telemetry.liveMainDrops > 0 {
+            let count = telemetry.liveMainDrops
+            return ViewfinderMessage(
+                id: "drops",
+                text: count == 1 ? "1 frame was dropped" : "\(count) frames were dropped",
+                tone: .warning
+            )
+        }
+        if telemetry.exposureShifted, store.setup.light.warnOnShift {
+            return ViewfinderMessage(id: "exposure", text: "Exposure changed while locked", tone: .warning)
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var messageSlot: some View {
+        VStack(spacing: 8) {
+            if store.mode == .doItAll, isIdleChrome {
+                GuidedStepsView(
+                    state: store.doItAll,
+                    onSkip: { store.backend?.advanceDoItAll(skip: true) },
+                    onFinish: { store.backend?.finishDoItAll() }
+                )
+            }
+            if let message {
+                MessagePill(message: message, onAction: handleMessageAction) {
+                    if store.statusToast == message.text { store.statusToast = nil }
+                }
+            } else if let target = store.appendTarget, isIdleChrome {
+                AppendTargetChip(title: target.displayTitle(for: store.setupMode)) {
+                    store.appendTarget = nil
+                }
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+    }
+
+    // MARK: - Bottom Stack
+
+    /// The plain sentence for the current mode, when nothing is running.
+    private var quietLine: String? {
+        guard isIdleChrome else { return nil }
+        if store.mode == .scan { return store.scanSubmode.viewfinderLine }
+        guard store.mode == .hdri else { return nil }
+        let progress = store.hdriProgress
+        switch store.hdriSubmode {
+        case .probe:
+            return progress.alignedToTarget ? "Press the shutter to start" : "Aim at the dot to start"
+        case .cleanPlate:
+            return progress.cleanPlateCount > 0
+                ? "Clear the frame and hold steady · \(progress.cleanPlateCount) saved"
+                : "Clear the frame and hold steady"
+        case .chart:
+            return progress.chartCount > 0
+                ? "Line up the chart or balls · \(progress.chartCount) saved"
+                : "Line up the chart or balls"
+        }
+    }
+
+    @ViewBuilder
+    private func bottomStack(isLandscape: Bool) -> some View {
+        VStack(spacing: Self.stackSpacing) {
+            ScanProgressCard(store: store)
+
+            if store.vfIsLightSessionOpen, !store.hdriProgress.isStitching {
+                LightProgressPill(progress: store.hdriProgress, isShooting: store.phase != .idle)
+            }
+
+            if let banner = store.postTakeBanner, isIdleChrome {
+                PostTakeToast(
+                    banner: banner,
+                    title: banner.recording.displayTitle(for: store.setupMode),
+                    onView: {
+                        store.postTakeBanner = nil
+                        router.openInspector(banner.recording)
+                    },
+                    onAddScan: {
+                        store.postTakeBanner = nil
+                        store.backend?.startPostTakeScan(for: banner.recording)
+                    },
+                    onDismiss: {
+                        if store.postTakeBanner?.id == banner.id { store.postTakeBanner = nil }
+                    }
+                )
+            }
+
+            if showsFalseColorLegend {
+                FalseColorLegendView()
+            }
+
+            if showsPrompter && store.setup.beside {
+                prompter(isLandscape: isLandscape, isLandscapeLeft: false)
+            }
+
+            if let quietLine {
+                QuietLine(text: quietLine)
+            }
+
+            if showsLensZoom || showsScanTypes || (showsModeStrip && !isLandscape) {
+                bottomPills(isLandscape: isLandscape)
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    private func bottomPills(isLandscape: Bool) -> some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: Self.stackSpacing) {
+                if showsLensZoom {
+                    LensSwitcherPill(gear: store.gear, activeLens: store.setup.back.lens) {
+                        store.backend?.selectBackLens($0)
+                    }
+                }
+                if showsScanTypes {
+                    GlassSegmentedPill(
+                        items: store.scanChoices,
+                        selected: store.scanSubmode,
+                        label: \.viewfinderLabel,
+                        idPrefix: "vf.scan_sub",
+                        accessibilityName: "Scan type"
+                    ) { store.backend?.selectScanSubmode($0) }
+                }
+                if showsModeStrip && !isLandscape {
+                    ModeStripView(selected: store.viewfinderMode) {
+                        store.backend?.selectViewfinderMode($0)
+                    }
+                }
+            }
+        }
+    }
+
+    private func prompter(isLandscape: Bool, isLandscapeLeft: Bool) -> some View {
+        PrompterOverlay(
+            store: store,
+            isOtherCameraMode: store.setup.beside,
+            isLandscape: isLandscape,
+            isLandscapeLeft: isLandscapeLeft,
+            onEdit: { router.openSheet(.prompter) }
+        )
+    }
+
+    private var audioStage: some View {
         AudioModeStageView(
             store: store,
             router: router,
             attachTarget: store.appendTarget,
             isEmbeddedInSheet: false,
-            submodeOverride: isDoItAllRoomTone ? .roomTone : nil
+            submodeOverride: store.mode == .doItAll ? .roomTone : nil
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Light: Automatic Shots
+
+    private struct AutoShot: Equatable {
+        var isReady: Bool
+        var target: Int?
+        var count: Int
+    }
+
+    /// Ready once the person has taken the first shot and the next target is lined up.
+    private var autoShot: AutoShot {
+        let progress = store.hdriProgress
+        let count = progress.capturedCount
+        let isOpen = store.vfIsLightProbe && count > 0 && count < progress.sectors.count
+        return AutoShot(
+            isReady: isOpen && progress.alignedToTarget && !progress.isStitching && store.phase == .idle
+                && !isOverlayPaused && !router.isControlsOpen && !store.survey.active,
+            target: isOpen ? progress.nearestSectorID : nil,
+            count: store.vfIsLightProbe ? count : 0
         )
     }
 
-    // MARK: - Portrait Layout
-
-    @ViewBuilder
-    private func portraitLayout(size: CGSize, safe: EdgeInsets, drawerOpen: Bool) -> some View {
-        let dockHeight = Self.portraitDockHeight
-        let stageBottomGap = Self.portraitStageBottomGap
-        let drawerUpperHeight = portraitDrawerUpperHeight(size: size, safe: safe)
-
-        ZStack {
-            if store.survey.active {
-                SurveyOverlayView(store: store) {
-                    store.backend?.setSurveyActive(false)
-                }
-                .transition(.opacity)
-            } else {
-                VStack(spacing: 0) {
-                    if drawerOpen {
-                        // Compact top bar + shrunk live preview strictly above the .medium ProDrawer sheet.
-                        // NO invisible full-screen dismiss overlay so tap-to-focus keeps working!
-                        topBar(isLandscape: false, compact: true)
-                            .frame(height: WT.hitMin)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 2)
-
-                        if isAudioStage {
-                            audioStageView
-                                .frame(height: drawerUpperHeight)
-                                .clipped()
-                        }
-
-                        Spacer(minLength: 0)
-                    } else if isAudioStage {
-                        topBar(isLandscape: false, compact: false)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 2)
-
-                        belowTopBarStack(isLandscape: false)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 6)
-
-                        audioStageView
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.top, 6)
-
-                        if !shouldHideExtraChrome {
-                            ModeStripView(selected: store.mode, isDisabled: isRecordingOrBusy) { m in
-                                store.backend?.selectMode(m)
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.top, 6)
-                            .padding(.bottom, 10)
-                        }
-
-                        ShutterDockView(
-                            store: store,
-                            router: router,
-                            isVertical: false,
-                            onOpenLibrary: { router.openLibrary() },
-                            onToggleRide: toggleRide
-                        )
-                        .frame(height: dockHeight)
-                        .padding(.bottom, 4)
-                    } else {
-                        // Dedicated stage slot strictly above the 74 pt ShutterDockView (zero border overlap!)
-                        let stageH = max(200, size.height - dockHeight - stageBottomGap - 4)
-                        let stageW = size.width
-                        let previewInsets = isFullBleedMode
-                            ? (x: CGFloat(0), y: CGFloat(0))
-                            : fittedPreviewInsets(
-                                stageSize: CGSize(width: stageW, height: stageH),
-                                innerSize: CGSize(width: max(120, stageW - 12), height: stageH),
-                                isLandscape: false
-                            )
-                        let chromeHPad: CGFloat = isFullBleedMode ? 18 : max(18, min(previewInsets.x, 24) + 10)
-                        let chromeTopPad: CGFloat = isFullBleedMode ? 8 : min(previewInsets.y, 24) + 10
-                        let chromeBottomPad: CGFloat = isFullBleedMode ? 12 : min(previewInsets.y, 24) + 12
-
-                        ZStack {
-                            // Floating viewfinder chrome layered cleanly inside the stage slot
-                            VStack(spacing: 0) {
-                                topBar(isLandscape: false, compact: false)
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, chromeTopPad)
-
-                                belowTopBarStack(isLandscape: false)
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, 8)
-
-                                if showPrompterOverlay && !store.setup.beside {
-                                    PrompterOverlay(
-                                        store: store,
-                                        isOtherCameraMode: false,
-                                        isLandscape: false,
-                                        isLandscapeLeft: false,
-                                        onEdit: { router.openSheet(.prompter) }
-                                    )
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, 8)
-                                }
-
-                                Spacer(minLength: 8)
-
-                                // Floating mode-specific bottom HUDs, post-take card, false-color legend, lens pill & mode strip
-                                VStack(spacing: 10) {
-                                    modeBottomHUD
-
-                                    if let banner = store.postTakeBanner, !isRecordingOrBusy {
-                                        PostTakeCard(
-                                            banner: banner,
-                                            onInspect: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                router.openInspector(rec)
-                                            },
-                                            onScanRoom: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                store.backend?.startPostTakeScan(for: rec)
-                                            },
-                                            onRoomTone: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                store.backend?.startAppendCapture(into: rec, mode: .audio, submode: AudioSubmode.roomTone.rawValue)
-                                            },
-                                            onDismiss: {
-                                                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                                                    store.postTakeBanner = nil
-                                                }
-                                            }
-                                        )
-                                        .transition(.opacity)
-                                    }
-
-                                    if showsFalseColorLegend {
-                                        FalseColorLegendView()
-                                    }
-
-                                    if showPrompterOverlay && store.setup.beside {
-                                        PrompterOverlay(
-                                            store: store,
-                                            isOtherCameraMode: true,
-                                            isLandscape: false,
-                                            isLandscapeLeft: false,
-                                            onEdit: { router.openSheet(.prompter) }
-                                        )
-                                    }
-
-                                    if showLensSwitcher {
-                                        LensSwitcherPill(
-                                            gear: store.gear,
-                                            activeLens: store.setup.back.lens
-                                        ) { lens in
-                                            store.backend?.selectBackLens(lens)
-                                        }
-                                    }
-
-                                    if !shouldHideExtraChrome {
-                                        ModeStripView(selected: store.mode, isDisabled: isRecordingOrBusy) { m in
-                                            store.backend?.selectMode(m)
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, chromeHPad)
-                                .padding(.bottom, chromeBottomPad)
-                            }
-                        }
-                        .frame(width: stageW, height: stageH)
-
-                        Spacer(minLength: stageBottomGap)
-
-                        // Bottom OLED-black shutter dock — strictly separated from the rounded preview border
-                        if !store.cameraControlFullscreen {
-                            ShutterDockView(
-                                store: store,
-                                router: router,
-                                isVertical: false,
-                                onOpenLibrary: { router.openLibrary() },
-                                onToggleRide: toggleRide
-                            )
-                            .frame(height: dockHeight)
-                            .padding(.bottom, 4)
-                        }
-                    }
-                }
-            }
-        }
+    private func shootWhenAligned(_ shot: AutoShot) async {
+        if shot.count == 0 { lastAutoShotCount = -1 }
+        guard shot.isReady, shot.count != lastAutoShotCount else { return }
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled, autoShot == shot else { return }
+        lastAutoShotCount = shot.count
+        WT.hapticMedium()
+        store.backend?.captureHDRISector()
     }
 
-    // MARK: - Landscape Layout (both landscapeRight & landscapeLeft)
+    // MARK: - Camera Stage
 
-    @ViewBuilder
-    private func landscapeLayout(size: CGSize, safe: EdgeInsets, shutterOnLeft: Bool, drawerOpen: Bool) -> some View {
-        let m = landscapeMetrics(size: size, drawerOpen: drawerOpen)
-        let inspectorW = m.inspectorW
-        let shutterW = m.shutterW
-        let gap = m.gap
-        let stageW = m.stageW
-        let stageH = m.stageH
-
-        ZStack {
-            if store.survey.active {
-                SurveyOverlayView(store: store) {
-                    store.backend?.setSurveyActive(false)
-                }
-                .transition(.opacity)
-            } else {
-                HStack(spacing: 0) {
-                    if shutterOnLeft && shutterW > 0 {
-                        ShutterDockView(
-                            store: store,
-                            router: router,
-                            isVertical: true,
-                            onOpenLibrary: { router.openLibrary() },
-                            onToggleRide: toggleRide
-                        )
-                        .frame(width: shutterW)
-                        Spacer().frame(width: gap)
-                    }
-
-                    // Main stage (strictly separated from the shutter column and side inspector)
-                    ZStack {
-                        if isAudioStage {
-                            VStack(spacing: 4) {
-                                topBar(isLandscape: true, compact: drawerOpen)
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, 4)
-                                belowTopBarStack(isLandscape: true)
-                                    .padding(.horizontal, 12)
-                                audioStageView
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                if !shouldHideExtraChrome && !drawerOpen {
-                                    ModeStripView(selected: store.mode, isDisabled: isRecordingOrBusy, isLandscape: true) { m in
-                                        store.backend?.selectMode(m)
-                                    }
-                                    .padding(.bottom, 6)
-                                }
-                            }
-                        } else {
-                            let usePreviewInset = !isFullBleedMode && !drawerOpen
-                            let previewInsets = usePreviewInset
-                                ? fittedPreviewInsets(
-                                    stageSize: CGSize(width: stageW, height: stageH),
-                                    innerSize: CGSize(width: max(120, stageW - 12), height: max(120, stageH - 12)),
-                                    isLandscape: true
-                                )
-                                : (x: CGFloat(0), y: CGFloat(0))
-                            let chromeHPad: CGFloat = usePreviewInset ? max(18, min(previewInsets.x, 24) + 12) : 14
-                            let chromeTopPad: CGFloat = usePreviewInset ? min(previewInsets.y, 28) + 10 : 10
-                            let chromeBottomPad: CGFloat = usePreviewInset ? min(previewInsets.y, 28) + 10 : 10
-
-                            VStack(spacing: 0) {
-                                topBar(isLandscape: true, compact: drawerOpen)
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, chromeTopPad)
-
-                                belowTopBarStack(isLandscape: true)
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, 6)
-
-                                if showPrompterOverlay && !store.setup.beside && !drawerOpen {
-                                    HStack {
-                                        if shutterOnLeft { Spacer(minLength: 0) }
-                                        PrompterOverlay(
-                                            store: store,
-                                            isOtherCameraMode: false,
-                                            isLandscape: true,
-                                            isLandscapeLeft: shutterOnLeft,
-                                            onEdit: { router.openSheet(.prompter) }
-                                        )
-                                        .frame(maxWidth: min(360, stageW * 0.56))
-                                        if !shutterOnLeft { Spacer(minLength: 0) }
-                                    }
-                                    .padding(.horizontal, chromeHPad)
-                                    .padding(.top, 6)
-                                }
-
-                                Spacer(minLength: 6)
-
-                                VStack(spacing: 8) {
-                                    if !drawerOpen {
-                                        modeBottomHUD
-                                    }
-
-                                    if let banner = store.postTakeBanner, !isRecordingOrBusy, !drawerOpen {
-                                        PostTakeCard(
-                                            banner: banner,
-                                            onInspect: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                router.openInspector(rec)
-                                            },
-                                            onScanRoom: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                store.backend?.startPostTakeScan(for: rec)
-                                            },
-                                            onRoomTone: {
-                                                let rec = banner.recording
-                                                store.postTakeBanner = nil
-                                                store.backend?.startAppendCapture(into: rec, mode: .audio, submode: AudioSubmode.roomTone.rawValue)
-                                            },
-                                            onDismiss: {
-                                                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                                                    store.postTakeBanner = nil
-                                                }
-                                            }
-                                        )
-                                    }
-
-                                    if showsFalseColorLegend {
-                                        FalseColorLegendView()
-                                    }
-
-                                    if showPrompterOverlay && store.setup.beside && !drawerOpen {
-                                        PrompterOverlay(
-                                            store: store,
-                                            isOtherCameraMode: true,
-                                            isLandscape: true,
-                                            isLandscapeLeft: shutterOnLeft,
-                                            onEdit: { router.openSheet(.prompter) }
-                                        )
-                                    }
-
-                                    if !drawerOpen {
-                                        HStack(spacing: 10) {
-                                            if showLensSwitcher {
-                                                LensSwitcherPill(
-                                                    gear: store.gear,
-                                                    activeLens: store.setup.back.lens
-                                                ) { lens in
-                                                    store.backend?.selectBackLens(lens)
-                                                }
-                                                .fixedSize(horizontal: true, vertical: false)
-                                            }
-                                            if !shouldHideExtraChrome {
-                                                ModeStripView(selected: store.mode, isDisabled: isRecordingOrBusy, isLandscape: true) { m in
-                                                    store.backend?.selectMode(m)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, chromeHPad)
-                                .padding(.bottom, chromeBottomPad)
-                            }
-                        }
-                    }
-                    .frame(width: stageW, height: stageH)
-
-                    if !shutterOnLeft && shutterW > 0 {
-                        Spacer().frame(width: gap)
-                        ShutterDockView(
-                            store: store,
-                            router: router,
-                            isVertical: true,
-                            onOpenLibrary: { router.openLibrary() },
-                            onToggleRide: toggleRide
-                        )
-                        .frame(width: shutterW)
-                    }
-
-                    // Docked trailing Pro Controls side inspector in landscape (keeps live shot visible!)
-                    if drawerOpen {
-                        HStack(spacing: 0) {
-                            Rectangle()
-                                .fill(WT.hairline)
-                                .frame(width: WT.hairlineWidth)
-                            ProDrawerView(store: store, router: router, isDockedSideInspector: true)
-                                .frame(width: inspectorW - WT.hairlineWidth)
-                        }
-                        .background(WT.sheet.ignoresSafeArea(edges: [.top, .bottom, .trailing]))
-                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Shared Single Top Bar HStack (CoachHint sits strictly BELOW)
-
-    private func topBar(isLandscape: Bool, compact: Bool) -> some View {
-        let isBusyPhase = store.phase != .idle
-        let hideTopBarActions = shouldHideExtraChrome || (!isLandscape && isBusyPhase)
-        let showCriticalStatus = store.telemetry.thermalLevel >= 2 || store.telemetry.exposureShifted || store.permissions.microphone == .denied
-        let showMeter = (store.setup.sound.meter || store.permissions.microphone == .denied) && !isAudioStage && !compact
-        let showTools = !hideTopBarActions && !compact
-        let showPro = !hideTopBarActions && !router.isProDrawerOpen
-
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if !store.cameraControlFullscreen {
-                    if isBusyPhase {
-                        // Quiet inline warning/status only when critical while active/waiting (avoids crowding portrait tally)
-                        if showCriticalStatus {
-                            StatusPillButton(store: store) {}
-                                .disabled(true)
-                        } else if isLandscape {
-                            StatusPillButton(store: store) {}
-                                .disabled(true)
-                                .opacity(0.8)
-                        } else {
-                            Color.clear.frame(width: 44, height: 44)
-                        }
-                    } else {
-                        StatusPillButton(store: store) {
-                            router.togglePro(.camera)
-                        }
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                // Centered tally when recording/busy (or live TC when showTimecode enabled and not compact)
-                if isBusyPhase || (store.setup.screen.showTimecode && isLandscape && !compact) {
-                    RecordingTallyPill(store: store)
-                }
-
-                Spacer(minLength: 4)
-
-                if !store.cameraControlFullscreen {
-                    HStack(spacing: 6) {
-                        if showMeter {
-                            CompactAudioMeterButton(
-                                meterHub: store.meterHub,
-                                fallback: store.audioSummary,
-                                micDenied: store.permissions.microphone == .denied
-                            ) {
-                                if !store.phase.isActivelyRecording {
-                                    router.openSheet(.audio)
-                                } else {
-                                    store.backend?.resetClipHold()
-                                }
-                            }
-                        }
-
-                        if showTools {
-                            GlassIconButton(
-                                symbol: "square.grid.2x2",
-                                label: "Tools",
-                                id: "vf.tools",
-                                size: 40,
-                                iconSize: 16,
-                                badgeColor: store.offload.isRunning ? WT.ok : nil
-                            ) {
-                                router.openSheet(.tools)
-                            }
-                        }
-
-                        if showPro {
-                            GlassIconButton(
-                                symbol: "slider.horizontal.3",
-                                label: "Pro controls",
-                                id: "vf.pro",
-                                size: 40,
-                                iconSize: 16,
-                                badgeColor: store.vfCurrentClash != nil ? WT.warn : nil
-                            ) {
-                                router.togglePro()
-                            }
-                        }
-
-                        if !isLandscape && isBusyPhase && !showCriticalStatus && !showMeter && !showTools && !showPro {
-                            Color.clear.frame(width: 44, height: 44)
-                        }
-                    }
-                }
-            }
-            .frame(minHeight: WT.hitMin)
-        }
-    }
-
-    // MARK: - Below Top Bar Stack (never collides with top bar buttons!)
-
-    @ViewBuilder
-    private func belowTopBarStack(isLandscape: Bool) -> some View {
-        VStack(spacing: 6) {
-            if !shouldHideExtraChrome {
-                Group {
-                    switch store.mode {
-                    case .scan:
-                        SubmodeStripView(
-                            items: ScanSubmode.allCases,
-                            selected: store.scanSubmode,
-                            label: \.label,
-                            idPrefix: "vf.scan_sub"
-                        ) { store.backend?.selectScanSubmode($0) }
-                    case .hdri:
-                        SubmodeStripView(
-                            items: HDRISubmode.allCases,
-                            selected: store.hdriSubmode,
-                            label: \.label,
-                            idPrefix: "vf.hdri_sub"
-                        ) { store.backend?.selectHDRISubmode($0) }
-                    case .audio:
-                        SubmodeStripView(
-                            items: AudioSubmode.allCases,
-                            selected: store.audioSubmode,
-                            label: \.label,
-                            idPrefix: "vf.audio_sub"
-                        ) { store.backend?.selectAudioSubmode($0) }
-                    default:
-                        EmptyView()
-                    }
-                }
-                .disabled(isRecordingOrBusy)
-                .opacity(isRecordingOrBusy ? 0.5 : 1.0)
-            }
-
-            if store.mode == .doItAll && !store.cameraControlFullscreen {
-                DoItAllStepperBar(
-                    state: store.doItAll,
-                    isRecording: isRecordingOrBusy,
-                    onStart: { store.backend?.startDoItAll() },
-                    onSkip: { store.backend?.advanceDoItAll(skip: true) },
-                    onFinish: { store.backend?.finishDoItAll() }
-                )
-            }
-
-            if let target = store.appendTarget, !store.phase.isActivelyRecording {
-                AppendTargetChip(bundle: target) {
-                    store.appendTarget = nil
-                }
-            }
-
-            if let err = store.sessionError, !err.isEmpty {
-                CoachHintPill(
-                    hint: CoachHint(
-                        id: "session_err",
-                        text: err,
-                        tone: .alert,
-                        actionLabel: "Retry",
-                        actionID: "retry_session"
-                    )
-                ) { actionID in
-                    handleCoachAction(actionID)
-                }
-            } else if case .between(let prompt) = store.phase, !prompt.isEmpty {
-                CoachHintPill(hint: CoachHint(id: "between", text: prompt, tone: .neutral))
-            } else if store.telemetry.exposureShifted && store.setup.light.warnOnShift {
-                CoachHintPill(hint: CoachHint(id: "exp_shift", text: "Exposure shifted while locked", tone: .warn))
-            } else if let hint = store.coachHint, !store.cameraControlFullscreen, !router.isProDrawerOpen {
-                CoachHintPill(hint: hint) { actionID in
-                    handleCoachAction(actionID)
-                }
-            }
-        }
-    }
-
-    // MARK: - Mode-Specific Bottom HUDs
-
-    @ViewBuilder
-    private var modeBottomHUD: some View {
-        if store.mode == .scan {
-            switch store.scanSubmode {
-            case .object:
-                ObjectCaptureHUD(store: store)
-            case .room:
-                RoomPlanHUD(store: store)
-            case .lidar, .face:
-                EmptyView() // Rendered directly inside cameraStage via ScanCoverageOverlay
-            }
-        }
-    }
-
-    // MARK: - Camera Stage (Exact Aspect-Fit + Overlays + Focus + PiP + Scopes)
-
-    private func cameraStage(
-        containerSize: CGSize,
-        isLandscape: Bool,
-        fill: Bool,
-        cornerRadius: CGFloat,
-        isShrunk: Bool,
-        allowFocus: Bool,
-        chromeInsets: EdgeInsets? = nil
-    ) -> some View {
-        let ovInsets = chromeInsets ?? EdgeInsets(
-            top: isLandscape ? 64 : 66,
-            leading: 12,
-            bottom: isLandscape ? 64 : (showLensSwitcher ? 114 : 68),
-            trailing: 12
-        )
-        // Clear the 28 pt FalseColorLegendView plus its 8–10 pt stack spacing.
-        let scopeBottomInset = ovInsets.bottom + (showsFalseColorLegend ? 38 : 0)
+    private func cameraStage(_ spec: CameraStageSpec, isLandscape: Bool) -> some View {
+        let container = spec.frame.size
+        let insets = spec.chromeInsets
         let aspect = effectiveAspect(isLandscape: isLandscape)
-        let fitted = fill
-            ? CGRect(origin: .zero, size: containerSize)
-            : ViewfinderGeometry.fittedRect(in: containerSize, aspect: aspect, fill: false)
-        let imageRect = fill
-            ? ViewfinderGeometry.fittedRect(in: containerSize, aspect: aspect, fill: true)
+        let fitted = spec.fill
+            ? CGRect(origin: .zero, size: container)
+            : ViewfinderGeometry.fittedRect(in: container, aspect: aspect, fill: false)
+        let imageRect = spec.fill
+            ? ViewfinderGeometry.fittedRect(in: container, aspect: aspect, fill: true)
             : CGRect(origin: .zero, size: fitted.size)
-        let isObjectCaptureHost = !store.survey.active && store.mode == .scan && store.scanSubmode == .object && store.objectCaptureSession != nil
-        let isRoomPlanHost = !store.survey.active && store.mode == .scan && store.scanSubmode == .room && store.roomCaptureView != nil
-        let modeSwipeEnabled = !isShrunk && !store.survey.active && !isRecordingOrBusy && !router.isProDrawerOpen && !isObjectCaptureHost && !isRoomPlanHost
+        let isNativeScanHost = !store.survey.active && store.mode == .scan
+            && ((store.scanSubmode == .object && store.objectCaptureSession != nil)
+                || (store.scanSubmode == .room && store.roomCaptureView != nil))
+        let canSwipeModes = showsModeStrip && !store.survey.active && !router.isControlsOpen && !isNativeScanHost
         let swapPhonePiP = isPhonePiPFeedSwapped
         var cfg = ViewfinderRenderConfig.from(
             store: store,
             isSecondary: swapPhonePiP,
-            contentMode: fill ? .fill : .fit,
+            contentMode: spec.fill ? .fill : .fit,
             reduceMotion: reduceMotion,
             isPaused: isPreviewPaused
         )
@@ -1080,7 +884,7 @@ struct MainViewfinderView: View {
             cfg.peaking = sc.sharp
             cfg.scope = sc.scope
         }
-        let scopeActive = showsCinemaOverlays && !isShrunk && !isOverlayPaused && cfg.scope != .off
+        let scopeActive = showsCinemaOverlays && !spec.isShrunk && !isOverlayPaused && cfg.scope != .off
         if !scopeActive {
             cfg.scope = .off
         }
@@ -1088,57 +892,27 @@ struct MainViewfinderView: View {
         let transitioning = isPreviewTransitioning
 
         return ZStack {
-            // Active camera surface sized to the exact fitted rect so overlays & tap-to-focus align 1:1
+            // Sized to the picture itself, so overlays and tap to focus line up with it exactly.
             ZStack {
-                // Bare preview + focus surface: mode-swipe lives here ONLY so it never hijacks
-                // drags on PiP, ScopeOverlayView, PostTakeCard, PrompterOverlay, ModeStripView, or Audio sliders.
+                // The mode swipe lives here only, so it never steals drags from the inset, the scope or the toast.
                 ZStack {
                     activePreviewSurface(config: cfg, enableScope: scopeActive)
+                        .overlay { Color.black.opacity(transitioning ? 0.24 : 0) }
 
-                    // Apple-Camera-style soft blur over the held last frame during mode/camera switches.
-                    // Never blocks gestures or mode-strip taps; spinner only appears after 350 ms.
-                    if transitioning {
-                        ZStack {
-                            Rectangle()
-                                .fill(.ultraThinMaterial)
-                                .environment(\.colorScheme, .dark)
-                            Color.black.opacity(0.26)
-                            if showFrameStallRetry {
-                                VStack(spacing: 10) {
-                                    Text("Waiting for camera preview…")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(WT.inkSecondary)
-                                    Button {
-                                        showFrameStallRetry = false
-                                        transitionRetryNonce &+= 1
-                                        store.backend?.retrySession()
-                                    } label: {
-                                        Text("Retry")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(WT.base)
-                                            .padding(.horizontal, 16)
-                                            .frame(minHeight: 34)
-                                            .background(WT.ink, in: .capsule)
-                                            .frame(minHeight: WT.hitMin)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(WitnessPressStyle())
-                                    .accessibilityIdentifier("vf.session_retry")
-                                }
-                                .transition(.opacity)
-                            } else if showTransitionSpinner {
-                                ProgressView()
-                                    .controlSize(.regular)
-                                    .tint(WT.ink.opacity(0.88))
-                                    .transition(.opacity)
-                            }
-                        }
-                        .allowsHitTesting(showFrameStallRetry)
-                        .transition(.opacity)
+                    if isCleanPlate && !store.survey.active && !transitioning {
+                        LastTakeOnionSkin(store: store)
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .position(x: imageRect.midX, y: imageRect.midY)
                     }
 
-                    // Frame guides, safe areas, rule-of-thirds, crosshair (mapped to exact imageRect, including aspect-fill!)
-                    if showsCinemaOverlays && (store.mode == .take || store.mode == .dual || store.mode == .doItAll) {
+                    edgeScrims(spec.scrim)
+
+                    if transitioning {
+                        waitingForPicture
+                            .transition(.opacity)
+                    }
+
+                    if showsCinemaOverlays && store.vfIsFilmMode {
                         let sc = store.setup.screen
                         if sc.frame != .none || sc.safeAreas || sc.grid || sc.crosshair {
                             FrameGuideOverlay(
@@ -1150,12 +924,10 @@ struct MainViewfinderView: View {
                             )
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
-                            .allowsHitTesting(false)
                         }
                     }
 
-                    // Horizon level
-                    if store.setup.screen.level && !isShrunk && !store.survey.active {
+                    if store.setup.screen.level && !spec.isShrunk && !store.survey.active {
                         HorizonLevelOverlay(
                             meterHub: store.meterHub,
                             fallbackPitch: store.telemetry.pitchDeg,
@@ -1163,33 +935,10 @@ struct MainViewfinderView: View {
                             isPaused: isOverlayPaused,
                             suppressHaptics: store.phase.isActivelyRecording
                         )
-                        .allowsHitTesting(false)
                     }
 
-                    // Tap-to-focus, long-press AE/AF lock, vertical EV bias slider (mapped through exact imageRect!)
-                    if allowFocus && !isUsingNativeARHost && store.phase != .scanning && !showFrameStallRetry {
-                        let visibleFocus = store.focusPoint.flatMap {
-                            Self.mapImagePointToVisible($0, imageRect: imageRect, visibleSize: fitted.size)
-                        }
-                        FocusReticleOverlay(
-                            normalizedPoint: visibleFocus,
-                            isLocked: store.focusLocked || (store.reading.aeLocked && store.reading.afLocked),
-                            evBias: store.setup.light.evBias,
-                            onTap: { pt in
-                                if let mapped = Self.mapVisiblePointToImage(pt, imageRect: imageRect, visibleSize: fitted.size) {
-                                    store.focusLocked = false
-                                    store.backend?.tapToFocus(normalizedPoint: mapped, lock: false)
-                                }
-                            },
-                            onLongPress: { pt in
-                                if let mapped = Self.mapVisiblePointToImage(pt, imageRect: imageRect, visibleSize: fitted.size) {
-                                    store.backend?.tapToFocus(normalizedPoint: mapped, lock: true)
-                                }
-                            },
-                            onEVChange: { ev in
-                                store.backend?.setEVBias(ev)
-                            }
-                        )
+                    if spec.allowFocus && !isUsingNativeARHost && store.phase != .scanning && !showFrameStallRetry {
+                        focusOverlay(imageRect: imageRect, visibleSize: fitted.size)
                     }
                 }
                 .frame(width: fitted.width, height: fitted.height)
@@ -1197,131 +946,165 @@ struct MainViewfinderView: View {
                 .animation(WT.motion(.easeOut(duration: 0.14), reduce: reduceMotion), value: transitioning)
                 .animation(WT.motion(.easeOut(duration: 0.16), reduce: reduceMotion), value: showTransitionSpinner)
                 .task(id: "\(transitioning)-\(transitionRetryNonce)") {
-                    if !transitioning {
-                        showTransitionSpinner = false
-                        showFrameStallRetry = false
-                        return
-                    }
-                    do {
-                        try await Task.sleep(for: .milliseconds(350))
-                    } catch {
-                        return
-                    }
-                    guard !Task.isCancelled && isPreviewTransitioning else { return }
-                    showTransitionSpinner = true
-                    do {
-                        try await Task.sleep(for: .seconds(6.65))
-                    } catch {
-                        return
-                    }
-                    if !Task.isCancelled && isPreviewTransitioning && store.sessionError == nil {
-                        showFrameStallRetry = true
-                    }
+                    await watchTransition(transitioning)
                 }
-                .simultaneousGesture(modeSwipeGesture, isEnabled: modeSwipeEnabled)
+                .simultaneousGesture(modeSwipeGesture, isEnabled: canSwipeModes)
 
-                // Scan / HDRI / Chart overlays (respecting exact chrome & shutter-column insets)
-                if !isShrunk && !store.survey.active {
-                    if store.mode == .scan && (store.scanSubmode == .lidar || store.scanSubmode == .face) {
-                        ScanCoverageOverlay(
-                            progress: store.scanProgress,
-                            isScanning: store.phase == .scanning,
-                            submode: store.scanSubmode,
-                            isSimulated: store.isSimulated,
-                            trackingState: store.telemetry.trackingState
-                        )
-                        .padding(ovInsets)
-                    } else if store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .scan {
-                        ScanCoverageOverlay(
-                            progress: store.scanProgress,
-                            isScanning: store.phase == .scanning,
-                            submode: .lidar,
-                            trackingState: store.telemetry.trackingState
-                        )
-                        .padding(ovInsets)
-                    } else if store.mode == .hdri || (store.mode == .doItAll && store.doItAll.active && (store.doItAll.current == .hdri || store.doItAll.current == .cleanPlate)) {
-                        let isClean = (store.mode == .hdri && store.hdriSubmode == .cleanPlate) ||
-                                      (store.mode == .doItAll && store.doItAll.current == .cleanPlate)
-                        let isChart = store.mode == .hdri && store.hdriSubmode == .chart
-                        if isClean || isChart {
-                            ChartGuideOverlay(
-                                chartCount: store.hdriProgress.chartCount,
-                                cleanPlateCount: store.hdriProgress.cleanPlateCount,
-                                isCleanPlate: isClean,
-                                matchedTakeName: store.hdriProgress.matchedTakeName
-                            )
-                            .padding(ovInsets)
-                        } else {
-                            HDRIGuideOverlay(
-                                progress: store.hdriProgress,
-                                isBusy: store.phase.isBusy,
-                                onCaptureARProbe: { store.backend?.captureAREnvironmentProbe() },
-                                onReset: { store.backend?.resetHDRISession() }
-                            )
-                            .padding(ovInsets)
-                        }
+                if !spec.isShrunk && !store.survey.active {
+                    if store.vfIsLightProbe {
+                        // Centred on the picture itself; the insets only mark where dots would hide under a bar.
+                        HDRIGuideOverlay(progress: store.hdriProgress, insets: insets)
+                    } else {
+                        captureGuides
+                            .padding(insets)
                     }
                 }
 
-                // Floating draggable GPU Scope (Histogram / Waveform / RGB Parade)
-                if showsCinemaOverlays && store.setup.screen.scope != .off && !isShrunk {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            ScopeOverlayView(
-                                scopeBox: router.scopeBox,
-                                mode: store.setup.screen.scope,
-                                onCycle: cycleScope,
-                                availableSize: CGSize(
-                                    width: max(0, fitted.width - ovInsets.leading - ovInsets.trailing),
-                                    height: max(0, fitted.height - ovInsets.top - scopeBottomInset)
-                                ),
-                                isPaused: isOverlayPaused
-                            )
-                            Spacer()
-                        }
-                    }
-                    .padding(.leading, ovInsets.leading)
-                    .padding(.bottom, scopeBottomInset)
-                }
-
-                // Draggable secondary camera PiP
-                if showPiP && !isShrunk {
-                    let pipInsets = EdgeInsets(
-                        top: ovInsets.top,
-                        leading: ovInsets.leading,
-                        bottom: scopeBottomInset,
-                        trailing: ovInsets.trailing
+                if showsCinemaOverlays && store.setup.screen.scope != .off && !spec.isShrunk {
+                    ScopeOverlayView(
+                        scopeBox: router.scopeBox,
+                        mode: store.setup.screen.scope,
+                        onCycle: cycleScope,
+                        availableSize: CGSize(
+                            width: max(0, fitted.width - insets.leading - insets.trailing),
+                            height: max(0, fitted.height - insets.top - insets.bottom)
+                        ),
+                        isPaused: isOverlayPaused
                     )
-                    pipOverlay(in: fitted.size, isLandscape: isLandscape, insets: pipInsets)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(insets)
                 }
 
-                // Countdown numeral
+                if showPiP && !spec.isShrunk {
+                    pipOverlay(
+                        in: fitted.size,
+                        isLandscape: isLandscape,
+                        insets: EdgeInsets(
+                            top: insets.top + (message == nil ? 0 : WT.hitMin + 8),
+                            leading: insets.leading,
+                            bottom: insets.bottom,
+                            trailing: insets.trailing
+                        )
+                    )
+                }
+
                 if case .countdown(let n) = store.phase {
                     Text("\(n)")
-                        .font(.system(size: 84, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(WT.ink)
-                        .padding(24)
-                        .glassEffect(WT.strongGlass, in: .circle)
+                        .font(.system(size: 84, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                        .contentTransition(.numericText(countsDown: true))
+                        .frame(width: 148, height: 148)
+                        .glassEffect(WT.chromeGlass, in: .circle)
                         .allowsHitTesting(false)
                         .accessibilityLabel("Countdown \(n)")
                         .accessibilityIdentifier("vf.countdown")
                 }
             }
             .frame(width: fitted.width, height: fitted.height)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay {
-                if cornerRadius > 0 {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            store.phase == .recording ? WT.tally.opacity(0.55) : WT.hairlineSoft,
-                            lineWidth: store.phase == .recording ? 1.5 : 0.75
-                        )
-                }
-            }
+            .clipShape(.rect(cornerRadius: spec.cornerRadius, style: .continuous))
             .position(x: fitted.midX, y: fitted.midY)
         }
-        .frame(width: containerSize.width, height: containerSize.height)
+        .frame(width: container.width, height: container.height)
+    }
+
+    /// Soft black at the picture's edges, so white text and clear glass read over a bright window.
+    private func edgeScrims(_ reach: EdgeInsets) -> some View {
+        let edge = reduceTransparency ? 0.70 : 0.35
+        let shade = Gradient(stops: [
+            .init(color: .black.opacity(edge), location: 0),
+            .init(color: .black.opacity(edge * 0.72), location: 0.45),
+            .init(color: .black.opacity(edge * 0.26), location: 0.78),
+            .init(color: .clear, location: 1),
+        ])
+        return ZStack {
+            LinearGradient(gradient: shade, startPoint: .top, endPoint: .bottom)
+                .frame(height: reach.top)
+                .frame(maxHeight: .infinity, alignment: .top)
+            LinearGradient(gradient: shade, startPoint: .bottom, endPoint: .top)
+                .frame(height: reach.bottom)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+            LinearGradient(gradient: shade, startPoint: .leading, endPoint: .trailing)
+                .frame(width: reach.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            LinearGradient(gradient: shade, startPoint: .trailing, endPoint: .leading)
+                .frame(width: reach.trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var waitingForPicture: some View {
+        VStack(spacing: 14) {
+            if showFrameStallRetry {
+                Text("The camera is taking longer than usual")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") {
+                    showFrameStallRetry = false
+                    transitionRetryNonce &+= 1
+                    store.backend?.retrySession()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.large)
+                .accessibilityIdentifier("vf.session_retry")
+            } else if showTransitionSpinner {
+                ProgressView()
+                    .tint(.white)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(showFrameStallRetry)
+    }
+
+    /// Quick switches show only the blur. A spinner follows, then a way to retry.
+    private func watchTransition(_ transitioning: Bool) async {
+        guard transitioning else {
+            showTransitionSpinner = false
+            showFrameStallRetry = false
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(350))
+        guard !Task.isCancelled, isPreviewTransitioning else { return }
+        showTransitionSpinner = true
+        try? await Task.sleep(for: .seconds(6.65))
+        guard !Task.isCancelled, isPreviewTransitioning, store.sessionError == nil else { return }
+        showFrameStallRetry = true
+    }
+
+    private func focusOverlay(imageRect: CGRect, visibleSize: CGSize) -> some View {
+        FocusReticleOverlay(
+            normalizedPoint: store.focusPoint.flatMap {
+                Self.mapImagePointToVisible($0, imageRect: imageRect, visibleSize: visibleSize)
+            },
+            isLocked: store.focusLocked || (store.reading.aeLocked && store.reading.afLocked),
+            evBias: store.setup.light.evBias,
+            onTap: { point in
+                guard let mapped = Self.mapVisiblePointToImage(point, imageRect: imageRect, visibleSize: visibleSize) else { return }
+                store.focusLocked = false
+                store.backend?.tapToFocus(normalizedPoint: mapped, lock: false)
+            },
+            onLongPress: { point in
+                guard let mapped = Self.mapVisiblePointToImage(point, imageRect: imageRect, visibleSize: visibleSize) else { return }
+                store.backend?.tapToFocus(normalizedPoint: mapped, lock: true)
+            },
+            onEVChange: { store.backend?.setEVBias($0) }
+        )
+    }
+
+    /// Aiming help drawn on the picture. Words live in the bottom stack.
+    @ViewBuilder
+    private var captureGuides: some View {
+        if store.mode == .scan && store.scanSubmode == .face {
+            FaceGuideOverlay(seesFace: store.scanProgress.seesFace)
+        } else if store.toolCapture == .chart {
+            ChartGuideOverlay(isCleanPlate: false)
+        } else if isCleanPlate {
+            ChartGuideOverlay(isCleanPlate: true)
+        }
     }
 
     private static func mapVisiblePointToImage(_ visible: CGPoint, imageRect: CGRect, visibleSize: CGSize) -> CGPoint? {
@@ -1345,7 +1128,7 @@ struct MainViewfinderView: View {
 
     private var isARScanContext: Bool {
         store.mode == .scan ||
-        isDoItAllScan ||
+        isGuidedStep.scan ||
         store.survey.active ||
         store.phase == .scanning ||
         (store.mode == .take && store.setup.what == .scan)
@@ -1408,139 +1191,122 @@ struct MainViewfinderView: View {
                     hasPrimaryLiveFrame = present
                 }
             )
+            // While cameras switch, the last frame stays on screen, blurred.
+            .blur(radius: isPreviewTransitioning ? 24 : 0, opaque: true)
             .accessibilityHidden(true)
         }
     }
 
-    // MARK: - Draggable Secondary PiP
+    // MARK: - Second Camera
 
     private func pipOverlay(in bounds: CGSize, isLandscape: Bool, insets: EdgeInsets) -> some View {
-        let pipW: CGFloat = isLandscape ? 136 : 96
-        let pipH: CGFloat = isLandscape ? 78 : 148
-        let topInset: CGFloat = insets.top
-        let bottomInset: CGFloat = insets.bottom
+        let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
+        let left = insets.leading + pip.width / 2
+        let right = max(left, bounds.width - insets.trailing - pip.width / 2)
+        let top = insets.top + pip.height / 2
+        let bottom = max(top, bounds.height - insets.bottom - pip.height / 2)
+        let anchor: CGPoint = switch pipCorner {
+        case .topLeading: CGPoint(x: left, y: top)
+        case .topTrailing: CGPoint(x: right, y: top)
+        case .bottomLeading: CGPoint(x: left, y: bottom)
+        case .bottomTrailing: CGPoint(x: right, y: bottom)
+        }
 
-        let anchor: CGPoint = {
-            let leftX = insets.leading + pipW * 0.5
-            let rightX = max(leftX, bounds.width - insets.trailing - pipW * 0.5)
-            let topY = topInset + pipH * 0.5
-            let bottomY = max(topY, bounds.height - bottomInset - pipH * 0.5)
-            switch pipCorner {
-            case .topLeading: return CGPoint(x: leftX, y: topY)
-            case .topTrailing: return CGPoint(x: rightX, y: topY)
-            case .bottomLeading: return CGPoint(x: leftX, y: bottomY)
-            case .bottomTrailing: return CGPoint(x: rightX, y: bottomY)
-            }
-        }()
-
-        let swapPhonePiP = isPhonePiPFeedSwapped
-        var secCfg = ViewfinderRenderConfig.from(
+        let isSwapped = isPhonePiPFeedSwapped
+        var config = ViewfinderRenderConfig.from(
             store: store,
-            isSecondary: !swapPhonePiP,
+            isSecondary: !isSwapped,
             contentMode: .fill,
             reduceMotion: reduceMotion,
             isPaused: isPreviewPaused
         )
-        secCfg.isPiP = true
-        if swapPhonePiP {
-            secCfg.falseColor = false
-            secCfg.zebras = false
-            secCfg.peaking = false
-            secCfg.scope = .off
-            secCfg.showConfidence = false
+        config.isPiP = true
+        if isSwapped {
+            config.falseColor = false
+            config.zebras = false
+            config.peaking = false
+            config.scope = .off
+            config.showConfidence = false
         }
-        let minX = min(bounds.width * 0.5, pipW * 0.5 + 4)
-        let maxX = max(minX, bounds.width - pipW * 0.5 - 4)
-        let minY = min(bounds.height * 0.5, pipH * 0.5 + 4)
-        let maxY = max(minY, bounds.height - pipH * 0.5 - 4)
-        let renderedX = min(max(anchor.x + pipDragOffset.width, minX), maxX)
-        let renderedY = min(max(anchor.y + pipDragOffset.height, minY), maxY)
-        let pipLabel: String = {
-            if store.setup.beside {
-                return store.setup.screen.me ? "ROOM" : "FACE"
-            }
-            if swapPhonePiP {
-                return store.vfEffectiveIsFront ? "FACE" : "BACK"
-            }
-            return "ROOM"
-        }()
+        let minX = min(bounds.width / 2, pip.width / 2 + 4)
+        let minY = min(bounds.height / 2, pip.height / 2 + 4)
+        let x = min(max(anchor.x + pipDragOffset.width, minX), max(minX, bounds.width - pip.width / 2 - 4))
+        let y = min(max(anchor.y + pipDragOffset.height, minY), max(minY, bounds.height - pip.height / 2 - 4))
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
-        return ZStack(alignment: .bottomLeading) {
-            MetalViewfinderView(frameHub: store.frameHub, config: secCfg)
-                .allowsHitTesting(false)
+        let showsFront: Bool = if store.setup.beside {
+            !store.setup.screen.me
+        } else {
+            isSwapped && store.effectiveIsFront(for: store.effectiveSetup())
+        }
 
-            Text(pipLabel)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(WT.ink.opacity(0.9))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Color.black.opacity(0.55), in: .capsule)
-                .padding(6)
-        }
-        .frame(width: pipW, height: pipH)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onTapGesture {
-            WT.hapticLight()
-            if store.setup.beside {
-                store.updateSetup { $0.screen.me.toggle() }
-            } else {
-                isPhonePiPSwapped.toggle()
+        return MetalViewfinderView(frameHub: store.frameHub, config: config)
+            .allowsHitTesting(false)
+            .frame(width: pip.width, height: pip.height)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                    .allowsHitTesting(false)
             }
-        }
-        .position(x: renderedX, y: renderedY)
-        .gesture(
-            DragGesture(minimumDistance: 6)
-                .updating($pipDragOffset) { v, state, _ in
-                    state = v.translation
-                }
-                .onEnded { v in
-                    let finalX = anchor.x + v.predictedEndTranslation.width
-                    let finalY = anchor.y + v.predictedEndTranslation.height
-                    let isRight = finalX >= bounds.width * 0.5
-                    let isBottom = finalY >= bounds.height * 0.5
-                    let next: PiPCorner = isBottom
-                        ? (isRight ? .bottomTrailing : .bottomLeading)
-                        : (isRight ? .topTrailing : .topLeading)
-                    withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                        pipCorner = next
+            .contentShape(shape)
+            .onTapGesture { swapCameras() }
+            .position(x: x, y: y)
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($pipDragOffset) { value, state, _ in
+                        state = value.translation
                     }
-                    WT.hapticSelect()
-                }
-        )
-        .accessibilityLabel("Secondary camera preview")
-        .accessibilityHint("Drag to move corner, tap to swap cameras")
-        .accessibilityIdentifier("vf.pip")
+                    .onEnded { value in
+                        let isRight = anchor.x + value.predictedEndTranslation.width >= bounds.width / 2
+                        let isBottom = anchor.y + value.predictedEndTranslation.height >= bounds.height / 2
+                        withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
+                            pipCorner = isBottom
+                                ? (isRight ? .bottomTrailing : .bottomLeading)
+                                : (isRight ? .topTrailing : .topLeading)
+                        }
+                        WT.hapticSelect()
+                    }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(showsFront ? "Front camera" : "Back camera")
+            .accessibilityHint("Swaps the two pictures. Drag to move it to another corner")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { swapCameras() }
+            .accessibilityIdentifier("vf.pip")
+    }
+
+    private func swapCameras() {
+        WT.hapticLight()
+        if store.setup.beside {
+            store.updateSetup { $0.screen.me.toggle() }
+        } else {
+            isPhonePiPSwapped.toggle()
+        }
     }
 
     // MARK: - Gestures & Actions
 
     private var modeSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 36)
-            .onEnded { v in
-                guard !isRecordingOrBusy, !router.isProDrawerOpen, !store.survey.active else { return }
-                guard abs(v.translation.width) > abs(v.translation.height) * 2.2,
-                      abs(v.predictedEndTranslation.width) > 100 else { return }
-                let all = CaptureMode.allCases
-                guard let idx = all.firstIndex(of: store.mode) else { return }
-                let nextIdx = idx + (v.translation.width < 0 ? 1 : -1)
-                guard all.indices.contains(nextIdx) else { return }
+            .onEnded { value in
+                guard showsModeStrip, !router.isControlsOpen, !store.survey.active else { return }
+                guard abs(value.translation.width) > abs(value.translation.height) * 2.2,
+                      abs(value.predictedEndTranslation.width) > 100 else { return }
+                let all = ViewfinderMode.allCases
+                guard let index = all.firstIndex(of: store.viewfinderMode) else { return }
+                let next = index + (value.translation.width < 0 ? 1 : -1)
+                guard all.indices.contains(next) else { return }
                 WT.hapticSelect()
                 withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                    store.backend?.selectMode(all[nextIdx])
+                    store.backend?.selectViewfinderMode(all[next])
                 }
             }
     }
 
     private func cycleScope() {
         let order: [Setup.Screen.Scope] = [.histogram, .waveform, .parade]
-        let cur = store.setup.screen.scope
-        let next = order.firstIndex(of: cur).map { order[($0 + 1) % order.count] } ?? .histogram
+        let current = store.setup.screen.scope
+        let next = order.firstIndex(of: current).map { order[($0 + 1) % order.count] } ?? .histogram
         store.updateSetup { $0.screen.scope = next }
     }
 
@@ -1558,19 +1324,17 @@ struct MainViewfinderView: View {
         }
     }
 
-    private func handleCoachAction(_ id: String) {
+    private func handleMessageAction(_ id: String) {
         switch id.lowercased() {
+        case "retry_session": store.backend?.retrySession()
         case "settings", "open_settings": WT.openAppSettings()
-        case "pro", "camera", "clash": router.openPro(.camera)
-        case "exposure": router.openPro(.exposure)
         case "audio", "mic": router.openSheet(.audio)
         case "flicker": router.openSheet(.flicker)
         case "script", "prompter": router.openSheet(.prompter)
         case "calibration": router.openSheet(.calibration)
-        case "storage": router.openSheet(.settings)
+        case "storage": router.openSettings()
         case "mic_modes": store.backend?.showSystemMicModePicker()
-        case "retry_session": store.backend?.retrySession()
-        default: router.openPro(.camera)
+        default: router.openControls()
         }
     }
 }

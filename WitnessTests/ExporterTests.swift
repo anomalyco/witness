@@ -1,6 +1,8 @@
 import Testing
 import Foundation
+import JavaScriptCore
 import ModelIO
+import PDFKit
 import simd
 @testable import Witness
 
@@ -295,5 +297,312 @@ struct ExporterTests {
         let usda = String(decoding: ParcelExporter.makeUSDA(mesh: sampleMesh(), eyes: eyes, name: "Test", rawWidth: 1920, rawHeight: 1080, turn: 90, fps: 60), as: UTF8.self)
         #expect(usda.contains("framesPerSecond = 60"))
         #expect(usda.contains("timeCodesPerSecond = 60"))
+    }
+
+    // MARK: - Packs, plans and reports
+
+    /// Reads a stored ZIP through its central directory, the way other apps do.
+    private func unzip(_ zip: Data) throws -> [String: Data] {
+        func number(_ at: Int, _ size: Int) -> Int { (0..<size).reduce(0) { $0 | Int(zip[at + $1]) << ($1 * 8) } }
+        let end = try #require(zip.range(of: Data([0x50, 0x4B, 0x05, 0x06]), options: .backwards)).lowerBound
+        var at = number(end + 16, 4)
+        var files: [String: Data] = [:]
+        for _ in 0..<number(end + 10, 2) {
+            #expect(number(at, 4) == 0x0201_4B50)
+            #expect(number(at + 8, 2) & (1 << 11) != 0, "names must be marked UTF-8")
+            #expect(number(at + 10, 2) == 0, "files must be stored, not compressed")
+            let size = number(at + 24, 4), nameLength = number(at + 28, 2), header = number(at + 42, 4)
+            #expect(number(at + 16, 4) == number(header + 14, 4), "both headers need the same CRC-32")
+            let body = header + 30 + number(header + 26, 2) + number(header + 28, 2)
+            files[String(decoding: zip[(at + 46)..<(at + 46 + nameLength)], as: UTF8.self)] = zip.subdata(in: body..<(body + size))
+            at += 46 + nameLength + number(at + 30, 2) + number(at + 32, 2)
+        }
+        return files
+    }
+
+    /// The first demo take, copied so a test can change it.
+    private func demoBundle(in dir: URL) async throws -> URL {
+        await DemoBundleSeeder.shared.seedIfNeeded(in: dir)
+        return dir.appending(path: DemoBundleSeeder.demo1Name)
+    }
+
+    @Test("ZIP streams stored files with UTF-8 names and CRC-32, writes ZIP64 records, and cleans up when cancelled")
+    func zipArchive() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appending(path: "source.bin")
+        let bytes = Data((0..<2_500_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try bytes.write(to: source)
+        let entries: [ZipArchiveWriter.Entry] = [
+            .init(path: "/audio/é 日本.txt", source: .data(Data("123456789".utf8))),
+            .init(path: "media/clip.mov", source: .file(source)),
+            .init(path: "media/clip.mov", source: .data(Data("duplicate".utf8))),
+            .init(path: "media/.DS_Store", source: .data(Data())),
+            .init(path: "empty.csv", source: .data(Data())),
+        ]
+        let zip = try await ZipArchiveWriter.write(entries, to: dir.appending(path: "a.zip")) { _ in }
+        let raw = try Data(contentsOf: zip)
+        #expect(try unzip(raw) == ["audio/é 日本.txt": Data("123456789".utf8), "media/clip.mov": bytes, "empty.csv": Data()])
+        #expect(Array(raw[14..<18]) == [0x26, 0x39, 0xF4, 0xCB], "CRC-32 of 123456789 is CBF43926")
+        #expect(raw.range(of: Data([0x50, 0x4B, 0x06, 0x06])) == nil)
+
+        let big = try Data(contentsOf: try await ZipArchiveWriter.write(entries, to: dir.appending(path: "b.zip"), forceZIP64: true) { _ in })
+        let record = try #require(big.range(of: Data([0x50, 0x4B, 0x06, 0x06]), options: .backwards)).lowerBound
+        let locator = try #require(big.range(of: Data([0x50, 0x4B, 0x06, 0x07]), options: .backwards)).lowerBound
+        #expect(locator == record + 56)
+        let central = try #require(big.range(of: Data([0x50, 0x4B, 0x01, 0x02]))).lowerBound
+        let nameLength = Int(big[central + 28])
+        #expect(Array(big[(central + 46 + nameLength)..<(central + 50 + nameLength)]) == [1, 0, 24, 0], "both sizes, then the offset")
+
+        await #expect(throws: ZipArchiveError.unsafePath("a/../../b")) {
+            _ = try await ZipArchiveWriter.write([.init(path: "a/../../b", source: .data(Data()))], to: dir.appending(path: "c.zip")) { _ in }
+        }
+
+        let cancelled = DispatchSemaphore(value: 0)
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            try await ZipArchiveWriter.write([.init(path: "clip.mov", source: .file(source))], to: dir.appending(path: "d.zip")) { _ in
+                start.yield()
+                cancelled.wait() // holds the half-written file until the cancel below has landed
+                cancelled.signal()
+            }
+        }
+        for await _ in started { break }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".tmp") })
+        task.cancel()
+        cancelled.signal()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["a.zip", "b.zip", "source.bin"])
+    }
+
+    @Test("Location is removed from every exported copy, and the manifest still matches")
+    func locationScrubbing() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bundle = try await demoBundle(in: dir)
+        var info = try #require(SafeJSON.readDictionary(from: bundle.appending(path: "info.json")))
+        info["place"] = ["latitude": 35.1234567, "longitude": -120.7654321, "altitude": 12.0]
+        try SafeJSON.writeThrowing(info, to: bundle.appending(path: "info.json"))
+        let sensors = bundle.appending(path: "sensors")
+        try FileManager.default.createDirectory(at: sensors, withIntermediateDirectories: true)
+        let heading = WitnessCSV.attitudeHeading + "\n10240.0,142.0,130.0,5.0,35.1234567,-120.7654321,12.000,4.0\n"
+        try Data(heading.utf8).write(to: sensors.appending(path: "attitude_heading.csv"))
+        try Data((WitnessCSV.altitudeAbs + "\n10240.0,12.0,3.0,1.0\n").utf8).write(to: sensors.appending(path: "altitude_abs.csv"))
+        _ = await ManifestEngine.generate(for: bundle)
+
+        #expect(LocationScrubber.hasLocation(in: bundle))
+        let entries = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: false)
+        let zip = try await ZipArchiveWriter.write(entries, to: dir.appending(path: "raw.zip")) { _ in }
+        for (path, data) in try unzip(Data(contentsOf: zip)) {
+            for secret in ["latitude", "longitude", "altitudeM", "sunrise", "solarNoon", "35.1234", "120.7654"] {
+                #expect(data.range(of: Data(secret.utf8)) == nil, "\(secret) in \(path)")
+            }
+            let copy = dir.appending(path: path)
+            try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: copy)
+        }
+        let copy = dir.appending(path: "copy.witness")
+        #expect(!LocationScrubber.hasLocation(in: copy))
+        #expect(await ManifestEngine.verify(for: copy).state == .valid)
+        #expect(!FileManager.default.fileExists(atPath: copy.appending(path: "sensors/altitude_abs.csv").path))
+        #expect(try String(contentsOf: copy.appending(path: "sensors/attitude_heading.csv"), encoding: .utf8)
+            == WitnessCSV.attitudeHeading + "\n10240.0,142.0,130.0,5.0,,,,4.0\n")
+        let sun = try #require(SafeJSON.readDictionary(from: copy.appending(path: "metadata/sun.json")))
+        let elevation = try #require(sun["elevationDeg"] as? Double)
+        #expect(elevation == elevation.rounded())
+        #expect((sun["directionWorldYUp"] as? [Double])?.allSatisfy { abs($0 * 100 - ($0 * 100).rounded()) < 1e-6 } == true)
+        #expect(LocationScrubber.hasLocation(in: bundle), "the recording itself never changes")
+    }
+
+    @Test("Floor plan keeps the room the right way round, labels walls in metres and 1/16 inches, and slices a scan")
+    func floorPlan() throws {
+        #expect(FloorPlanExporter.metric(2.6529655) == "2.65 m")
+        #expect(FloorPlanExporter.imperial(2.6529655) == "8′ 8 7/16″")
+        #expect(FloorPlanExporter.imperial(0.3048 * 3 - 0.0001) == "3′ 0″")
+        #expect(FloorPlanExporter.imperial(0.0127) == "1/2″")
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func surface(_ x: Double, _ z: Double, _ width: Double, _ angle: Double) -> [String: Any] {
+            ["dimensions": [width, 2.5, 0.0],
+             "transform": [cos(angle), 0, sin(angle), 0, 0, 1, 0, 0, -sin(angle), 0, cos(angle), 0, x, 1.25, z, 1]]
+        }
+        // Three walls of a room: 4 m along X, and the measured wall running down the page from its right end.
+        let room: [String: Any] = [
+            "summary": ["floor_area_m2": 10.6, "ceiling_height_m": 2.5],
+            "captured_room": [
+                "walls": [surface(2, 0, 4, 0), surface(4, 2.6529655 / 2, 2.6529655, .pi / 2), surface(0, 1, 2, .pi / 2)],
+                "doors": [surface(1, 0, 0.9, 0)],
+            ],
+        ]
+        let url = dir.appending(path: "room.json")
+        try SafeJSON.writeThrowing(room, to: url)
+        let plan = try FloorPlanExporter.plan(roomJSON: url)
+        #expect(plan.walls.count == 3 && plan.doors.count == 1 && plan.areaM2 == 10.6)
+        #expect(simd_distance(plan.walls[1].b, SIMD2(4, 2.6529655)) < 1e-9, "world X is right and world Z is down")
+
+        let svg = FloorPlanExporter.svg(plan, title: "Kitchen & <Hall>")
+        #expect(XMLParser(data: svg).parse())
+        let text = String(decoding: svg, as: UTF8.self)
+        #expect(text.contains(">2.65 m<") && text.contains("8′ 8 7/16″"))
+        #expect(text.contains("Scanned dimensions. Check on site before building."))
+        #expect(PDFDocument(data: FloorPlanExporter.pdf(plan, title: "Kitchen"))?.pageCount == 1)
+
+        let slice = try #require(FloorPlanExporter.slice(StudioSceneRenderer.makeArchitecturalRoomMesh()))
+        #expect(slice.isSlice && slice.walls.count >= 3)
+        let xs = slice.walls.flatMap { [$0.a.x, $0.b.x] }
+        #expect(abs((xs.max() ?? 0) - (xs.min() ?? 0) - 5.2) < 0.01)
+        #expect(String(decoding: FloorPlanExporter.svg(slice, title: "Studio"), as: UTF8.self).contains("LiDAR slice"))
+        #expect(FloorPlanExporter.slice(sampleMesh()) != nil)
+        #expect(FloorPlanExporter.slice(sampleMesh(), heightM: 5) == nil)
+    }
+
+    @Test("Set report is one page, uses VES column names, and leaves coordinates out unless asked")
+    func setReport() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await demoBundle(in: dir)
+        var bundle = try #require(await BundleLibrary.readBundle(at: url, isExternal: false))
+        bundle.notes = String(repeating: "A long note, \"with quotes\", that still has to fit on one page. ", count: 60)
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        let report = try SetReport.make(bundle: bundle, detail: detail, includeLocation: false)
+        #expect(PDFDocument(data: report.pdf())?.pageCount == 1)
+        #expect(report.circled)
+        #expect(report.mainCamera.contains { $0.label == "Camera" && $0.value == "Sony a6700" })
+        #expect(!report.phone.contains { $0.value.contains("Sony") })
+        #expect(report.checksums.first?.file.hasSuffix(".mov") == true && report.checksums.first?.sha256.count == 64)
+
+        let csv = String(decoding: report.csv(), as: UTF8.self)
+        let header = try #require(csv.components(separatedBy: "\r\n").first)
+        for column in ["Tk Take", "Tk Scene", "Tk Focal Length", "Tk Lens Height", "Tk Camera Tilt", "Tk Timecode", "Tk Stop", "Tk Circle"] {
+            #expect(header.contains("\"\(column)\""))
+        }
+        #expect(csv.contains("\"4' 10\"\"\""), "1.48 m in feet and inches, with the quote doubled")
+        #expect(csv.components(separatedBy: "\r\n").count == 4, "a header, the A-Cam, the iPhone and the last line break")
+
+        let json = String(decoding: try report.json(), as: UTF8.self)
+        #expect(!json.lowercased().contains("latitude") && json.contains("azimuthDeg"))
+        let located = try SetReport.make(bundle: bundle, detail: detail, includeLocation: true)
+        #expect(String(decoding: try located.json(), as: UTF8.self).contains("latitude"))
+    }
+
+    @Test("Face animation CSV follows the Live Link Face column order and matches shapes by name")
+    func liveLinkFace() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let names = ARScanEngine.faceCSVHeader.components(separatedBy: ",")
+        var cells = [String](repeating: "0", count: names.count)
+        cells[1] = "100.5"
+        cells[try #require(names.firstIndex(of: "eyeBlink_L"))] = "0.25"
+        cells[try #require(names.firstIndex(of: "jawOpen"))] = "0.75"
+        let url = dir.appending(path: "face.csv")
+        try Data((ARScanEngine.faceCSVHeader + "\n" + cells.joined(separator: ",") + "\n").utf8).write(to: url)
+
+        let out = String(decoding: try AppPackExporter.liveLinkFaceCSV(faceCSV: url, clockOffsetToUnix: 1_700_000_000, fps: 60), as: UTF8.self)
+        let lines = out.split(separator: "\n").map { $0.components(separatedBy: ",") }
+        #expect(lines.count == 2 && lines[0].count == 54 && lines[1].count == 54)
+        #expect(Array(lines[0].prefix(4)) == ["Timecode", "BlendShapeCount", "EyeBlinkLeft", "EyeLookDownLeft"])
+        #expect(Set(lines[0]).count == 54 && lines[0].last == "TongueOut")
+        let row = Dictionary(uniqueKeysWithValues: zip(lines[0], lines[1]))
+        #expect(row["Timecode"]?.hasSuffix(":00:30.000") == true, "half a second is frame 30 at 60 fps")
+        #expect(row["BlendShapeCount"] == "52")
+        #expect(row["EyeBlinkLeft"] == "0.2500000000" && row["JawOpen"] == "0.7500000000" && row["EyeBlinkRight"] == "0.0000000000")
+    }
+
+    @Test("Rotation-only cameras are right handed, stay at the origin and point the right way")
+    func rotationOnly() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir.appending(path: "take"), withIntermediateDirectories: true)
+        // Held upright in portrait: the screen faces world -Y and the back camera looks along +Y (Z is up).
+        let q = simd_quatd(angle: .pi / 2, axis: SIMD3(1, 0, 0))
+        var attitude = WitnessCSV.attitude + "\n"
+        for i in 0..<50 { attitude += "\(Double(i) * 0.01),\(q.real),\(q.imag.x),\(q.imag.y),\(q.imag.z),0,-1,0,0,0,0,0,0,0\n" }
+        var frames = WitnessCSV.frames + "\n"
+        for camera in ["back", "face"] {
+            for i in 0..<10 { frames += "\(camera),\(i),\(Double(i) / 30),0.01,100,0.5,1600,1610,960,540,100,1,1,1\n" }
+        }
+        try Data(attitude.utf8).write(to: dir.appending(path: "attitude.csv"))
+        try Data(frames.utf8).write(to: dir.appending(path: "take/frames.csv"))
+
+        for (camera, ahead) in [("back", SIMD3<Float>(0, 0, -1)), ("face", SIMD3<Float>(0, 0, 1))] {
+            let poses = AppPackExporter.rotationOnlyPoses(bundleURL: dir, camera: camera)
+            #expect(poses.count == 10)
+            #expect(poses.allSatisfy { abs(simd_determinant($0.transform) - 1) < 1e-5 && $0.transform.columns.3 == SIMD4(0, 0, 0, 1) })
+            let eye = try #require(ParcelExporter.makeUprightEyes(poses: poses, rawWidth: 1920, rawHeight: 1080, turn: 90, fps: 30).first)
+            #expect(simd_distance(eye.up, SIMD3(0, 1, 0)) < 1e-5, "up is up in the turned picture")
+            #expect(simd_distance(-eye.back, ahead) < 1e-5)
+            #expect(eye.fx == 1610)
+        }
+        #expect(AppPackExporter.rotationOnlyPoses(bundleURL: dir, camera: "room").isEmpty)
+    }
+
+    @Test("STMap EXR stores G then R as 32-bit floats, top row first")
+    func stmapEncoding() throws {
+        let w = 5, h = 3
+        let rg = (0..<(w * h)).flatMap { i in [Float(i) / 100 + 0.123_456_7, -Float(i)] }
+        let data = try EXRExporter.encodeSTMap(width: w, height: h, rg: rg)
+        #expect(Array(data.prefix(8)) == [0x76, 0x2F, 0x31, 0x01, 2, 0, 0, 0])
+        let g = try #require(data.range(of: Data("G\0".utf8) + Data([2, 0, 0, 0])))
+        let r = try #require(data.range(of: Data("R\0".utf8) + Data([2, 0, 0, 0])))
+        #expect(g.lowerBound < r.lowerBound)
+        #expect(data.range(of: Data("B\0".utf8) + Data([2, 0, 0, 0])) == nil)
+        let lastBlock = data.count - w * 8
+        func value(_ at: Int) -> Float { data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: Float.self) } }
+        for x in 0..<w {
+            let i = ((h - 1) * w + x) * 2
+            #expect(value(lastBlock + x * 4) == rg[i + 1])
+            #expect(value(lastBlock + (w + x) * 4) == rg[i])
+        }
+        #expect(throws: EXRError.self) { _ = try EXRExporter.encodeSTMap(width: 2, height: 2, rg: [0]) }
+    }
+
+    @Test("Timeline packs parse, sync by first frame, hold no coordinates, and the After Effects script is valid")
+    func appPacks() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await demoBundle(in: dir)
+        let bundle = try #require(await BundleLibrary.readBundle(at: url, isExternal: false))
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        let mesh = await BundleLibrary.loadMesh(for: detail)
+
+        for (format, timeline) in [(ExportFormat.premiereZip, "sequence.xml"), (.finalCutZip, "sequence.fcpxml")] {
+            let zip = try await AppPackExporter.export(
+                format, bundle: bundle, detail: detail, mesh: mesh, options: ExportOptions(), outputDir: dir.appending(path: "out")
+            ) { _, _ in }
+            let raw = try Data(contentsOf: zip)
+            #expect(raw.range(of: Data("latitude".utf8)) == nil)
+            let files = Dictionary(uniqueKeysWithValues: try unzip(raw).map { (String($0.key.split(separator: "/", maxSplits: 1)[1]), $0.value) })
+            for name in ["media/face.mov", "media/room.mov", "audio/front.wav", "README.txt", "set_report.pdf", "set_report.csv",
+                         "set_report.json", "camera_track.json", "lens/distortion.json", timeline] {
+                #expect(files[name] != nil, "\(name) missing from \(format)")
+            }
+            #expect(files["media/face.mov"] == (try Data(contentsOf: url.appending(path: "take/face.mov"))))
+            #expect(XMLParser(data: try #require(files[timeline])).parse())
+            let trackData = try #require(files["camera_track.json"])
+            let track = try #require(try JSONSerialization.jsonObject(with: trackData) as? [String: Any])
+            #expect(track["camera_mode"] as? String == "rotation_only" && track["flagged"] as? Bool == true)
+            #expect((track["notes"] as? String)?.isEmpty == false)
+            #expect(String(decoding: try #require(files["README.txt"]), as: UTF8.self).contains("Camera rotation only. Position is not included."))
+        }
+        let left = try FileManager.default.contentsOfDirectory(atPath: dir.appending(path: "out").path)
+        #expect(left.allSatisfy { $0.hasSuffix(".zip") }, "no temporary files stay behind")
+
+        // Sound that began a quarter second early pushes the picture back; nothing is cut off.
+        var scene = await PackScene.load(name: "Test", bundle: bundle, detail: detail, mesh: mesh)
+        let start = try #require(scene.main?.start)
+        let front = try #require(scene.sounds.firstIndex { $0.path == "audio/front.wav" })
+        scene.sounds[front].start = start - 0.25
+        let timeline = try #require(PackTimeline(scene))
+        #expect(timeline.main.start == 8 && timeline.sounds.first { $0.path == "audio/front.wav" }?.start == 0)
+        #expect(timeline.extras.contains { $0.path == "audio/room_tone.wav" })
+        #expect(XMLParser(data: TimelineXML.finalCutPro(timeline)).parse())
+
+        let script = String(decoding: PackScripts.afterEffects(scene, videoFile: "video.mp4"), as: UTF8.self)
+        #expect(script.unicodeScalars.allSatisfy { $0.isASCII })
+        let context = try #require(JSContext())
+        let source = JSStringCreateWithUTF8CString(script)
+        defer { JSStringRelease(source) }
+        #expect(JSCheckScriptSyntax(context.jsGlobalContextRef, source, nil, 1, nil))
     }
 }

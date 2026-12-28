@@ -1,1319 +1,843 @@
 import SwiftUI
 import UIKit
+import QuickLookThumbnailing
 
-// MARK: - Library View
+// MARK: - Library
 
+/// Every recording, as posters or a list. RootView owns the navigation stack, so this view only adds
+/// its title, toolbar and search.
 struct LibraryView: View {
     let store: WitnessStore
     let router: WitnessRouter
 
-    @State private var query: String = ""
-    @State private var selectedFilter: LibraryFilter = .all
-    @State private var inspectedBundle: RecordingBundle?
-    @State private var showOffload: Bool = false
-    @State private var pendingDelete: RecordingBundle?
-    @State private var deletingID: String?
-    @State private var isDeletingEmpty: Bool = false
-    @State private var localToast: String?
-    @FocusState private var isSearchFocused: Bool
+    @AppStorage(WitnessRouter.libraryListKey) private var showsList = false
+    @State private var query = ""
+    @State private var filter: LibraryFilter = .all
+    @State private var refinement: LibraryRefinement = .none
+    @State private var prompt = RecordingPromptState()
+    @State private var confirmsDeleteEmpty = false
+    @State private var isDeletingEmpty = false
 
     #if DEBUG || targetEnvironment(simulator)
-    @State private var isSeedingDemo: Bool = false
+    @State private var isSeedingDemo = false
     #endif
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-
-    private var isCompactHeight: Bool {
-        verticalSizeClass == .compact
-    }
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    @MainActor
-    private var totalBytes: Int64 {
-        store.recordings.reduce(Int64(0)) { $0 + max(0, $1.sizeBytes) }
-    }
-
-    @MainActor
     private var emptyCount: Int {
-        store.recordings.reduce(0) { $0 + (Self.isEmptyBundle($1) ? 1 : 0) }
+        store.recordings.reduce(0) { $0 + (BundleLibrary.isEmptyBundle($1) ? 1 : 0) }
     }
 
-    @MainActor
-    private var filterCounts: [LibraryFilter: Int] {
-        var counts: [LibraryFilter: Int] = [:]
-        counts.reserveCapacity(LibraryFilter.allCases.count)
-        for filter in LibraryFilter.allCases {
-            counts[filter] = 0
-        }
-        for bundle in store.recordings {
-            for filter in LibraryFilter.allCases where filter.matches(bundle) {
-                counts[filter, default: 0] += 1
+    private var shownRecordings: [RecordingBundle] {
+        let tokens = trimmedQuery.split(whereSeparator: \.isWhitespace).map(String.init)
+        return store.recordings
+            .filter { bundle in
+                filter.matches(bundle)
+                    && refinement.matches(bundle)
+                    && tokens.allSatisfy { matches($0, bundle) }
             }
-        }
-        return counts
-    }
-
-    @MainActor
-    private var filteredRecordings: [RecordingBundle] {
-        let tokens = trimmedQuery
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-        return store.recordings.filter { bundle in
-            guard selectedFilter.matches(bundle) else { return false }
-            guard !tokens.isEmpty else { return true }
-            return tokens.allSatisfy { Self.matchesToken($0, in: bundle) }
-        }
+            .sorted { lhs, rhs in
+                if lhs.date != rhs.date { return lhs.date > rhs.date }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedDescending
+            }
     }
 
     var body: some View {
-        let counts = filterCounts
-        let filtered = filteredRecordings
-        let groups = makeDayGroups(from: filtered)
-        let empty = emptyCount
-
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                WitnessSheetHeader(
-                    title: "Library",
-                    subtitle: "\(store.recordings.count) \(store.recordings.count == 1 ? "take" : "takes") · \(Formatters.bytes(totalBytes))",
-                    onClose: { router.activeSheet = nil },
-                    closeID: "library.close"
-                ) {
-                    offloadButton
-                }
-
-                controlsChrome(counts: counts)
-
-                Rectangle()
-                    .fill(WT.hairlineSoft)
-                    .frame(height: WT.hairlineWidth)
-
-                contentArea(groups: groups, emptyCount: empty)
-            }
+        content(shownRecordings)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let toast = localToast {
-                TimedToastView(message: toast) {
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        if store.statusToast == toast {
-                            store.statusToast = nil
-                        }
-                        localToast = nil
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
-                .transition(.opacity)
-            }
-        }
-        .background(WT.sheet.ignoresSafeArea())
-        .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .task {
-            store.backend?.refreshStorageTargets()
-            await store.backend?.refreshLibrary()
-        }
-        .onChange(of: store.recordings) { _, updated in
-            if let pending = pendingDelete, !updated.contains(where: { $0.id == pending.id }) {
-                pendingDelete = nil
-            }
-            if !store.isLoadingLibrary,
-               let inspected = inspectedBundle,
-               !updated.contains(where: { $0.id == inspected.id }) {
-                inspectedBundle = nil
-            }
-        }
-        .onChange(of: selectedFilter) { _, _ in
-            pendingDelete = nil
-        }
-        .onChange(of: router.activeSheet) { oldValue, newValue in
-            if oldValue == .library, newValue != .library {
-                inspectedBundle = nil
-                showOffload = false
-            }
-        }
-        .sheet(isPresented: $showOffload) {
-            OffloadSheetView(store: store, selectedBundle: nil) {
-                showOffload = false
-            }
-            .presentationBackground(WT.sheet)
-            .presentationDragIndicator(.visible)
-        }
-        .fullScreenCover(item: $inspectedBundle) { bundle in
-            let current = store.recordings.first(where: { $0.id == bundle.id }) ?? bundle
-            InspectorView(
-                store: store,
-                router: router,
-                bundle: current,
-                initialTab: nil,
-                onClose: {
-                    inspectedBundle = nil
-                }
-            )
-        }
-    }
-
-    // MARK: - Header & Controls Chrome
-
-    @MainActor
-    private var offloadButton: some View {
-        Button {
-            WT.hapticLight()
-            isSearchFocused = false
-            showOffload = true
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "wifi")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(store.offload.isRunning ? WT.ink : WT.inkSecondary)
-                    .frame(width: 32, height: 32)
-                    .background(WT.row, in: .circle)
-
-                if store.offload.isRunning {
-                    Circle()
-                        .fill(WT.ok)
-                        .frame(width: 7, height: 7)
-                        .overlay {
-                            Circle().stroke(WT.sheet, lineWidth: 1.5)
-                        }
-                        .offset(x: -1, y: 1)
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if !store.recordings.isEmpty {
+                    filterBar
                 }
             }
-            .frame(width: WT.hitMin, height: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .padding(.trailing, -6)
-        .accessibilityLabel(store.offload.isRunning ? "Wi-Fi offload, active" : "Wi-Fi offload")
-        .accessibilityIdentifier("library.offload")
+            .overlay(alignment: .top) { LibraryToast(store: store) }
+            .navigationTitle("Library")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "Search recordings")
+            .toolbar { toolbarContent }
+            .modifier(RecordingPrompts(store: store, state: $prompt))
+            .alert("Delete Empty Recordings?", isPresented: $confirmsDeleteEmpty) {
+                Button("Delete", role: .destructive) { deleteEmpty() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("These recordings have nothing in them.")
+            }
+            .task {
+                store.backend?.refreshStorageTargets()
+                await store.backend?.refreshLibrary()
+            }
+            .onChange(of: store.recordings) { _, recordings in
+                leaveMissingRecordings(recordings)
+            }
     }
 
-    @MainActor
-    @ViewBuilder
-    private func controlsChrome(counts: [LibraryFilter: Int]) -> some View {
-        if isCompactHeight {
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    searchBar
-                        .frame(minWidth: 200, maxWidth: .infinity)
-                    storageSelector(alignment: .trailing)
-                        .frame(maxWidth: 280, alignment: .trailing)
-                }
-                .padding(.horizontal, 16)
+    // MARK: Toolbar
 
-                filterStrip(counts: counts)
-                    .padding(.bottom, 2)
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("Close", systemImage: "xmark") {
+                router.activeSheet = nil
             }
-        } else {
-            VStack(spacing: 0) {
-                searchBar
-                    .padding(.horizontal, 16)
-
-                filterStrip(counts: counts)
-                    .padding(.top, 2)
-
-                storageSelector(alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, store.storageTargets.count > 1 ? 2 : 6)
-            }
+            .accessibilityIdentifier("library.close")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            moreMenu
         }
     }
 
-    @MainActor
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(WT.inkTertiary)
-                .padding(.leading, 12)
-                .accessibilityHidden(true)
+    private var moreMenu: some View {
+        let empties = emptyCount
 
-            TextField(
-                "Search takes, slate, notes",
-                text: $query,
-                prompt: Text("Search takes, slate, notes").foregroundStyle(WT.inkTertiary)
-            )
-            .font(.system(size: 14.5))
-            .foregroundStyle(WT.ink)
-            .tint(WT.ink)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled(true)
-            .submitLabel(.search)
-            .lineLimit(1)
-            .focused($isSearchFocused)
-            .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-            .accessibilityLabel("Search takes, slate, notes")
-            .accessibilityIdentifier("library.search")
-
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                    WT.hapticLight()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(WT.inkTertiary)
-                        .frame(width: WT.hitMin, height: WT.hitMin)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-                .accessibilityIdentifier("library.search.clear")
-            } else {
-                Spacer()
-                    .frame(width: 10)
+        return Menu {
+            Picker("View As", selection: $showsList.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
+                Label("Grid", systemImage: "square.grid.2x2").tag(false)
+                Label("List", systemImage: "list.bullet").tag(true)
             }
-        }
-        .frame(height: WT.hitMin)
-        .background {
-            RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                .fill(WT.row)
-                .overlay {
-                    RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                        .strokeBorder(
-                            isSearchFocused ? WT.hairlineStrong : WT.hairlineSoft,
-                            lineWidth: WT.hairlineWidth
-                        )
-                }
-                .frame(height: 38)
-        }
-    }
+            .pickerStyle(.inline)
 
-    @MainActor
-    private func filterStrip(counts: [LibraryFilter: Int]) -> some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ForEach(LibraryFilter.allCases) { filter in
-                    filterChip(filter, count: counts[filter] ?? 0)
+            Picker("Show Only", systemImage: "line.3.horizontal.decrease", selection: $refinement) {
+                ForEach(LibraryRefinement.allCases) { item in
+                    Text(item.label).tag(item)
                 }
             }
-            .padding(.leading, 16)
-            .padding(.trailing, 24)
-        }
-        .scrollIndicators(.hidden)
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .mask(EdgeFadeMask(leading: 12, trailing: 20))
-    }
+            .pickerStyle(.menu)
 
-    @MainActor
-    private func filterChip(_ filter: LibraryFilter, count: Int) -> some View {
-        let isSelected = selectedFilter == filter
-        let showCount = isSelected || (filter == .issues && count > 0)
-        let countColor: Color = isSelected ? WT.base.opacity(0.65) : WT.warn
-
-        return Button {
-            guard selectedFilter != filter else { return }
-            WT.hapticSelect()
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                selectedFilter = filter
+            if store.storageTargets.count > 1 {
+                storageMenu
             }
-        } label: {
-            HStack(spacing: 5) {
-                Text(filter.label)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? WT.base : WT.inkSecondary)
 
-                if showCount {
-                    Text("\(count)")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(countColor)
+            Section {
+                Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") {
+                    router.openOffload(nil)
                 }
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(isSelected ? WT.ink : WT.row, in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        isSelected ? Color.clear : WT.hairlineSoft,
-                        lineWidth: WT.hairlineWidth
-                    )
-            }
-            .frame(minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(showCount ? "\(filter.label), \(count)" : filter.label)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("library.filter.\(filter.rawValue)")
-    }
-
-    @MainActor
-    private var activeStorageInfo: (summary: String, isExternal: Bool, hasWarning: Bool) {
-        if let target = store.activeStorageTarget {
-            let detail = target.isConnected
-                ? "\(Formatters.bytes(target.freeBytes)) free"
-                : "Disconnected"
-            let hasWarning = !target.isConnected || !target.warnings.isEmpty
-            return ("\(target.name) · \(detail)", target.kind != .internalDisk, hasWarning)
-        }
-        let summary = "\(store.telemetry.storageName) · \(Formatters.bytes(store.telemetry.freeBytes)) free"
-        return (summary, store.telemetry.storageIsExternal, false)
-    }
-
-    @MainActor
-    @ViewBuilder
-    private func storageSelector(alignment: Alignment) -> some View {
-        let info = activeStorageInfo
-        let hasMultiple = store.storageTargets.count > 1
-
-        if hasMultiple {
-            Menu {
-                ForEach(store.storageTargets) { target in
-                    let isCurrent = target.id == store.activeStorageTarget?.id
-                    let isSelectable = target.kind != .avExternal || target.url != nil
-                    let detail = !isSelectable
-                        ? "Add SSD Folder in Settings"
-                        : (target.isConnected ? "\(Formatters.bytes(target.freeBytes)) free" : "Disconnected")
-                    Button {
-                        guard !isCurrent, isSelectable, target.isConnected else { return }
-                        WT.hapticSelect()
-                        pendingDelete = nil
-                        store.backend?.selectStorageTarget(id: target.id)
-                        Task { @MainActor in
-                            await store.backend?.refreshLibrary()
-                        }
-                    } label: {
-                        Label {
-                            Text("\(target.name) · \(detail)")
-                        } icon: {
-                            Image(
-                                systemName: (isCurrent && isSelectable)
-                                    ? "checkmark"
-                                    : (target.kind == .internalDisk ? "internaldrive" : "externaldrive")
-                            )
-                        }
-                    }
-                    .disabled((!target.isConnected || !isSelectable) && !isCurrent)
-                }
-            } label: {
-                storageLabel(
-                    summary: info.summary,
-                    isExternal: info.isExternal,
-                    hasWarning: info.hasWarning,
-                    hasMenu: true
-                )
-                .frame(minHeight: WT.hitMin, alignment: alignment)
-                .contentShape(Rectangle())
-            }
-            .tint(WT.ink)
-            .accessibilityLabel("Storage: \(info.summary)")
-            .accessibilityHint("Switch active storage target")
-            .accessibilityIdentifier("library.storage")
-        } else {
-            storageLabel(
-                summary: info.summary,
-                isExternal: info.isExternal,
-                hasWarning: info.hasWarning,
-                hasMenu: false
-            )
-            .frame(minHeight: isCompactHeight ? WT.hitMin : 28, alignment: alignment)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Storage: \(info.summary)")
-            .accessibilityIdentifier("library.storage")
-        }
-    }
-
-    private func storageLabel(
-        summary: String,
-        isExternal: Bool,
-        hasWarning: Bool,
-        hasMenu: Bool
-    ) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: isExternal ? "externaldrive" : "internaldrive")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WT.inkTertiary)
-
-            Text(summary)
-                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            if hasWarning {
-                Circle()
-                    .fill(WT.warn)
-                    .frame(width: 6, height: 6)
+                .accessibilityIdentifier("library.offload")
             }
 
-            if hasMenu {
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(WT.inkTertiary)
-            }
-        }
-    }
-
-    // MARK: - Inline Recovery Notice
-
-    @MainActor
-    private var recoveryDetailText: String {
-        let items = store.recoveries
-        guard let first = items.first else { return "" }
-        let firstAction = first.actions.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if items.count == 1 {
-            return firstAction.isEmpty ? first.bundleName : "\(first.bundleName) · \(firstAction)"
-        }
-        let shown = items.prefix(2).map(\.bundleName).joined(separator: ", ")
-        let extra = items.count - 2
-        let names = extra > 0 ? "\(shown) +\(extra) more" : shown
-        return firstAction.isEmpty ? names : "\(names) · \(firstAction)"
-    }
-
-    @MainActor
-    private var recoveryNotice: some View {
-        let detail = recoveryDetailText
-        return HStack(alignment: .center, spacing: 10) {
-            Circle()
-                .fill(WT.warn)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(store.recoveries.count) recovered after interruption")
-                    .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-
-                if !detail.isEmpty {
-                    Text(detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("library.recovery")
-
-            Button {
-                WT.hapticLight()
-                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                    store.recoveries.removeAll()
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(WT.inkSecondary)
-                    .frame(width: WT.hitMin, height: WT.hitMin)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WitnessPressStyle())
-            .accessibilityLabel("Dismiss recovery notice")
-            .accessibilityIdentifier("library.recovery.dismiss")
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 2)
-        .padding(.vertical, 6)
-        .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-        }
-        .transition(.opacity)
-    }
-
-    // MARK: - Main Content Area
-
-    @MainActor
-    @ViewBuilder
-    private func contentArea(groups: [DayGroup], emptyCount: Int) -> some View {
-        if store.isLoadingLibrary && store.recordings.isEmpty {
-            VStack {
-                Spacer()
-                ProgressView()
-                    .controlSize(.regular)
-                    .tint(WT.ink)
-                    .accessibilityLabel("Loading library")
-                    .accessibilityIdentifier("library.loading")
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if store.recordings.isEmpty {
-            emptyLibraryView
-        } else if groups.isEmpty {
-            emptyFilteredView
-        } else {
-            recordingsList(groups: groups, emptyCount: emptyCount)
-        }
-    }
-
-    @MainActor
-    private func recordingsList(groups: [DayGroup], emptyCount: Int) -> some View {
-        List {
-            if !store.recoveries.isEmpty {
+            if empties > 0 {
                 Section {
-                    recoveryNotice
-                        .buttonStyle(.plain)
-                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16))
-                        .listRowBackground(WT.sheet)
-                        .listRowSeparator(.hidden)
-                }
-                .listSectionSeparator(.hidden)
-            }
-
-            ForEach(groups) { group in
-                let lastID = group.items.last?.id
-                Section {
-                    ForEach(group.items) { bundle in
-                        let isConfirming = pendingDelete?.id == bundle.id
-                        let isLast = bundle.id == lastID
-
-                        LibraryRowView(
-                            store: store,
-                            bundle: bundle,
-                            isConfirmingDelete: isConfirming,
-                            isDeleting: deletingID == bundle.id,
-                            onOpen: {
-                                WT.hapticLight()
-                                isSearchFocused = false
-                                pendingDelete = nil
-                                inspectedBundle = bundle
-                            },
-                            onCancelDelete: {
-                                withAnimation(WT.motion(.spring(duration: 0.3, bounce: 0), reduce: reduceMotion)) {
-                                    pendingDelete = nil
-                                }
-                            },
-                            onConfirmDelete: {
-                                confirmDelete(bundle)
-                            }
-                        )
-                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                        .listRowBackground(WT.sheet)
-                        .listRowSeparator(.hidden, edges: .top)
-                        .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
-                        .listRowSeparatorTint(WT.hairlineSoft)
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in
-                            isConfirming ? 0 : 68
-                        }
-                        .alignmentGuide(.listRowSeparatorTrailing) { d in
-                            d[.trailing]
-                        }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            Button {
-                                WT.hapticSelect()
-                                Task { @MainActor in
-                                    await store.backend?.toggleFlag(bundle)
-                                }
-                            } label: {
-                                Label(
-                                    bundle.flagged ? "Unflag" : "Flag",
-                                    systemImage: bundle.flagged ? "flag.slash" : "flag.fill"
-                                )
-                            }
-                            .tint(WT.warn)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button {
-                                WT.hapticLight()
-                                isSearchFocused = false
-                                withAnimation(WT.motion(.spring(duration: 0.3, bounce: 0), reduce: reduceMotion)) {
-                                    pendingDelete = bundle
-                                }
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            .tint(WT.tally)
-                        }
-                    }
-                } header: {
-                    Text(group.title)
-                        .font(WT.sectionFont())
-                        .foregroundStyle(WT.inkSecondary)
-                        .textCase(nil)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .padding(.bottom, 6)
-                        .background(WT.sheet)
-                        .listRowInsets(EdgeInsets())
-                }
-                .listSectionSeparator(.hidden)
-            }
-
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(WT.sheet)
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
-        .scrollDismissesKeyboard(.interactively)
-        .contentMargins(.bottom, 16, for: .scrollContent)
-        .refreshable {
-            await store.backend?.refreshLibrary()
-        }
-        .accessibilityIdentifier("library.list")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if emptyCount > 0 {
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(WT.hairlineSoft)
-                        .frame(height: WT.hairlineWidth)
-
-                    InPlaceConfirmButton(
-                        title: "Delete \(emptyCount) empty",
-                        confirmTitle: "Delete \(emptyCount)",
-                        prompt: emptyCount == 1
-                            ? "Remove 1 empty take with no recorded media?"
-                            : "Remove \(emptyCount) empty takes with no recorded media?",
-                        symbol: "trash",
-                        accessibilityID: "library.delete_empty"
-                    ) {
-                        deleteEmpty()
+                    Button("Delete Empty Recordings", systemImage: "trash", role: .destructive) {
+                        confirmsDeleteEmpty = true
                     }
                     .disabled(isDeletingEmpty)
-                    .opacity(isDeletingEmpty ? 0.6 : 1.0)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .accessibilityIdentifier("library.delete_empty")
                 }
-                .background(WT.sheet)
-            }
-        }
-    }
-
-    // MARK: - Empty States
-
-    @MainActor
-    private var emptyLibraryView: some View {
-        centeredScrollContainer {
-            VStack(spacing: 12) {
-                WitnessMark(size: 40)
-                    .padding(.bottom, 2)
-
-                Text("No takes yet")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-                    .accessibilityIdentifier("library.empty")
-
-                Text("Recorded shots, 3D scans, HDRI probes, and room tone appear here.")
-                    .font(.system(size: 14))
-                    .foregroundStyle(WT.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 290)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                #if DEBUG || targetEnvironment(simulator)
-                seedDemoButton
-                    .padding(.top, 8)
-                #endif
-            }
-        }
-    }
-
-    #if DEBUG || targetEnvironment(simulator)
-    @MainActor
-    private var seedDemoButton: some View {
-        Button {
-            guard !isSeedingDemo else { return }
-            WT.hapticLight()
-            isSeedingDemo = true
-            Task { @MainActor in
-                await store.backend?.seedDemoBundlesIfNeeded(force: true)
-                await store.backend?.refreshLibrary()
-                isSeedingDemo = false
             }
         } label: {
-            HStack(spacing: 8) {
-                if isSeedingDemo {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(WT.ink)
-                }
-                Text(isSeedingDemo ? "Loading demo takes…" : "Load demo takes")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(WT.ink)
-            }
-            .padding(.horizontal, 18)
-            .frame(minHeight: WT.hitMin)
-            .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                    .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-            }
-            .contentShape(Rectangle())
+            Label("More", systemImage: "ellipsis")
         }
-        .buttonStyle(WitnessPressStyle())
-        .disabled(isSeedingDemo)
-        .accessibilityLabel("Load demo takes")
-        .accessibilityIdentifier("library.seed_demo")
+        .accessibilityIdentifier("library.more")
     }
-    #endif
 
-    @MainActor
-    private var emptyFilteredView: some View {
-        let subtitle: String = {
-            if !trimmedQuery.isEmpty && selectedFilter != .all {
-                return "Nothing matches “\(trimmedQuery)” in \(selectedFilter.label)."
-            }
-            if !trimmedQuery.isEmpty {
-                return "Nothing matches “\(trimmedQuery)”."
-            }
-            return "No items in \(selectedFilter.label)."
-        }()
-
-        return centeredScrollContainer {
-            VStack(spacing: 10) {
-                Image(systemName: trimmedQuery.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass")
-                    .font(.system(size: 26, weight: .regular))
-                    .foregroundStyle(WT.inkTertiary)
-                    .padding(.bottom, 2)
-                    .accessibilityHidden(true)
-
-                Text("No matching takes")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(WT.ink)
-                    .accessibilityIdentifier("library.empty_filtered")
-
-                Text(subtitle)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(WT.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 280)
-                    .fixedSize(horizontal: false, vertical: true)
-
+    private var storageMenu: some View {
+        Menu("Location", systemImage: "externaldrive") {
+            ForEach(store.storageTargets) { target in
+                let isCurrent = target.id == store.activeStorageTarget?.id
+                let isSelectable = target.kind != .avExternal || target.url != nil
                 Button {
-                    WT.hapticLight()
-                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                        query = ""
-                        selectedFilter = .all
-                        pendingDelete = nil
-                    }
+                    guard !isCurrent else { return }
+                    WT.hapticSelect()
+                    store.backend?.selectStorageTarget(id: target.id)
+                    Task { await store.backend?.refreshLibrary() }
                 } label: {
-                    Text("Clear filters")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(WT.base)
-                        .padding(.horizontal, 18)
-                        .frame(minHeight: WT.hitMin)
-                        .background(WT.ink, in: RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-                        .contentShape(Rectangle())
+                    if isCurrent { Image(systemName: "checkmark") }
+                    Text(target.name)
+                    Text(storageDetail(target, isSelectable: isSelectable))
                 }
-                .buttonStyle(WitnessPressStyle())
-                .padding(.top, 8)
-                .accessibilityLabel("Clear filters")
-                .accessibilityIdentifier("library.clear_filters")
+                .disabled(!isCurrent && (!target.isConnected || !isSelectable))
             }
         }
+        .accessibilityIdentifier("library.storage")
     }
 
-    @MainActor
-    private func centeredScrollContainer<Content: View>(
-        @ViewBuilder content: @escaping () -> Content
-    ) -> some View {
-        GeometryReader { geo in
-            ScrollView {
-                VStack(spacing: 0) {
-                    if !store.recoveries.isEmpty {
-                        recoveryNotice
-                            .padding(.horizontal, 16)
-                            .padding(.top, 12)
+    private func storageDetail(_ target: StorageTarget, isSelectable: Bool) -> String {
+        if !isSelectable { return "Add this drive in Settings" }
+        return target.isConnected ? "\(Formatters.bytes(target.freeBytes)) free" : "Not connected"
+    }
+
+    // MARK: Filters
+
+    private var filterBar: some View {
+        VStack(spacing: 0) {
+            Picker("Show", selection: $filter.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
+                ForEach(LibraryFilter.allCases) { item in
+                    Text(item.label).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityIdentifier("library.filter")
+
+            if refinement != .none {
+                Button {
+                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { refinement = .none }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Showing only: \(refinement.label)")
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 24)
-                    content()
-                        .padding(.horizontal, 24)
-                    Spacer(minLength: 32)
+                    .font(.footnote.weight(.medium))
+                    .frame(minHeight: WT.hitMin)
+                    .contentShape(.rect)
                 }
-                .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Showing only \(refinement.label). Show everything")
+                .accessibilityIdentifier("library.refinement.clear")
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .refreshable {
-                await store.backend?.refreshLibrary()
+        }
+        .frame(maxWidth: 480)
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, refinement == .none ? 8 : 0)
+    }
+
+    // MARK: Content
+
+    @ViewBuilder
+    private func content(_ shown: [RecordingBundle]) -> some View {
+        if store.recordings.isEmpty {
+            if store.isLoadingLibrary {
+                ProgressView()
+                    .accessibilityLabel("Loading recordings")
+                    .accessibilityIdentifier("library.loading")
+            } else {
+                emptyLibrary
             }
+        } else if shown.isEmpty {
+            noMatches
+        } else if showsList {
+            list(shown)
+        } else {
+            grid(shown)
         }
     }
 
-    // MARK: - Actions & Helpers
+    private var gridColumns: [GridItem] {
+        let gap: CGFloat = 14
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: gap)]
+        }
+        // Two big posters in portrait, three or four in landscape.
+        let minimum: CGFloat = verticalSizeClass == .compact ? 190 : 150
+        return [GridItem(.adaptive(minimum: minimum, maximum: 320), spacing: gap, alignment: .top)]
+    }
 
-    @MainActor
-    private func confirmDelete(_ bundle: RecordingBundle) {
-        guard deletingID == nil else { return }
-        WT.hapticNotify(.warning)
-        deletingID = bundle.id
-        let cacheKey = ThumbnailCache.key(for: bundle)
-        Task { @MainActor in
-            await store.backend?.deleteRecording(bundle)
-            ThumbnailCache.shared.removeImage(forKey: cacheKey)
-            deletingID = nil
-            if pendingDelete?.id == bundle.id {
+    private func grid(_ shown: [RecordingBundle]) -> some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                notices
+
+                LazyVGrid(columns: gridColumns, spacing: 20) {
+                    ForEach(shown) { bundle in
+                        Button {
+                            router.pushTake(bundle)
+                        } label: {
+                            PosterCard(store: store, bundle: bundle)
+                        }
+                        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
+                        .contextMenu { actions(for: bundle) }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityIdentifier("library.card.\(bundle.name)")
+                    }
+                }
+
+                footer(shown)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .all)
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await store.backend?.refreshLibrary() }
+        .accessibilityIdentifier("library.grid")
+    }
+
+    private func list(_ shown: [RecordingBundle]) -> some View {
+        List {
+            Group {
+                notices
+
+                ForEach(shown) { bundle in
+                    row(bundle)
+                        .listRowSeparator(bundle.id == shown.first?.id ? .hidden : .automatic, edges: .top)
+                }
+
+                footer(shown)
+                    .listRowSeparator(.hidden)
+            }
+            .listRowBackground(Color.clear)
+        }
+        .listStyle(.plain)
+        .witnessSheetForm()
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await store.backend?.refreshLibrary() }
+        .accessibilityIdentifier("library.list")
+    }
+
+    private func row(_ bundle: RecordingBundle) -> some View {
+        Button {
+            router.pushTake(bundle)
+        } label: {
+            RecordingRow(store: store, bundle: bundle)
+        }
+        .buttonStyle(.plain)
+        .contextMenu { actions(for: bundle) }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button(circleTitle(bundle), systemImage: circleSymbol(bundle)) { toggleCircle(bundle) }
+                .tint(.gray)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            // No destructive role here: the row must stay until the person confirms.
+            Button("Delete", systemImage: "trash") { prompt.deleting = bundle }
+                .tint(.red)
+            Button("Export", systemImage: "square.and.arrow.up") { router.openExport(bundle) }
+                .tint(.gray)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("library.row.\(bundle.name)")
+    }
+
+    private func footer(_ shown: [RecordingBundle]) -> some View {
+        let bytes = shown.reduce(Int64(0)) { $0 + max(0, $1.sizeBytes) }
+        return Text("\(shown.count) \(shown.count == 1 ? "recording" : "recordings") · \(Formatters.bytes(bytes))")
+            .font(.footnote)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .accessibilityIdentifier("library.footer")
+    }
+
+    // MARK: Notices
+
+    /// Shown only when there is something to act on.
+    @ViewBuilder
+    private var notices: some View {
+        if let storageWarning {
+            LibraryNotice(symbol: "externaldrive.badge.exclamationmark", text: storageWarning)
+                .listRowSeparator(.hidden)
+                .accessibilityIdentifier("library.storage_warning")
+        }
+        if !store.recoveries.isEmpty {
+            LibraryNotice(
+                symbol: "arrow.counterclockwise",
+                text: store.recoveries.count == 1
+                    ? "1 recording was recovered after an interruption."
+                    : "\(store.recoveries.count) recordings were recovered after an interruption.",
+                onDismiss: {
+                    withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
+                        store.recoveries.removeAll()
+                    }
+                }
+            )
+            .listRowSeparator(.hidden)
+            .accessibilityIdentifier("library.recovery")
+        }
+    }
+
+    private var storageWarning: String? {
+        guard let target = store.activeStorageTarget else { return nil }
+        if !target.isConnected { return "\(target.name) isn’t connected." }
+        let lowSpace: Int64 = 5_000_000_000
+        guard target.totalBytes > 0, target.freeBytes < lowSpace else { return nil }
+        let place = target.kind == .internalDisk ? "this iPhone" : target.name
+        return "Only \(Formatters.bytes(target.freeBytes)) left on \(place)."
+    }
+
+    // MARK: Empty states
+
+    private var emptyLibrary: some View {
+        ContentUnavailableView {
+            Label("No recordings yet", systemImage: "film.stack")
+        } description: {
+            Text("Everything you film or scan appears here.")
+        } actions: {
+            Button("Start Recording") { router.activeSheet = nil }
+                .witnessProminent()
+                .accessibilityIdentifier("library.start")
+
+            #if DEBUG || targetEnvironment(simulator)
+            Button(isSeedingDemo ? "Loading Demo Takes…" : "Load Demo Takes") { seedDemo() }
+                .buttonStyle(.glass)
+                .controlSize(.large)
+                .disabled(isSeedingDemo)
+                .accessibilityIdentifier("library.seed_demo")
+            #endif
+        }
+        .accessibilityIdentifier("library.empty")
+    }
+
+    private var noMatches: some View {
+        ContentUnavailableView {
+            Label(
+                trimmedQuery.isEmpty ? "Nothing here yet" : "No results for “\(trimmedQuery)”",
+                systemImage: trimmedQuery.isEmpty ? "square.stack" : "magnifyingglass"
+            )
+        } description: {
+            Text(trimmedQuery.isEmpty
+                ? "No recordings match this filter."
+                : "Check the spelling or try another word.")
+        } actions: {
+            Button("Show All Recordings") {
                 withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                    pendingDelete = nil
+                    query = ""
+                    filter = .all
+                    refinement = .none
                 }
             }
+            .accessibilityIdentifier("library.clear_filters")
         }
+        .accessibilityIdentifier("library.empty_filtered")
     }
 
-    @MainActor
+    // MARK: Actions
+
+    /// The same five actions for posters and rows.
+    @ViewBuilder
+    private func actions(for bundle: RecordingBundle) -> some View {
+        Button("Export", systemImage: "square.and.arrow.up") { router.openExport(bundle) }
+        Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") { router.openOffload(bundle) }
+        Button(circleTitle(bundle), systemImage: circleSymbol(bundle)) { toggleCircle(bundle) }
+        Button("Rename", systemImage: "pencil") { prompt.rename(bundle, setup: store.setupMode) }
+        Divider()
+        Button("Delete", systemImage: "trash", role: .destructive) { prompt.deleting = bundle }
+    }
+
+    private func circleTitle(_ bundle: RecordingBundle) -> String {
+        bundle.flagged ? "Remove Circle" : "Circle Take"
+    }
+
+    private func circleSymbol(_ bundle: RecordingBundle) -> String {
+        bundle.flagged ? "circle.slash" : "checkmark.circle"
+    }
+
+    private func toggleCircle(_ bundle: RecordingBundle) {
+        WT.hapticSelect()
+        Task { await store.backend?.toggleFlag(bundle) }
+    }
+
     private func deleteEmpty() {
         guard !isDeletingEmpty else { return }
         isDeletingEmpty = true
-        Task { @MainActor in
+        Task {
             let removed = await store.backend?.deleteEmptyRecordings() ?? 0
             isDeletingEmpty = false
-            let message: String
-            if removed == 0 {
-                message = "No empty takes to delete"
-            } else if removed == 1 {
-                message = "Deleted 1 empty take"
-            } else {
-                message = "Deleted \(removed) empty takes"
-            }
-            store.showToast(message)
-            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                localToast = message
-            }
+            store.showToast(removed == 1 ? "Deleted 1 empty recording" : "Deleted \(removed) empty recordings")
         }
     }
 
-    @MainActor
-    private func makeDayGroups(from bundles: [RecordingBundle]) -> [DayGroup] {
-        guard !bundles.isEmpty else { return [] }
-        let calendar = Calendar.current
-        let grouped = Dictionary(grouping: bundles) { calendar.startOfDay(for: $0.date) }
-        return grouped.keys
-            .sorted(by: >)
-            .map { dayStart in
-                let items = (grouped[dayStart] ?? []).sorted { lhs, rhs in
-                    if lhs.date != rhs.date { return lhs.date > rhs.date }
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedDescending
-                }
-                return DayGroup(
-                    dayStart: dayStart,
-                    title: LibraryDateFormatters.dayTitle(for: dayStart, calendar: calendar),
-                    items: items
-                )
+    /// Steps back when an open recording has gone, such as after Delete or unplugging a drive.
+    private func leaveMissingRecordings(_ recordings: [RecordingBundle]) {
+        guard !store.isLoadingLibrary, !router.libraryPath.isEmpty else { return }
+        let ids = Set(recordings.map(\.id))
+        let isGone = router.libraryPath.contains { route in
+            switch route {
+            case .take(let bundle), .files(let bundle): !ids.contains(bundle.id)
             }
+        }
+        if isGone { router.libraryPath = [] }
     }
 
-    private static func matchesToken(_ token: String, in bundle: RecordingBundle) -> Bool {
-        if bundle.name.localizedCaseInsensitiveContains(token) { return true }
-        if let slate = bundle.slateCode, slate.localizedCaseInsensitiveContains(token) { return true }
-        if bundle.notes.localizedCaseInsensitiveContains(token) { return true }
-        if bundle.formatSummary.localizedCaseInsensitiveContains(token) { return true }
-        if bundle.modeName.localizedCaseInsensitiveContains(token) { return true }
-        return false
+    #if DEBUG || targetEnvironment(simulator)
+    private func seedDemo() {
+        guard !isSeedingDemo else { return }
+        isSeedingDemo = true
+        Task {
+            await store.backend?.seedDemoBundlesIfNeeded(force: true)
+            await store.backend?.refreshLibrary()
+            isSeedingDemo = false
+        }
+    }
+    #endif
+
+    private func matches(_ token: String, _ bundle: RecordingBundle) -> Bool {
+        let words = [
+            bundle.displayTitle(for: store.setupMode), bundle.contentsLine, bundle.slateCode ?? "",
+            bundle.notes, bundle.name, bundle.formatSummary,
+        ]
+        return words.contains { $0.localizedCaseInsensitiveContains(token) }
     }
 
-    private static func isEmptyBundle(_ b: RecordingBundle) -> Bool {
-        BundleLibrary.isEmptyBundle(b)
-    }
-
-    /// Returns `true` when `audio/` contains any non-empty (`> 44` B) `.wav` or `.caf` stem
-    /// (such as standalone wild tracks `audio/wild_*.wav`), which are not yet flagged by
-    /// `hasRoomTone` / `hasIR` on `RecordingBundle`.
+    /// True when the audio folder holds a real sound file, such as a wild track with no flag of its own.
     static func hasAudioStems(in bundle: RecordingBundle) -> Bool {
-        let audioDir = bundle.url.appending(path: "audio")
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: audioDir,
-            includingPropertiesForKeys: keys,
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: bundle.url.appending(path: "audio"),
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
-        ) else {
-            return false
+        )) ?? []
+        return files.contains { file in
+            guard ["wav", "caf"].contains(file.pathExtension.lowercased()),
+                  let values = try? file.resourceValues(forKeys: keys) else { return false }
+            return values.isRegularFile == true && (values.fileSize ?? 0) > 44
         }
-        let keySet = Set(keys)
-        for file in entries {
-            let ext = file.pathExtension.lowercased()
-            guard ext == "wav" || ext == "caf" else { continue }
-            guard let vals = try? file.resourceValues(forKeys: keySet),
-                  vals.isRegularFile == true,
-                  let size = vals.fileSize,
-                  size > 44 else {
-                continue
-            }
-            return true
-        }
-        return false
     }
 }
 
-// MARK: - Filter & Grouping Models
+// MARK: - Filters
 
 private enum LibraryFilter: String, CaseIterable, Identifiable {
-    case all
-    case takes
-    case scans
-    case hdri
-    case audio
-    case flagged
-    case issues
+    case all, takes, scans, light
 
     var id: String { rawValue }
-
     var label: String {
         switch self {
         case .all: "All"
         case .takes: "Takes"
         case .scans: "Scans"
-        case .hdri: "HDRI"
-        case .audio: "Audio"
-        case .flagged: "Flagged"
-        case .issues: "Issues"
+        case .light: "Light"
         }
     }
 
-    func matches(_ b: RecordingBundle) -> Bool {
+    func matches(_ bundle: RecordingBundle) -> Bool {
         switch self {
-        case .all:
-            return true
-        case .takes:
-            return b.hasVideo
-        case .scans:
-            return b.hasMesh || b.hasObjectScan || b.hasRoomPlan || b.hasFaceScan
-        case .hdri:
-            return b.hasHDRI || b.hasCleanPlate
-        case .audio:
-            return b.hasRoomTone || b.hasIR || LibraryView.hasAudioStems(in: b)
-        case .flagged:
-            return b.flagged
-        case .issues:
-            return b.health != .clean || b.unfinished || b.recovered
+        case .all: true
+        case .takes: bundle.hasVideo && !bundle.isScan
+        case .scans: bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan || bundle.hasFaceScan
+        case .light: bundle.hasHDRI || bundle.hasCleanPlate
         }
     }
 }
 
-private struct DayGroup: Identifiable {
-    let dayStart: Date
+/// Less common filters, kept in the menu.
+private enum LibraryRefinement: String, CaseIterable, Identifiable {
+    case none, sound, circled, attention
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .none: "Everything"
+        case .sound: "Sound"
+        case .circled: "Circled"
+        case .attention: "Needs Attention"
+        }
+    }
+
+    @MainActor
+    func matches(_ bundle: RecordingBundle) -> Bool {
+        switch self {
+        case .none: true
+        case .sound: bundle.hasRoomTone || bundle.hasIR || LibraryView.hasAudioStems(in: bundle)
+        case .circled: bundle.flagged
+        case .attention: RecordingFacts.needsAttention(bundle)
+        }
+    }
+}
+
+// MARK: - Facts shared by posters and rows
+
+private struct RecordingFacts {
+    let bundle: RecordingBundle
     let title: String
-    let items: [RecordingBundle]
-    var id: Date { dayStart }
-}
 
-@MainActor
-private enum LibraryDateFormatters {
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .none
-        return f
-    }()
-
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .none
-        f.timeStyle = .short
-        return f
-    }()
-
-    static func dayTitle(for date: Date, calendar: Calendar) -> String {
-        if calendar.isDateInToday(date) { return "Today" }
-        if calendar.isDateInYesterday(date) { return "Yesterday" }
-        return dayFormatter.string(from: date)
+    init(_ bundle: RecordingBundle, setup: AppSetupMode) {
+        self.bundle = bundle
+        title = bundle.displayTitle(for: setup)
     }
 
-    static func timeString(from date: Date) -> String {
-        timeFormatter.string(from: date)
+    static func needsAttention(_ bundle: RecordingBundle) -> Bool {
+        bundle.health != .clean || bundle.unfinished
+    }
+
+    var length: String? {
+        guard bundle.durationSeconds.isFinite, bundle.durationSeconds > 0 else { return nil }
+        return Formatters.duration(bundle.durationSeconds)
+    }
+
+    /// Bottom corner of a poster: what it is, or how long it runs.
+    var badge: String? {
+        if bundle.isScan { return "3D" }
+        if bundle.isLightOnly { return "Light" }
+        return length
+    }
+
+    var day: String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(bundle.date) {
+            return bundle.date.formatted(date: .omitted, time: .shortened)
+        }
+        if calendar.isDate(bundle.date, equalTo: .now, toGranularity: .year) {
+            return bundle.date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return bundle.date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+
+    var factLine: String {
+        [length, Formatters.bytes(bundle.sizeBytes), day].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var spoken: String {
+        var words = [title, bundle.contentsLine]
+        if let length { words.append(length) }
+        words.append(Formatters.bytes(bundle.sizeBytes))
+        words.append(day)
+        if bundle.flagged { words.append("Circled") }
+        if Self.needsAttention(bundle) { words.append("Needs attention") }
+        return words.joined(separator: ", ")
     }
 }
 
-// MARK: - Row View
+// MARK: - Poster
 
-@MainActor
-private struct LibraryRowView: View {
+private struct PosterCard: View {
     let store: WitnessStore
     let bundle: RecordingBundle
-    let isConfirmingDelete: Bool
-    let isDeleting: Bool
-    let onOpen: () -> Void
-    let onCancelDelete: () -> Void
-    let onConfirmDelete: () -> Void
 
-    private var trimmedSlate: String {
-        bundle.slateCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    var body: some View {
+        let facts = RecordingFacts(bundle, setup: store.setupMode)
+
+        VStack(alignment: .leading, spacing: 8) {
+            RecordingPicture(store: store, bundle: bundle, cornerRadius: 16) {
+                PosterMarks(bundle: bundle, badge: facts.badge)
+            }
+            .aspectRatio(4.0 / 3.0, contentMode: .fit)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(facts.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                    Text(facts.day)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .layoutPriority(1)
+                }
+                Text(bundle.contentsLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .monospacedDigit()
+            .lineLimit(1)
+            .padding(.horizontal, 2)
+        }
+        .contentShape(.rect)
+        .contentShape(.contextMenuPreview, .rect(cornerRadius: 16, style: .continuous))
     }
+}
 
-    private var trimmedNotes: String {
-        bundle.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+/// Length and state over the bottom of a poster, on a soft scrim so they read over any picture.
+private struct PosterMarks: View {
+    let bundle: RecordingBundle
+    let badge: String?
 
-    private var timeText: String {
-        LibraryDateFormatters.timeString(from: bundle.date)
-    }
-
-    private var primaryTitle: String {
-        trimmedSlate.isEmpty ? timeText : trimmedSlate
-    }
-
-    private var inlineQualifiers: String {
-        var tags: [String] = []
-        if bundle.isExternal { tags.append("SSD") }
-        if bundle.recovered {
-            tags.append("Recovered")
-        } else if bundle.unfinished {
-            tags.append("Unfinished")
-        }
-        if bundle.isSimulated { tags.append("Sim") }
-        guard !tags.isEmpty else { return "" }
-        return "· " + tags.joined(separator: " · ")
-    }
-
-    private var metadataText: String {
-        var parts: [String] = []
-        let format = bundle.formatSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !format.isEmpty { parts.append(format) }
-        if bundle.durationSeconds.isFinite, bundle.durationSeconds > 0 {
-            parts.append(Formatters.duration(bundle.durationSeconds))
-        }
-        parts.append(Formatters.bytes(bundle.sizeBytes))
-        return parts.joined(separator: " · ")
-    }
-
-    private var assetEntries: [(symbol: String, name: String)] {
-        var out: [(String, String)] = []
-        if bundle.hasVideo {
-            out.append(("video", "video"))
-        }
-        if bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan || bundle.hasFaceScan {
-            out.append(("cube", "3D scan"))
-        }
-        if bundle.hasDepth {
-            out.append(("square.3.layers.3d", "depth"))
-        }
-        if bundle.hasHDRI {
-            out.append(("sun.max", "HDRI"))
-        }
-        if bundle.hasRoomTone || bundle.hasIR {
-            out.append(("waveform", "audio"))
-        }
-        return out
-    }
-
-    private var accessibilitySummary: String {
-        var parts: [String] = []
-        if !trimmedSlate.isEmpty {
-            parts.append(trimmedSlate)
-            parts.append(timeText)
-        } else {
-            parts.append(timeText)
-        }
-        if bundle.flagged { parts.append("Flagged") }
-        parts.append("Health \(bundle.health.rawValue.lowercased())")
-        let format = bundle.formatSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !format.isEmpty { parts.append(format) }
-        if bundle.durationSeconds.isFinite, bundle.durationSeconds > 0 {
-            parts.append(Formatters.duration(bundle.durationSeconds))
-        }
-        parts.append(Formatters.bytes(bundle.sizeBytes))
-        if bundle.isExternal { parts.append("External SSD") }
-        if bundle.recovered {
-            parts.append("Recovered")
-        } else if bundle.unfinished {
-            parts.append("Unfinished")
-        }
-        if bundle.isSimulated { parts.append("Simulated") }
-        let names = assetEntries.map(\.name)
-        if !names.isEmpty {
-            parts.append("Includes " + names.joined(separator: ", "))
-        }
-        if !trimmedNotes.isEmpty {
-            parts.append(trimmedNotes)
-        }
-        return parts.joined(separator: ", ")
+    private var hasMarks: Bool {
+        badge != nil || bundle.flagged || RecordingFacts.needsAttention(bundle)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if isConfirmingDelete {
-                rowContent
-                    .opacity(0.75)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(accessibilitySummary)
-
-                deleteConfirmationBar
-                    .transition(.opacity)
-            } else {
-                Button(action: onOpen) {
-                    rowContent
-                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                        .contentShape(Rectangle())
+        if hasMarks {
+            HStack(spacing: 6) {
+                if bundle.flagged {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.white)
                 }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(accessibilitySummary)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier("library.row.\(bundle.name)")
-            }
-        }
-    }
-
-    private var rowContent: some View {
-        HStack(alignment: .center, spacing: 12) {
-            LibraryThumbnailView(store: store, bundle: bundle)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 8) {
-                    titleLine
-                    Spacer(minLength: 0)
-                    trailingTop
-                        .fixedSize()
-                        .layoutPriority(1)
+                if RecordingFacts.needsAttention(bundle) {
+                    AttentionMark(grade: bundle.health)
                 }
-
-                HStack(alignment: .center, spacing: 8) {
-                    Text(metadataText)
-                        .font(.system(size: 12.5).monospacedDigit())
-                        .foregroundStyle(WT.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 0)
-
-                    let glyphs = assetEntries
-                    if !glyphs.isEmpty {
-                        HStack(spacing: 4.5) {
-                            ForEach(glyphs, id: \.symbol) { entry in
-                                Image(systemName: entry.symbol)
-                                    .font(.system(size: 10, weight: .regular))
-                                    .foregroundStyle(WT.inkTertiary)
-                            }
-                        }
-                        .fixedSize()
-                        .layoutPriority(1)
-                        .accessibilityHidden(true)
-                    }
-                }
-
-                if !trimmedNotes.isEmpty {
-                    Text(trimmedNotes)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Spacer(minLength: 0)
+                if let badge {
+                    Text(badge)
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
                 }
             }
-        }
-    }
-
-    private var titleLine: some View {
-        let slate = trimmedSlate
-        let time = timeText
-        let qualifiers = inlineQualifiers
-
-        return HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if !slate.isEmpty {
-                Text(slate)
-                    .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(2)
-
-                if qualifiers.isEmpty {
-                    Text(time)
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    Text("\(Text(time).font(.system(size: 12).monospacedDigit())) \(Text(qualifiers).font(.system(size: 11)))")
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            } else {
-                Text(time)
-                    .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                    .layoutPriority(2)
-
-                if !qualifiers.isEmpty {
-                    Text(qualifiers)
-                        .font(.system(size: 11))
-                        .foregroundStyle(WT.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+            .font(.footnote.weight(.semibold))
+            .padding(.horizontal, 10)
+            .padding(.top, 22)
+            .padding(.bottom, 8)
+            .background {
+                LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom)
             }
-        }
-    }
-
-    private var trailingTop: some View {
-        HStack(spacing: 6) {
-            if bundle.flagged {
-                Image(systemName: "flag.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(WT.warn)
-                    .accessibilityHidden(true)
-            }
-            HealthBadge(grade: bundle.health)
-        }
-    }
-
-    private var deleteConfirmationBar: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Delete \(primaryTitle) (\(Formatters.bytes(bundle.sizeBytes)))? This permanently removes the .witness bundle.")
-                .font(.system(size: 13.5).monospacedDigit())
-                .foregroundStyle(WT.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("library.delete.prompt")
-
-            HStack(spacing: 8) {
-                Button(action: onCancelDelete) {
-                    Text("Cancel")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(WT.ink)
-                        .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                        .background(WT.row, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isDeleting)
-                .accessibilityIdentifier("library.delete.cancel")
-
-                Button(action: onConfirmDelete) {
-                    HStack(spacing: 6) {
-                        if isDeleting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        }
-                        Text("Delete")
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: WT.hitMin)
-                    .background(WT.tally, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isDeleting)
-                .accessibilityIdentifier("library.delete.confirm")
-            }
-        }
-        .padding(12)
-        .background(WT.tally.opacity(0.10), in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                .strokeBorder(WT.tally.opacity(0.30), lineWidth: 1)
+            .frame(maxHeight: .infinity, alignment: .bottom)
         }
     }
 }
 
-// MARK: - Async Thumbnail & Cache
+private struct AttentionMark: View {
+    let grade: HealthGrade
 
-private final class ThumbnailCache: @unchecked Sendable {
-    static let shared = ThumbnailCache()
+    var body: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(grade == .drops ? WT.tally : WT.caution)
+    }
+}
+
+// MARK: - Row
+
+private struct RecordingRow: View {
+    let store: WitnessStore
+    let bundle: RecordingBundle
+
+    var body: some View {
+        let facts = RecordingFacts(bundle, setup: store.setupMode)
+
+        HStack(spacing: 14) {
+            RecordingPicture(store: store, bundle: bundle, cornerRadius: 10) { EmptyView() }
+                .frame(width: 84, height: 56)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(facts.title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                    if bundle.flagged {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.primary)
+                    }
+                    if RecordingFacts.needsAttention(bundle) {
+                        AttentionMark(grade: bundle.health)
+                    }
+                }
+                .imageScale(.small)
+                Text(bundle.contentsLine)
+                Text(facts.factLine)
+                    .monospacedDigit()
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+        .contentShape(.rect)
+    }
+}
+
+// MARK: - Picture
+
+private struct RecordingPicture<Marks: View>: View {
+    let store: WitnessStore
+    let bundle: RecordingBundle
+    let cornerRadius: CGFloat
+    @ViewBuilder let marks: () -> Marks
+
+    @Environment(\.libraryZoom) private var zoom
+    @State private var loaded: (key: String, image: UIImage)?
+
+    private var key: String { PosterCache.key(for: bundle) }
+
+    private var image: UIImage? {
+        if let loaded, loaded.key == key { return loaded.image }
+        return PosterCache.shared.image(forKey: key)
+    }
+
+    private var symbol: String {
+        if bundle.isScan { return "cube" }
+        if bundle.hasVideo { return "film" }
+        if bundle.isLightOnly { return "sun.max" }
+        if bundle.hasDepth { return "square.3.layers.3d" }
+        return "waveform"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Color.clear
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Rectangle()
+                        .fill(.quaternary)
+                        .overlay {
+                            Image(systemName: symbol)
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                        }
+                }
+            }
+            .overlay { marks() }
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1) }
+            .modifier(ZoomSource(id: bundle.id, namespace: zoom, cornerRadius: cornerRadius))
+            .accessibilityHidden(true)
+            .task(id: key) { await load() }
+    }
+
+    /// Cancelled by SwiftUI when the cell scrolls away.
+    private func load() async {
+        let key = key
+        if let cached = PosterCache.shared.image(forKey: key) {
+            loaded = (key, cached)
+            return
+        }
+        var picture = await store.backend?.loadThumbnail(for: bundle, maxSize: 512)
+        guard !Task.isCancelled else { return }
+        if picture == nil { picture = await ModelPoster.make(for: bundle) }
+        guard !Task.isCancelled, let picture else { return }
+        PosterCache.shared.setImage(picture, forKey: key)
+        loaded = (key, picture)
+    }
+}
+
+/// Lets a take zoom out of its own poster. Does nothing outside the Library's stack.
+private struct ZoomSource: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID?
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.matchedTransitionSource(id: id, in: namespace) {
+                $0.clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// Room and object scans have no photo of their own, so their poster is drawn from the 3D model.
+private enum ModelPoster {
+    static func make(for bundle: RecordingBundle) async -> UIImage? {
+        guard bundle.hasRoomPlan || bundle.hasObjectScan else { return nil }
+        let models = ["scan/object/object.usdz", "scan/roomplan/room.usdz", "scan/roomplan/room_parametric.usdz"]
+        guard let url = models
+            .map({ bundle.url.appending(path: $0) })
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: 512, height: 384),
+            scale: 1,
+            representationTypes: .thumbnail
+        )
+        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+    }
+}
+
+private final class PosterCache: @unchecked Sendable {
+    static let shared = PosterCache()
     private let cache = NSCache<NSString, UIImage>()
 
     private init() {
         cache.countLimit = 200
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.totalCostLimit = 96 * 1024 * 1024
     }
 
+    /// Changes whenever something is added to the recording, so its poster is drawn again.
     static func key(for bundle: RecordingBundle) -> String {
-        let video = bundle.primaryVideoURL?.lastPathComponent ?? ""
-        let flags = "\(bundle.hasVideo ? 1 : 0)\(bundle.hasHDRI ? 1 : 0)\(bundle.hasMesh ? 1 : 0)\(bundle.hasCleanPlate ? 1 : 0)\(bundle.hasObjectScan ? 1 : 0)\(bundle.hasRoomPlan ? 1 : 0)\(bundle.hasFaceScan ? 1 : 0)\(bundle.unfinished ? 1 : 0)\(bundle.recovered ? 1 : 0)"
-        return "\(bundle.id)#\(video)#\(flags)#\(bundle.sizeBytes)"
+        let flags = [
+            bundle.hasVideo, bundle.hasHDRI, bundle.hasMesh, bundle.hasCleanPlate, bundle.hasObjectScan,
+            bundle.hasRoomPlan, bundle.hasFaceScan, bundle.unfinished, bundle.recovered,
+        ]
+        let flagText = flags.map { $0 ? "1" : "0" }.joined()
+        return "\(bundle.id)#\(bundle.primaryVideoURL?.lastPathComponent ?? "")#\(flagText)"
     }
 
     func image(forKey key: String) -> UIImage? {
@@ -1321,79 +845,120 @@ private final class ThumbnailCache: @unchecked Sendable {
     }
 
     func setImage(_ image: UIImage, forKey key: String) {
-        let widthPx = image.size.width * image.scale
-        let heightPx = image.size.height * image.scale
-        let cost = max(1, Int(widthPx * heightPx * 4))
-        cache.setObject(image, forKey: key as NSString, cost: cost)
-    }
-
-    func removeImage(forKey key: String) {
-        cache.removeObject(forKey: key as NSString)
+        let pixels = image.size.width * image.scale * image.size.height * image.scale
+        cache.setObject(image, forKey: key as NSString, cost: max(1, Int(pixels * 4)))
     }
 }
 
-@MainActor
-private struct LibraryThumbnailView: View {
+// MARK: - Notice
+
+private struct LibraryNotice: View {
+    let symbol: String
+    let text: String
+    var onDismiss: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(WT.caution)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.subheadline)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: WT.hitMin, height: WT.hitMin)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, onDismiss == nil ? 14 : 2)
+        .frame(minHeight: WT.hitMin)
+        .padding(.vertical, 4)
+        .background(.quaternary, in: .rect(cornerRadius: 14, style: .continuous))
+    }
+}
+
+// MARK: - Rename & Delete (shared with take detail)
+
+struct RecordingPromptState {
+    var renaming: RecordingBundle?
+    var deleting: RecordingBundle?
+    var name = ""
+
+    mutating func rename(_ bundle: RecordingBundle, setup: AppSetupMode) {
+        name = bundle.displayTitle(for: setup)
+        renaming = bundle
+    }
+}
+
+struct RecordingPrompts: ViewModifier {
     let store: WitnessStore
-    let bundle: RecordingBundle
+    @Binding var state: RecordingPromptState
+    /// Runs just before the files go, so playback can let go of them.
+    var willDelete: () -> Void = {}
 
-    @State private var loaded: (key: String, image: UIImage)?
-
-    private var cacheKey: String {
-        ThumbnailCache.key(for: bundle)
+    private var isRenaming: Binding<Bool> {
+        Binding(get: { state.renaming != nil }, set: { if !$0 { state.renaming = nil } })
     }
 
-    private var displayedImage: UIImage? {
-        if let loaded, loaded.key == cacheKey {
-            return loaded.image
-        }
-        return ThumbnailCache.shared.image(forKey: cacheKey)
+    private var isDeleting: Binding<Bool> {
+        Binding(get: { state.deleting != nil }, set: { if !$0 { state.deleting = nil } })
     }
 
-    private var fallbackSymbol: String {
-        if bundle.hasVideo { return "film" }
-        if bundle.hasHDRI { return "sun.max" }
-        if bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan || bundle.hasFaceScan {
-            return "cube"
-        }
-        if bundle.hasRoomTone || bundle.hasIR || LibraryView.hasAudioStems(in: bundle) { return "waveform" }
-        return "doc"
+    func body(content: Content) -> some View {
+        content
+            .alert("Rename Recording", isPresented: isRenaming, presenting: state.renaming) { bundle in
+                TextField("Name", text: $state.name)
+                    .textInputAutocapitalization(.words)
+                    .accessibilityIdentifier("recording.rename.field")
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    let name = state.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Saving the suggested name unchanged should not turn it into a custom one.
+                    guard name != bundle.displayTitle(for: store.setupMode) else { return }
+                    Task { _ = await store.backend?.renameRecording(bundle, to: name) }
+                }
+            }
+            .alert("Delete Recording?", isPresented: isDeleting, presenting: state.deleting) { bundle in
+                Button("Delete", role: .destructive) {
+                    willDelete()
+                    Task { await store.backend?.deleteRecording(bundle) }
+                }
+                .accessibilityIdentifier("recording.delete.confirm")
+                Button("Cancel", role: .cancel) {}
+            } message: { bundle in
+                Text("This recording will be deleted from your \(bundle.isExternal ? "drive" : "iPhone").")
+            }
     }
+}
+
+// MARK: - Toast
+
+/// RootView leaves toasts to the Library, so each of its screens shows its own.
+struct LibraryToast: View {
+    let store: WitnessStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            WT.row
-            if let image = displayedImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                Image(systemName: fallbackSymbol)
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(WT.inkTertiary)
-            }
-        }
-        .frame(width: 56, height: 56)
-        .clipShape(RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-        }
-        .accessibilityHidden(true)
-        .task(id: cacheKey) {
-            let key = cacheKey
-            if let cached = ThumbnailCache.shared.image(forKey: key) {
-                if loaded?.key != key || loaded?.image !== cached {
-                    loaded = (key, cached)
+            if let toast = store.statusToast, !toast.isEmpty {
+                TimedToastView(message: toast) {
+                    if store.statusToast == toast { store.statusToast = nil }
                 }
-                return
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .transition(.opacity)
             }
-            guard let fetched = await store.backend?.loadThumbnail(for: bundle, maxSize: 168) else {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            ThumbnailCache.shared.setImage(fetched, forKey: key)
-            loaded = (key, fetched)
         }
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.statusToast)
     }
 }

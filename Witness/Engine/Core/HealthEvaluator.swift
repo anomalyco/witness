@@ -246,6 +246,28 @@ enum HealthEvaluator {
         var writeErrors: [String] = []
     }
 
+    static let cleanSummary = "Good take. No problems found."
+
+    /// Older recordings store the previous clean sentence, so it is translated when they are read.
+    static func plainSummary(_ stored: String) -> String {
+        stored == "All streams intact" ? cleanSummary : stored
+    }
+
+    /// Plain name for a recorded stream, such as "Room camera".
+    private static func streamName(_ stream: String) -> String {
+        switch stream {
+        case "room": return "Room camera"
+        case "face": return "Front camera"
+        case "back": return "Back camera"
+        case "scan": return "Scan camera"
+        case "face_depth": return "Front depth"
+        case "room_depth", "scan_depth": return "Room depth"
+        default:
+            let words = stream.replacingOccurrences(of: "_", with: " ")
+            return words.prefix(1).uppercased() + words.dropFirst()
+        }
+    }
+
     static func evaluate(_ input: Input) -> TakeHealth {
         var issues: [HealthIssue] = []
         var totalDrops = 0
@@ -260,7 +282,7 @@ enum HealthEvaluator {
                 issues.append(HealthIssue(
                     code: "dropped_frames",
                     severity: isMain ? .error : .warn,
-                    title: "\(st.stream): \(nonThermal) dropped",
+                    title: "\(streamName(st.stream)) missed \(nonThermal) \(nonThermal == 1 ? "frame" : "frames")",
                     detail: "\(st.writtenFrames)/\(st.expectedSlots) slots written (max Δt \(String(format: "%.1f", st.maxDtMs)) ms).",
                     stream: st.stream,
                     atSeconds: nil
@@ -270,7 +292,7 @@ enum HealthEvaluator {
                 issues.append(HealthIssue(
                     code: "thermal_shed",
                     severity: .warn,
-                    title: "\(st.stream): thermal shedding",
+                    title: "\(streamName(st.stream)) paused to keep the iPhone cool",
                     detail: "\(st.thermalShed) frames shed to protect the main camera from overheating.",
                     stream: st.stream,
                     atSeconds: nil
@@ -279,10 +301,11 @@ enum HealthEvaluator {
         }
 
         if totalThermalShed == 0, !input.thermalShedStreams.isEmpty {
+            let shed = input.thermalShedStreams
             issues.append(HealthIssue(
                 code: "thermal_shed",
                 severity: .warn,
-                title: "Thermal shedding active",
+                title: "\(streamName(shed.contains("room") ? "room" : shed[0])) paused to keep the iPhone cool",
                 detail: "Reduced \(input.thermalShedStreams.joined(separator: ", ")) due to device heat.",
                 stream: nil,
                 atSeconds: nil
@@ -293,7 +316,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "silent_audio",
                 severity: .warn,
-                title: "Silent audio",
+                title: "No sound recorded",
                 detail: String(format: "Peak level was %.5f (< -54 dBFS). Check mic permission or input route.", peak),
                 stream: "audio",
                 atSeconds: nil
@@ -304,7 +327,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "clipped_audio",
                 severity: .warn,
-                title: "Audio clipped",
+                title: "Sound was too loud",
                 detail: "\(input.audioClippedSamples) samples reached ≥ -0.1 dBFS.",
                 stream: "audio",
                 atSeconds: nil
@@ -315,7 +338,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "identical_hw_mux",
                 severity: .warn,
-                title: "Identical dual-mic tracks",
+                title: "Front and back mics recorded the same sound",
                 detail: "iOS routed the same hardware signal to both Front and Back ports. Switch strategy to FOA.",
                 stream: "audio",
                 atSeconds: nil
@@ -326,7 +349,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "exposure_shift",
                 severity: .warn,
-                title: "Exposure shifted while locked",
+                title: "Exposure changed during the take",
                 detail: "Detected \(input.exposureShiftCount) ISO, shutter, or white-balance drift event(s) during lock.",
                 stream: input.mainStream,
                 atSeconds: input.firstExposureShiftS
@@ -338,7 +361,7 @@ enum HealthEvaluator {
                 issues.append(HealthIssue(
                     code: "tracking_loss",
                     severity: v.lostShare > 0.2 ? .error : .warn,
-                    title: "Tracking degraded",
+                    title: "Camera tracking was weak",
                     detail: String(format: "%.0f%% of frames had limited or lost tracking.", v.lostShare * 100),
                     stream: input.mainStream,
                     atSeconds: v.atSeconds
@@ -348,7 +371,7 @@ enum HealthEvaluator {
                 issues.append(HealthIssue(
                     code: "motion_smear",
                     severity: v.smearUsual > 0.02 ? .error : .warn,
-                    title: "Motion blur",
+                    title: "Fast movement blurred some frames",
                     detail: String(format: "Median smear %.2f%%, worst %.2f%% of frame width.", v.smearUsual * 100, v.smearWorst * 100),
                     stream: input.mainStream,
                     atSeconds: v.atSeconds
@@ -360,7 +383,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "room_tone_spike",
                 severity: .warn,
-                title: "Room tone spike",
+                title: "A noise interrupted the room tone",
                 detail: "\(input.roomToneSpikes) transient(s) exceeded +8 dB above the noise floor.",
                 stream: "room_tone",
                 atSeconds: nil
@@ -371,7 +394,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "recovered_orphan",
                 severity: input.unfinished ? .error : .warn,
-                title: input.unfinished ? "Unfinished recording" : "Recovered after crash",
+                title: input.unfinished ? "Unfinished recording" : "Recovered after an interruption",
                 detail: input.unfinished ? "Recording ended unexpectedly and may be incomplete." : "Bundle was repaired from its write-ahead journal.",
                 stream: nil,
                 atSeconds: nil
@@ -387,7 +410,7 @@ enum HealthEvaluator {
                 issues.append(HealthIssue(
                     code: "manifest_mismatch",
                     severity: .error,
-                    title: "Manifest checksum mismatch",
+                    title: "Some files have changed",
                     detail: "One or more files differ from manifest.sha256.json.",
                     stream: nil,
                     atSeconds: nil
@@ -403,7 +426,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "finalize_failed",
                 severity: .error,
-                title: "Video failed to finalize",
+                title: "Video didn't finish saving",
                 detail: "The writer failed while finishing the recording; the file may be incomplete or unplayable.",
                 stream: input.mainStream,
                 atSeconds: nil
@@ -414,7 +437,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "zero_frames",
                 severity: .error,
-                title: "No video frames written",
+                title: "No video was recorded",
                 detail: "The main stream (\(input.mainStream ?? "video")) recorded 0 frames.",
                 stream: input.mainStream,
                 atSeconds: nil
@@ -427,7 +450,7 @@ enum HealthEvaluator {
             issues.append(HealthIssue(
                 code: "write_error",
                 severity: .error,
-                title: input.writeErrors.count == 1 ? "Write error" : "\(input.writeErrors.count) write errors",
+                title: "Some data wasn't saved",
                 detail: preview + extra,
                 stream: input.mainStream,
                 atSeconds: nil
@@ -438,10 +461,10 @@ enum HealthEvaluator {
         let summary: String
         if input.finalizeFailed {
             grade = .drops
-            summary = "Video failed to finalize"
+            summary = "Video didn't finish saving"
         } else if input.mainWrittenFrames == 0 {
             grade = .drops
-            summary = "No video frames written"
+            summary = "No video was recorded"
         } else if totalDrops > 0 {
             grade = .drops
             summary = totalDrops == 1 ? "1 dropped frame" : "\(totalDrops) dropped frames"
@@ -451,13 +474,13 @@ enum HealthEvaluator {
                 return lower.contains(".mov") || lower.contains("video") || lower.contains("movie")
             }
             grade = isVideoError ? .drops : .warn
-            summary = input.writeErrors.count == 1 ? "Write error" : "\(input.writeErrors.count) write errors"
+            summary = "Some data wasn't saved"
         } else if !issues.isEmpty {
             grade = .warn
             summary = issues.count == 1 ? issues[0].title : "\(issues.count) warnings"
         } else {
             grade = .clean
-            summary = "All streams intact"
+            summary = cleanSummary
         }
 
         return TakeHealth(grade: grade, summary: summary, issues: issues, manifestVerified: manifestVerified)
@@ -513,7 +536,7 @@ final class CoachEngine: @unchecked Sendable {
             case .moreTexture: CoachHint(id: id, text: "Show more room detail", tone: .warn)
             case .lensSmudged: CoachHint(id: id, text: "Clean camera lens", tone: .warn)
             case .exposureShifted: CoachHint(id: id, text: "Exposure shifted while locked", tone: .alert)
-            case .thermalWarm: CoachHint(id: id, text: "iPhone warm · shedding aux", tone: .warn)
+            case .thermalWarm: CoachHint(id: id, text: "iPhone is warm. Second camera paused.", tone: .warn)
             }
         }
     }

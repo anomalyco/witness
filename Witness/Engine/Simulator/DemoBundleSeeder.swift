@@ -900,6 +900,8 @@ actor DemoBundleSeeder {
             "chirps": [Double](), "lamps": [[0.68, 0.34, -0.65]], "lamp_exposures": [1.0, 1.0 / 16.0, 1.0 / 256.0],
         ], to: scanDir.appending(path: "info.json"))
 
+        writeRoomPlan(to: scanDir.appending(path: "roomplan/room.json"), date: date)
+
         // Real HDRI: env.exr + env.hdr + env_preview.png + coverage.json + sh_lighting.json.
         let hdriImg = StudioSceneRenderer.makeStudioHDRI(width: 512)
         let hdriStats = HDRIStitcher.computeSHAndStats(hdriImg)
@@ -940,7 +942,7 @@ actor DemoBundleSeeder {
         let slate = SlateMetadata(
             production: "WITNESS DEMO", roll: "A004", scene: "04", shot: "A", take: 2,
             cameraLabel: "W", director: "A. Rivera", dp: "M. Chen", vfxSup: "S. Patel",
-            filter: "Clear", notes: "Hero look-dev plate with grey/chrome spheres & full dome.",
+            filter: "Clear", notes: "Grey and chrome balls are on the table as a light reference.",
             isTailSlate: false, isMOS: false, useChirp: true, showColorStrip: true,
             shotUUID: "A004-SC04A-T02"
         )
@@ -1015,9 +1017,9 @@ actor DemoBundleSeeder {
             "phone": "iPhone 18 Pro", "system": "27.2", "heat": 0,
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
-            "flagged": true, "notes": "Hero Do-It-All reference take. Clean plate, HDRI, survey & IR attached.",
+            "flagged": true, "notes": "Best take. The room scan, light map, clean plate and room sound are all here.",
             "has_hdri": true, "has_room_tone": true, "has_ir": true, "has_clean_plate": true,
-            "has_survey": true, "has_object_scan": false, "has_room_plan": false, "has_face_scan": false,
+            "has_survey": true, "has_object_scan": false, "has_room_plan": true, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],
             "sun": ["azimuth_deg": sun.azimuthDeg, "elevation_deg": sun.elevationDeg, "phase": sun.phase],
         ]
@@ -1025,6 +1027,67 @@ actor DemoBundleSeeder {
         journal?.record(.partEnd, tHost: tTake + 3.0, fields: ["part": "take"])
         await journal?.commitAndClose(fields: ["health": "CLEAN"])
         _ = await ManifestEngine.generate(for: dir)
+    }
+
+    /// Writes a Room scan's room.json for the room drawn by makeArchitecturalRoomMesh: 5.2 × 4.4 m, 2.85 m high.
+    /// Same layout as RoomPlanEngine: our summary, plus the encoded CapturedRoom. Transforms are column-major.
+    private static func writeRoomPlan(to url: URL, date: Date) {
+        typealias V = SIMD3<Double>
+        func id(_ n: Int) -> String { String(format: "11111111-0401-4002-9000-%012d", n) }
+        func transform(right: V = V(1, 0, 0), up: V = V(0, 1, 0), at p: V) -> [Double] {
+            let out = simd_cross(right, up)
+            return [right.x, right.y, right.z, 0, up.x, up.y, up.z, 0, out.x, out.y, out.z, 0, p.x, p.y, p.z, 1]
+        }
+        func element(_ n: Int, _ category: String, size: V, transform: [Double], parent: Int? = nil) -> [String: Any] {
+            var e: [String: Any] = [
+                "identifier": id(n), "story": 0,
+                "category": [category: category == "door" ? ["isOpen": false] : [String: Any]()],
+                "confidence": ["high": [String: Any]()],
+                "dimensions": [size.x, size.y, size.z], "transform": transform,
+            ]
+            if let parent { e["parentIdentifier"] = id(parent) }
+            return e
+        }
+        func surface(_ n: Int, _ category: String, size: V, transform: [Double], parent: Int? = nil) -> [String: Any] {
+            element(n, category, size: size, transform: transform, parent: parent)
+                .merging(["completedEdges": [Any](), "polygonCorners": [Any]()]) { a, _ in a }
+        }
+
+        let w = 5.2, d = 4.4, h = 2.85
+        let walls = [
+            surface(1, "wall", size: V(w, h, 0), transform: transform(at: V(0, h / 2, -d / 2))),
+            surface(2, "wall", size: V(d, h, 0), transform: transform(right: V(0, 0, 1), at: V(w / 2, h / 2, 0))),
+            surface(3, "wall", size: V(w, h, 0), transform: transform(right: V(-1, 0, 0), at: V(0, h / 2, d / 2))),
+            surface(4, "wall", size: V(d, h, 0), transform: transform(right: V(0, 0, -1), at: V(-w / 2, h / 2, 0))),
+        ]
+        let doors = [
+            surface(5, "door", size: V(0.93, 2.12, 0), transform: transform(right: V(0, 0, 1), at: V(w / 2, 1.06, 0.015)), parent: 2),
+        ]
+        let windows = [
+            surface(6, "window", size: V(1.4, 1.3, 0), transform: transform(at: V(-1.25, 1.6, -d / 2)), parent: 1),
+        ]
+        let floors = [
+            surface(7, "floor", size: V(w, d, 0), transform: transform(up: V(0, 0, -1), at: V(0, 0, 0))),
+        ]
+        let objects = [
+            element(8, "table", size: V(1.7, 0.78, 0.8), transform: transform(at: V(0, 0.39, -0.65))),
+            element(9, "chair", size: V(0.46, 0.46, 0.46), transform: transform(at: V(-1.35, 0.23, -0.25))),
+            element(10, "storage", size: V(0.46, 1.05, 0.46), transform: transform(at: V(1.35, 0.525, -0.95))),
+        ]
+        SafeJSON.write([
+            "kind": "roomplan", "schema": 1, "created_at": SafeJSON.isoString(date),
+            "summary": [
+                "walls": walls.count, "doors": doors.count, "windows": windows.count,
+                "objects": objects.count, "floors": floors.count,
+                "floor_area_m2": w * d, "ceiling_height_m": h,
+            ],
+            "files": ["mesh_usdz": "", "parametric_usdz": ""],
+            "captured_room": [
+                "identifier": id(0), "story": 0, "version": 2,
+                "walls": walls, "doors": doors, "windows": windows, "openings": [Any](),
+                "objects": objects, "floors": floors, "sections": [Any](),
+            ],
+        ], to: url)
     }
 
     // MARK: - Bundle 2: SC04-B T1 (WARN, Other camera, 4K 30 · Log, 1 exp shift + 1 room-tone spike)
@@ -1094,7 +1157,7 @@ actor DemoBundleSeeder {
             roomToneSpikes: 1
         ))
 
-        let slate = SlateMetadata(production: "WITNESS DEMO", roll: "A004", scene: "04", shot: "B", take: 1, cameraLabel: "A", notes: "Mounted atop Sony a6700; slight ISO drift mid-take.")
+        let slate = SlateMetadata(production: "WITNESS DEMO", roll: "A004", scene: "04", shot: "B", take: 1, cameraLabel: "A", notes: "iPhone mounted on top of the Sony a6700.")
         try? SafeJSON.writeEncodable(slate, to: slateDir.appending(path: "slate.json"))
         var acam = ACamMetadata(); acam.body = "Sony a6700"; acam.lensModel = "Sony 15mm f/1.4 G"; acam.focalLengthMM = 15
         try? SafeJSON.writeEncodable(acam, to: metaDir.appending(path: "acam.json"))
@@ -1138,7 +1201,7 @@ actor DemoBundleSeeder {
             "phone": "iPhone 18 Pro", "system": "27.2", "heat": 1,
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
-            "flagged": false, "notes": "Door click in room tone at 1.2 s; re-check exposure shift.",
+            "flagged": false, "notes": "A door closed during the room tone, and the picture got brighter partway through.",
             "has_hdri": false, "has_room_tone": true, "has_ir": false, "has_clean_plate": false,
             "has_survey": false, "has_object_scan": false, "has_room_plan": false, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],
@@ -1209,7 +1272,7 @@ actor DemoBundleSeeder {
             streamStats: stats, mainStream: "face", audioExpected: true, audioPeakLinear: 0.18,
             audioDistinctness: .distinct
         ))
-        let slate = SlateMetadata(production: "WITNESS DEMO", roll: "A003", scene: "03", shot: "C", take: 4, cameraLabel: "W", notes: "Room cam dropped 4 frames under load; main face clean.")
+        let slate = SlateMetadata(production: "WITNESS DEMO", roll: "A003", scene: "03", shot: "C", take: 4, cameraLabel: "W", notes: "Front camera is the main picture.")
         try? SafeJSON.writeEncodable(slate, to: slateDir.appending(path: "slate.json"))
         writeClockSync(to: dir, tStart: tTake, duration: 1.0, date: date, tcStart: "11:14:19:00")
         SafeJSON.write(LensCalibrationEngine.simulatorLensesJSON(), to: dir.appending(path: "lenses.json"))
@@ -1250,7 +1313,7 @@ actor DemoBundleSeeder {
             "phone": "iPhone 18 Pro", "system": "27.2", "heat": 2,
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
-            "flagged": false, "notes": "Face 0 drops, room 4 drops, face_depth 1 drop.",
+            "flagged": false, "notes": "The front camera is complete. The room camera missed a few frames.",
             "has_hdri": false, "has_room_tone": false, "has_ir": false, "has_clean_plate": false,
             "has_survey": false, "has_object_scan": false, "has_room_plan": false, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],

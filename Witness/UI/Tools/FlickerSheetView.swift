@@ -1,693 +1,215 @@
 import SwiftUI
-import UIKit
 
+/// One sentence about the lights, then the shutter speeds that hide them.
 struct FlickerSheetView: View {
     let store: WitnessStore
     let onClose: () -> Void
 
-    @State private var requestedActive = true
+    @State private var isRunning = true
+    @State private var showsDetails = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var flicker: FlickerReading { store.flicker }
+    private var severity: FlickerSeverity { FlickerSeverity(raw: flicker.severity) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WitnessSheetHeader(
-                title: "Flicker Detector",
-                subtitle: "40–400 Hz light analysis",
-                onClose: onClose,
-                closeID: "flicker.close"
-            ) {
-                toggleButton
-            }
-
-            GeometryReader { geo in
-                let contentWidth = max(0, geo.size.width - 32)
-                let isWide = geo.size.width >= 640 && geo.size.width > geo.size.height
-
-                ScrollView(.vertical) {
-                    Group {
-                        if isWide {
-                            wideContent(contentWidth: contentWidth)
-                        } else {
-                            compactContent(contentWidth: contentWidth)
-                        }
+        NavigationStack {
+            Form {
+                Section {
+                    Label {
+                        Text(sentence).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: symbol.name)
+                            .foregroundStyle(symbol.color)
+                            .contentTransition(.symbolEffect(.replace))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .padding(.bottom, 20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.headline)
+                    .padding(.vertical, 6)
+                    .accessibilityIdentifier("flicker.result")
                 }
-                .scrollIndicators(.hidden)
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+
+                Section("Safe shutter speeds") {
+                    ForEach(safeShutters, id: \.self) { shutterRow($0) }
+                }
+
+                Section {
+                    Picker("Local Power", selection: mainsBinding) {
+                        Text("Off").tag(0)
+                        Text("50 Hz").tag(50)
+                        Text("60 Hz").tag(60)
+                    }
+                    .tint(.secondary)
+                    .accessibilityIdentifier("flicker.mains")
+                } footer: {
+                    Text("Automatic exposure avoids flicker at this frequency.")
+                }
+
+                Section {
+                    DisclosureGroup("Details", isExpanded: $showsDetails) {
+                        FlickerSpectrumCanvas(
+                            spectrum: flicker.spectrum,
+                            detectedHz: flicker.detectedHz,
+                            severity: severity,
+                            prefer50Hz: prefersFiftyHz,
+                            isPaused: !isRunning,
+                            placeholder: placeholder,
+                            height: 168
+                        )
+                        .padding(.vertical, 4)
+                        LabeledContent("Light flickers at", value: detectedText ?? "—")
+                            .accessibilityIdentifier("flicker.readout.detected")
+                        LabeledContent("Strength", value: strengthText)
+                            .accessibilityIdentifier("flicker.readout.modulation")
+                        LabeledContent("Shutter now", value: store.reading.shutterLabel)
+                            .accessibilityIdentifier("flicker.current_shutter")
+                    }
+                }
+            }
+            .monospacedDigit()
+            .witnessSheetForm()
+            .navigationTitle("Flicker Check")
+            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(isRunning ? "Pause" : "Resume", systemImage: isRunning ? "pause" : "play", action: toggle)
+                        .accessibilityIdentifier("flicker.toggle")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark", action: onClose)
+                        .accessibilityIdentifier("flicker.close")
+                }
             }
         }
-        .background(WT.sheet.ignoresSafeArea())
-        .presentationBackground(WT.sheet)
         .tint(WT.ink)
-        .preferredColorScheme(.dark)
-        .accessibilityElement(children: .contain)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: severity)
         .accessibilityIdentifier("flicker.sheet")
         .onAppear {
-            requestedActive = true
+            isRunning = true
             store.backend?.setFlickerAnalysisActive(true)
         }
         .onDisappear {
-            requestedActive = false
+            isRunning = false
             store.backend?.setFlickerAnalysisActive(false)
         }
-        .onChange(of: store.flicker.isAnalyzing) { _, isAnalyzing in
-            if requestedActive != isAnalyzing {
-                withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                    requestedActive = isAnalyzing
-                }
-            }
+        .onChange(of: flicker.isAnalyzing) { _, analyzing in isRunning = analyzing }
+    }
+
+    // MARK: - Result
+
+    private var hasReading: Bool { !flicker.spectrum.isEmpty || flicker.detectedHz != nil }
+
+    private var sentence: String {
+        guard isRunning else { return "Paused" }
+        guard hasReading || flicker.systemFlickerSignal else { return placeholder }
+        let rate = detectedText.map { " at \($0)" } ?? ""
+        switch severity {
+        case .severe: return "Strong flicker\(rate). Use a safe shutter, or turn this light off."
+        case .moderate: return "Flicker\(rate). Use a safe shutter below."
+        case .low: return "Slight flicker\(rate). A safe shutter hides it."
+        case .none:
+            return flicker.systemFlickerSignal ? "This light flickers. Use a safe shutter below." : "No flicker from this light."
         }
     }
 
-    // MARK: - Layouts
-
-    private func compactContent(contentWidth: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                heroReadout(availableWidth: contentWidth)
-                systemSignalRow
-            }
-
-            spectrumSection(height: 168)
-
-            shutterSection(columnWidth: contentWidth)
-
-            if shouldShowInlineNote {
-                noteCaption
-            }
+    private var symbol: (name: String, color: Color) {
+        guard isRunning else { return ("pause.circle", .secondary) }
+        guard hasReading || flicker.systemFlickerSignal else { return ("lightbulb", .secondary) }
+        switch severity {
+        case .severe: return ("exclamationmark.triangle.fill", WT.tally)
+        case .moderate: return ("exclamationmark.triangle.fill", WT.warn)
+        case .low: return ("exclamationmark.circle", WT.warn)
+        case .none:
+            return flicker.systemFlickerSignal
+                ? ("exclamationmark.triangle.fill", WT.warn) : ("checkmark.circle.fill", WT.ok)
         }
     }
 
-    private func wideContent(contentWidth: CGFloat) -> some View {
-        let gap: CGFloat = 14
-        let rightWidth = min(340, max(300, (contentWidth - gap) * 0.45))
-
-        return VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 7) {
-                heroReadout(availableWidth: contentWidth)
-                systemSignalRow
-            }
-
-            HStack(alignment: .top, spacing: gap) {
-                spectrumSection(height: 168)
-                    .frame(maxWidth: .infinity)
-
-                VStack(alignment: .leading, spacing: 12) {
-                    shutterSection(columnWidth: rightWidth)
-                    if shouldShowInlineNote {
-                        noteCaption
-                    }
-                }
-                .frame(width: rightWidth)
-            }
-        }
+    private var placeholder: String {
+        let note = flicker.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        return note.isEmpty ? "Point at a light or a lit wall." : note
     }
 
-    // MARK: - Header Control
-
-    private var toggleButton: some View {
-        Button {
-            toggleAnalysis()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: requestedActive ? "pause.fill" : "play.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                Text(requestedActive ? "Pause" : "Resume")
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(requestedActive ? WT.ink : WT.base)
-            .padding(.horizontal, 11)
-            .frame(height: 32)
-            .background(requestedActive ? WT.row : WT.ink, in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        requestedActive ? WT.hairlineSoft : Color.clear,
-                        lineWidth: WT.hairlineWidth
-                    )
-            }
-            .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WitnessPressStyle())
-        .accessibilityLabel(requestedActive ? "Pause flicker analysis" : "Resume flicker analysis")
-        .accessibilityValue(requestedActive ? "Running" : "Paused")
-        .accessibilityIdentifier("flicker.toggle")
+    private var detectedText: String? {
+        guard let hz = flicker.detectedHz, hz.isFinite, hz > 0 else { return nil }
+        return "\(Int(hz.rounded())) Hz"
     }
 
-    // MARK: - Hero Readout & System Signal
-
-    private func heroReadout(availableWidth: CGFloat) -> some View {
-        let severity = FlickerSeverity(raw: flicker.severity)
-        let detected = detectedText
-        let mains = mainsText
-        let modulation = modulationText
-
-        return Group {
-            if availableWidth == 0 || availableWidth >= 330 {
-                FlickerMetricRowLayout(weights: [1.14, 0.78, 0.96, 1.12]) {
-                    metricCell(
-                        title: "Detected",
-                        value: detected,
-                        isPlaceholder: detected == "—",
-                        accessibilityLabel: "Detected frequency",
-                        accessibilityID: "flicker.readout.detected"
-                    )
-                    .padding(.leading, 14)
-                    .padding(.trailing, 8)
-                    .overlay(alignment: .trailing) { verticalMetricDivider }
-
-                    metricCell(
-                        title: "Mains",
-                        value: mains,
-                        isPlaceholder: mains == "—",
-                        accessibilityLabel: "Mains frequency",
-                        accessibilityID: "flicker.readout.mains"
-                    )
-                    .padding(.horizontal, 10)
-                    .overlay(alignment: .trailing) { verticalMetricDivider }
-
-                    metricCell(
-                        title: "Modulation",
-                        value: modulation,
-                        isPlaceholder: modulation == "—",
-                        accessibilityLabel: "Modulation",
-                        accessibilityID: "flicker.readout.modulation"
-                    )
-                    .padding(.horizontal, 10)
-                    .overlay(alignment: .trailing) { verticalMetricDivider }
-
-                    severityCell(severity)
-                        .padding(.leading, 10)
-                        .padding(.trailing, 12)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        metricCell(
-                            title: "Detected",
-                            value: detected,
-                            isPlaceholder: detected == "—",
-                            accessibilityLabel: "Detected frequency",
-                            accessibilityID: "flicker.readout.detected"
-                        )
-                        .padding(.horizontal, 14)
-                        .overlay(alignment: .trailing) { verticalMetricDivider }
-
-                        metricCell(
-                            title: "Mains",
-                            value: mains,
-                            isPlaceholder: mains == "—",
-                            accessibilityLabel: "Mains frequency",
-                            accessibilityID: "flicker.readout.mains"
-                        )
-                        .padding(.horizontal, 14)
-                    }
-                    WitnessDivider(leading: 0)
-                    HStack(spacing: 0) {
-                        metricCell(
-                            title: "Modulation",
-                            value: modulation,
-                            isPlaceholder: modulation == "—",
-                            accessibilityLabel: "Modulation",
-                            accessibilityID: "flicker.readout.modulation"
-                        )
-                        .padding(.horizontal, 14)
-                        .overlay(alignment: .trailing) { verticalMetricDivider }
-
-                        severityCell(severity)
-                            .padding(.horizontal, 14)
-                    }
-                }
-            }
-        }
-        .background(WT.row, in: RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous)
-                .strokeBorder(WT.hairlineSoft, lineWidth: WT.hairlineWidth)
-        }
+    private var strengthText: String {
+        guard hasReading, flicker.modulationPercent.isFinite else { return "—" }
+        return String(format: "%.1f%%", max(0, flicker.modulationPercent))
     }
 
-    private func metricCell(
-        title: String,
-        value: String,
-        isPlaceholder: Bool,
-        accessibilityLabel: String,
-        accessibilityID: String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Text(value)
-                .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                .foregroundStyle(isPlaceholder ? WT.inkTertiary : WT.ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.78)
-                .frame(height: 21, alignment: .leading)
-        }
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue(isPlaceholder ? "Unavailable" : value)
-        .accessibilityIdentifier(accessibilityID)
-    }
+    // MARK: - Shutters
 
-    private func severityCell(_ severity: FlickerSeverity) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Severity")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(severity.dotColor)
-                    .frame(width: 6.5, height: 6.5)
-                Text(severity.label)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(severity.textColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-            }
-            .frame(height: 21, alignment: .leading)
-        }
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Severity")
-        .accessibilityValue(severity.label)
-        .accessibilityIdentifier("flicker.readout.severity")
-    }
-
-    private var verticalMetricDivider: some View {
-        Rectangle()
-            .fill(WT.hairlineSoft)
-            .frame(width: WT.hairlineWidth)
-            .padding(.vertical, 12)
-    }
-
-    private var systemSignalRow: some View {
-        let detected = flicker.systemFlickerSignal
-        let text = detected
-            ? "iOS exposure flicker signal: Detected"
-            : "System flicker signal: Clear"
-
-        return HStack(spacing: 7) {
-            Circle()
-                .fill(detected ? WT.warn : WT.inkTertiary)
-                .frame(width: 6, height: 6)
-            Text(text)
-                .font(.system(size: 12.5, weight: detected ? .medium : .regular))
-                .foregroundStyle(detected ? WT.warn : WT.inkSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 4)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
-        .accessibilityIdentifier("flicker.system_signal")
-    }
-
-    // MARK: - Spectrum
-
-    private func spectrumSection(height: CGFloat) -> some View {
-        let status = analysisStatus
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Spectrum")
-                    .font(WT.sectionFont())
-                    .foregroundStyle(WT.inkSecondary)
-                Spacer(minLength: 8)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(status.color)
-                        .frame(width: 6, height: 6)
-                    Text(status.label)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(requestedActive && status.color == WT.ok ? WT.inkSecondary : WT.inkTertiary)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Analyzer status: \(status.label)")
-                .accessibilityIdentifier("flicker.status")
-            }
-            .padding(.horizontal, 4)
-
-            FlickerSpectrumCanvas(
-                spectrum: flicker.spectrum,
-                detectedHz: flicker.detectedHz,
-                severity: FlickerSeverity(raw: flicker.severity),
-                prefer50Hz: prefer50HzAxis,
-                isPaused: !requestedActive,
-                placeholder: placeholderText,
-                height: height
-            )
-        }
-    }
-
-    // MARK: - Safe Shutter Speeds & Mains Lock
-
-    private func shutterSection(columnWidth: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            WitnessSection(title: "Safe Shutter Speeds") {
-                VStack(spacing: 0) {
-                    shutterGrid
-                    WitnessDivider(leading: 0)
-                    mainsLockRow(stacked: columnWidth > 0 && columnWidth < 316)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: WT.radiusMD, style: .continuous))
-            }
-
-            Text(shutterFooterText)
-                .font(.system(size: 12).monospacedDigit())
-                .foregroundStyle(WT.inkTertiary)
-                .padding(.horizontal, 4)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("flicker.current_shutter")
-        }
-    }
-
-    private var shutterGrid: some View {
-        let rows = shutterRows
-        return VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                if rowIndex > 0 {
-                    WitnessDivider(leading: 0)
-                }
-                HStack(spacing: 0) {
-                    ForEach(Array(row.enumerated()), id: \.element) { colIndex, denominator in
-                        let active = isShutterActive(denominator)
-                        let previousActive = colIndex > 0 && isShutterActive(row[colIndex - 1])
-                        shutterButton(denominator: denominator, isActive: active)
-                            .overlay(alignment: .leading) {
-                                if colIndex > 0 && !active && !previousActive {
-                                    Rectangle()
-                                        .fill(WT.hairlineSoft)
-                                        .frame(width: WT.hairlineWidth)
-                                }
-                            }
-                    }
-                }
-            }
-        }
-    }
-
-    private func shutterButton(denominator: Int, isActive: Bool) -> some View {
-        let angle = shutterAngleText(for: denominator)
-
+    private func shutterRow(_ denominator: Int) -> some View {
+        let isActive = isShutterActive(denominator)
         return Button {
-            applyShutter(denominator)
+            store.backend?.applyFlickerShutter(denominator: denominator, mainsHz: flicker.mainsHz)
+            WT.hapticNotify(.success)
         } label: {
-            VStack(spacing: 2) {
-                HStack(spacing: 5) {
-                    if isActive {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(WT.base)
-                    }
-                    Text("1/\(denominator)")
-                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(isActive ? WT.base : WT.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                Text(angle.text)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(
-                        isActive
-                            ? WT.base.opacity(0.68)
-                            : (angle.isOverFrame ? WT.caution : WT.inkTertiary)
-                    )
-                    .lineLimit(1)
+            HStack {
+                Text("1/\(denominator)")
+                Text(angleText(denominator)).foregroundStyle(.secondary)
+                Spacer()
+                if isActive { Image(systemName: "checkmark").fontWeight(.semibold) }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 54)
-            .background(isActive ? WT.ink : Color.clear)
             .contentShape(Rectangle())
         }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-        .accessibilityLabel("Apply shutter speed 1 over \(denominator)")
-        .accessibilityValue(shutterAccessibilityValue(isActive: isActive, angle: angle))
+        .foregroundStyle(.primary)
+        .accessibilityLabel("Use shutter 1 over \(denominator)")
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityIdentifier("flicker.apply.\(denominator)")
     }
 
-    @ViewBuilder
-    private func mainsLockRow(stacked: Bool) -> some View {
-        let selector = WitnessSegmentedBar(
-            items: [0, 50, 60],
-            selection: mainsBinding,
-            label: { $0 == 0 ? "Off" : "\($0) Hz" },
-            idPrefix: "flicker.mains",
-            compact: true
-        )
-
-        if stacked {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Mains Lock")
-                    .font(.system(size: 15))
-                    .foregroundStyle(WT.ink)
-                selector
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-        } else {
-            HStack(spacing: 0) {
-                Text("Mains Lock")
-                    .font(.system(size: 15))
-                    .foregroundStyle(WT.ink)
-                    .lineLimit(1)
-                Spacer(minLength: 10)
-                selector
-                    .frame(width: 192)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(minHeight: 54)
-        }
+    /// Speeds slower than the frame rate cannot be used, so they are left out.
+    private var safeShutters: [Int] {
+        var seen = Set<Int>()
+        let measured = flicker.recommendedShutters.filter { $0 > 0 && seen.insert($0).inserted }
+        let isUntouched = !hasReading && flicker.mainsHz == nil
+        let options = measured.isEmpty || isUntouched ? (prefersFiftyHz ? [25, 50, 100] : [30, 60, 120]) : measured
+        let usable = options.filter { Double($0) + 0.5 >= fps }
+        return usable.isEmpty ? [prefersFiftyHz ? 100 : 120] : usable
     }
 
-    private var noteCaption: some View {
-        Text(trimmedNote)
-            .font(.system(size: 12.5).monospacedDigit())
-            .foregroundStyle(WT.inkSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 4)
-            .accessibilityIdentifier("flicker.note")
-    }
-
-    // MARK: - Actions
-
-    @MainActor
-    private func toggleAnalysis() {
-        let next = !requestedActive
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            requestedActive = next
-        }
-        store.backend?.setFlickerAnalysisActive(next)
-        WT.hapticSelect()
-    }
-
-    @MainActor
-    private func applyShutter(_ denominator: Int) {
-        guard let backend = store.backend else { return }
-        let isOverFrame = shutterAngleText(for: denominator).isOverFrame
-        let fps = effectiveFPS
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-            backend.applyFlickerShutter(denominator: denominator, mainsHz: store.flicker.mainsHz)
-        }
-        if isOverFrame, fps > 0 {
-            let clampedDenom = max(1, Int(fps.rounded()))
-            WT.hapticNotify(.warning)
-            store.showToast("Shutter 1/\(denominator) clamped to 1/\(clampedDenom) s at \(clampedDenom) fps")
-        } else {
-            WT.hapticNotify(.success)
-        }
-    }
-
-    // MARK: - Derived State
-
-    private var detectedText: String {
-        guard let hz = flicker.detectedHz, hz.isFinite, hz > 0 else { return "—" }
-        return String(format: "%.1f Hz", hz)
-    }
-
-    private var mainsText: String {
-        guard let hz = flicker.mainsHz, hz > 0 else { return "—" }
-        return "\(hz) Hz"
-    }
-
-    private var modulationText: String {
-        let value = flicker.modulationPercent
-        guard value.isFinite else { return "—" }
-        if flicker.spectrum.isEmpty && flicker.detectedHz == nil && value <= 0 {
-            return "—"
-        }
-        return String(format: "%.1f%%", max(0, value))
-    }
-
-    private var trimmedNote: String {
-        flicker.note.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var placeholderText: String {
-        trimmedNote.isEmpty ? "Point at a light or lit wall." : trimmedNote
-    }
-
-    private var shouldShowInlineNote: Bool {
-        !flicker.spectrum.isEmpty && !trimmedNote.isEmpty
-    }
-
-    private var analysisStatus: (label: String, color: Color) {
-        if !requestedActive {
-            return ("Paused", WT.inkTertiary)
-        }
-        if flicker.isAnalyzing || !flicker.spectrum.isEmpty {
-            return ("Live", WT.ok)
-        }
-        return ("Listening", WT.inkTertiary)
-    }
-
-    private var prefer50HzAxis: Bool {
-        if let mains = flicker.mainsHz {
-            return mains == 50
-        }
+    private var prefersFiftyHz: Bool {
+        if let mains = flicker.mainsHz { return mains == 50 }
         if let hz = flicker.detectedHz, hz.isFinite {
-            if abs(hz - 50) < 4 || abs(hz - 100) < 5 || abs(hz - 200) < 6 {
-                return true
-            }
-            if abs(hz - 60) < 4 || abs(hz - 120) < 5 || abs(hz - 240) < 6 {
-                return false
-            }
+            if [50.0, 100, 200].contains(where: { abs(hz - $0) < 5 }) { return true }
+            if [60.0, 120, 240].contains(where: { abs(hz - $0) < 5 }) { return false }
         }
         return store.setup.light.mains == 50
     }
 
-    private var recommendedShutters: [Int] {
-        var seen = Set<Int>()
-        let cleaned = flicker.recommendedShutters.filter { $0 > 0 && seen.insert($0).inserted }
-        let isUnpopulatedDefault = flicker.spectrum.isEmpty
-            && flicker.detectedHz == nil
-            && flicker.mainsHz == nil
-            && cleaned == [60, 120, 240]
-        if cleaned.isEmpty || isUnpopulatedDefault {
-            return prefer50HzAxis ? [25, 50, 100] : [24, 30, 60, 120]
-        }
-        return cleaned
+    private var fps: Double {
+        for rate in [store.activeCamera.fps, store.reading.fps] where rate.isFinite && rate > 0 { return rate }
+        return 30
     }
 
-    private var shutterRows: [[Int]] {
-        let items = recommendedShutters
-        if items.count <= 4 {
-            return [items]
-        }
-        var rows: [[Int]] = []
-        var index = 0
-        while index < items.count {
-            let end = min(index + 3, items.count)
-            rows.append(Array(items[index..<end]))
-            index = end
-        }
-        return rows
+    private func angleText(_ denominator: Int) -> String {
+        let angle = min(360, 360 * fps / Double(denominator))
+        return "\(angle.formatted(.number.precision(.fractionLength(0...1))))°"
     }
 
-    private var effectiveFPS: Double {
-        let camFPS = store.activeCamera.fps
-        if camFPS.isFinite, camFPS > 0 { return camFPS }
-        let liveFPS = store.reading.fps
-        return liveFPS.isFinite && liveFPS > 0 ? liveFPS : 30
-    }
-
-    private var currentShutterLabel: String {
+    private func isShutterActive(_ denominator: Int) -> Bool {
         let light = store.setup.light
-        if light.speed > 0, light.speed.isFinite {
-            return "1/\(max(1, Int(light.speed.rounded())))"
-        }
-        if light.way == .hand {
-            let sec = light.seconds(effectiveFPS)
-            if sec.isFinite, sec > 0 {
-                if sec >= 0.5 { return String(format: "%.1fs", sec) }
-                return "1/\(max(1, Int((1.0 / sec).rounded())))"
-            }
-        }
-        return store.reading.shutterLabel
-    }
-
-    private var shutterFooterText: String {
-        let fpsText = Setup.Camera.formatFPS(effectiveFPS)
-        let hasOverFrame = recommendedShutters.contains { shutterAngleText(for: $0).isOverFrame }
-        if hasOverFrame {
-            return "Current \(currentShutterLabel) at \(fpsText) fps. Speeds above 360° clamp to the frame rate."
-        }
-        return "Current \(currentShutterLabel) at \(fpsText) fps."
+        guard light.speed > 0 || light.way == .hand || light.degrees > 0 else { return false }
+        let seconds = light.speed > 0 ? 1 / light.speed : light.seconds(fps)
+        guard seconds.isFinite, seconds > 0 else { return false }
+        return abs(1 / seconds - Double(denominator)) / Double(denominator) < 0.02
     }
 
     private var mainsBinding: Binding<Int> {
         Binding(
-            get: {
-                let current = store.setup.light.mains
-                return (current == 50 || current == 60) ? current : 0
-            },
-            set: { newValue in
-                store.updateSetup { $0.light.mains = newValue }
-            }
+            get: { [50, 60].contains(store.setup.light.mains) ? store.setup.light.mains : 0 },
+            set: { hz in store.updateSetup { $0.light.mains = hz } }
         )
     }
 
-    private func isShutterActive(_ denominator: Int) -> Bool {
-        guard denominator > 0 else { return false }
-        let light = store.setup.light
-        let target = Double(denominator)
-        if light.speed > 0, light.speed.isFinite {
-            return abs(light.speed - target) / target < 0.02
-        }
-        if light.way == .hand || light.degrees > 0 {
-            let sec = light.seconds(effectiveFPS)
-            guard sec.isFinite, sec > 0 else { return false }
-            let currentDenominator = 1.0 / sec
-            return abs(currentDenominator - target) / target < 0.02
-        }
-        return false
-    }
-
-    private func shutterAngleText(for denominator: Int) -> (text: String, isOverFrame: Bool) {
-        let fps = effectiveFPS
-        guard fps > 0, denominator > 0 else { return ("—", false) }
-        let angle = 360.0 * fps / Double(denominator)
-        if angle > 360.5 {
-            return ("> 360°", true)
-        }
-        if abs(angle - angle.rounded()) < 0.05 {
-            return ("\(Int(angle.rounded()))°", false)
-        }
-        return (String(format: "%.1f°", angle), false)
-    }
-
-    private func shutterAccessibilityValue(isActive: Bool, angle: (text: String, isOverFrame: Bool)) -> String {
-        var parts: [String] = []
-        if isActive {
-            parts.append("Active")
-        }
-        if angle.isOverFrame {
-            parts.append("Slower than current frame rate")
-        } else if angle.text != "—" {
-            parts.append("\(angle.text) shutter angle")
-        }
-        return parts.joined(separator: ", ")
+    private func toggle() {
+        isRunning.toggle()
+        store.backend?.setFlickerAnalysisActive(isRunning)
+        WT.hapticSelect()
     }
 }
 
@@ -717,71 +239,6 @@ private enum FlickerSeverity: Equatable, Sendable {
         }
     }
 
-    var dotColor: Color {
-        switch self {
-        case .none: WT.ok
-        case .low: WT.inkSecondary
-        case .moderate: WT.warn
-        case .severe: WT.tally
-        }
-    }
-
-    var textColor: Color {
-        switch self {
-        case .none: WT.ink
-        case .low: WT.inkSecondary
-        case .moderate: WT.warn
-        case .severe: WT.tally
-        }
-    }
-}
-
-// MARK: - Fixed-Proportion Metric Row Layout
-
-private struct FlickerMetricRowLayout: Layout, Sendable {
-    let weights: [CGFloat]
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard !subviews.isEmpty else { return .zero }
-        let width: CGFloat
-        if let proposed = proposal.width, proposed.isFinite, proposed > 0 {
-            width = proposed
-        } else {
-            width = subviews.reduce(0) { $0 + $1.sizeThatFits(.unspecified).width }
-        }
-        let widths = columnWidths(for: subviews.count, totalWidth: width)
-        var maxHeight: CGFloat = 0
-        for (index, subview) in subviews.enumerated() {
-            let measured = subview.sizeThatFits(ProposedViewSize(width: widths[index], height: nil))
-            maxHeight = max(maxHeight, measured.height)
-        }
-        return CGSize(width: width, height: maxHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard !subviews.isEmpty else { return }
-        let widths = columnWidths(for: subviews.count, totalWidth: bounds.width)
-        var x = bounds.minX
-        for (index, subview) in subviews.enumerated() {
-            let colWidth = widths[index]
-            subview.place(
-                at: CGPoint(x: x, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: colWidth, height: bounds.height)
-            )
-            x += colWidth
-        }
-    }
-
-    private func columnWidths(for count: Int, totalWidth: CGFloat) -> [CGFloat] {
-        guard count > 0, totalWidth > 0 else { return Array(repeating: 0, count: count) }
-        let active = (0..<count).map { index -> CGFloat in
-            index < weights.count && weights[index] > 0 ? weights[index] : 1
-        }
-        let sum = active.reduce(0, +)
-        guard sum > 0 else { return Array(repeating: totalWidth / CGFloat(count), count: count) }
-        return active.map { totalWidth * ($0 / sum) }
-    }
 }
 
 // MARK: - 40–400 Hz FFT Spectrum Canvas

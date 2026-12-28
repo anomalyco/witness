@@ -2,7 +2,7 @@ import SwiftUI
 import AVKit
 
 /// Top-level coordinator switching between `WelcomeView`, `CameraRefusedView`, and `MainViewfinderView`,
-/// and presenting all sheets, the portrait `ProDrawerView`, full-screen covers, and hardware capture events.
+/// and presenting all sheets, the portrait Controls sheet, full-screen covers, and hardware capture events.
 struct RootView: View {
     let store: WitnessStore
     @Bindable var router: WitnessRouter
@@ -11,9 +11,11 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCameraPausedForModal = false
     @State private var showStopAudioCloseConfirm = false
+    @State private var setupBeforeOnboarding: AppSetupMode?
+    @Namespace private var libraryZoom
 
-    private var shouldPresentPortraitPro: Bool {
-        router.isProDrawerOpen &&
+    private var shouldPresentPortraitControls: Bool {
+        router.isControlsOpen &&
         !router.isLandscape &&
         router.activeSheet == nil &&
         router.activeCover == nil &&
@@ -22,13 +24,13 @@ struct RootView: View {
         store.permissions.camera == .granted
     }
 
-    private var portraitProBinding: Binding<Bool> {
+    private var portraitControlsBinding: Binding<Bool> {
         Binding(
-            get: { shouldPresentPortraitPro },
+            get: { shouldPresentPortraitControls },
             set: { open in
-                // Only close when dismissed in portrait; rotating to landscape docks the inspector.
+                // Only close when dismissed in portrait; in landscape the same controls float as a panel.
                 if !open && !router.isLandscape && router.activeSheet == nil && router.activeCover == nil {
-                    router.closePro()
+                    router.closeControls()
                 }
             }
         )
@@ -81,12 +83,7 @@ struct RootView: View {
 
             if router.showOnboarding {
                 WelcomeView(store: store, router: router, initialStep: router.onboardingStep) {
-                    hasStartedV2 = true
-                    UserDefaults.standard.set(true, forKey: "started")
-                    withAnimation(WT.motion(WT.medium, reduce: reduceMotion)) {
-                        router.showOnboarding = false
-                    }
-                    store.backend?.refreshPermissions()
+                    finishOnboarding()
                 }
                 .transition(.opacity)
             } else if store.permissions.camera == .denied {
@@ -95,7 +92,7 @@ struct RootView: View {
                 }
                 .transition(.opacity)
             } else if store.permissions.camera == .undetermined {
-                WelcomeView(store: store, router: router, initialStep: 1) {
+                WelcomeView(store: store, router: router, initialStep: .permissions) {
                     hasStartedV2 = true
                     UserDefaults.standard.set(true, forKey: "started")
                     store.backend?.refreshPermissions()
@@ -107,18 +104,16 @@ struct RootView: View {
             }
         }
         .onCameraCaptureEvent(isEnabled: canHandleHardwareCapture, action: handleCameraCaptureEvent)
-        // Portrait Pro Controls drawer (interactive above .medium so tap-to-focus works on the shrunk preview!)
-        .sheet(isPresented: portraitProBinding, onDismiss: {
-            router.isPortraitProPresented = false
+        // Portrait Controls. The picture stays interactive behind the medium sheet, so tap to focus still works.
+        .sheet(isPresented: portraitControlsBinding, onDismiss: {
+            router.isPortraitControlsPresented = false
             router.handleSheetDismissed()
         }) {
             ProDrawerView(store: store, router: router, isDockedSideInspector: false)
                 .overlay(alignment: .top) { modalToastOverlay }
-                .presentationDetents([.medium, .large], selection: $router.proDetent)
+                .presentationDetents([.medium, .large], selection: $router.controlsDetent)
                 .presentationDragIndicator(.visible)
-                .presentationBackground(WT.sheet)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationCornerRadius(24)
                 .preferredColorScheme(.dark)
                 .tint(WT.ink)
         }
@@ -133,7 +128,6 @@ struct RootView: View {
                         modalToastOverlay
                     }
                 }
-                .presentationBackground(WT.sheet)
                 .preferredColorScheme(.dark)
                 .tint(WT.ink)
         }
@@ -147,10 +141,10 @@ struct RootView: View {
                 .preferredColorScheme(.dark)
                 .tint(WT.ink)
         }
-        .onChange(of: shouldPresentPortraitPro, initial: true) { _, presented in
+        .onChange(of: shouldPresentPortraitControls, initial: true) { _, presented in
             if presented {
-                router.isPortraitProPresented = true
-            } else if router.isPortraitProPresented {
+                router.isPortraitControlsPresented = true
+            } else if router.isPortraitControlsPresented {
                 router.noteDismissalInFlight()
             }
         }
@@ -161,6 +155,7 @@ struct RootView: View {
             } else if old != nil && router.isSheetPresented {
                 router.noteDismissalInFlight()
             }
+            if let old { sheetDidClose(old, next: next) }
             syncModalCameraPause()
         }
         .onChange(of: router.activeCover, initial: true) { old, next in
@@ -189,7 +184,8 @@ struct RootView: View {
         .onChange(of: store.phase.isBusy) { _, _ in
             syncModalCameraPause()
         }
-        .onChange(of: router.showOnboarding, initial: true) { _, _ in
+        .onChange(of: router.showOnboarding, initial: true) { _, showing in
+            if showing { setupBeforeOnboarding = store.setupMode }
             syncModalCameraPause()
         }
         .onChange(of: store.sessionOwner) { _, _ in
@@ -220,7 +216,7 @@ struct RootView: View {
         switch sheet {
         case .tools:
             ToolsMenuSheet(store: store, router: router)
-                .presentationDetents(store.launch.tallSheet ? [.large] : [.fraction(0.76), .large])
+                .presentationDetents(halfSheetDetents)
                 .presentationDragIndicator(.visible)
         case .audio:
             AudioSheetView(store: store, router: router, attachTarget: store.appendTarget) {
@@ -256,7 +252,7 @@ struct RootView: View {
             FlickerSheetView(store: store) {
                 router.activeSheet = nil
             }
-            .presentationDetents(store.launch.tallSheet ? [.large] : [.fraction(0.76), .large])
+            .presentationDetents(halfSheetDetents)
             .presentationDragIndicator(.visible)
         case .calibration:
             CalibrationSheetView(
@@ -273,28 +269,15 @@ struct RootView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         case .library:
-            LibraryView(store: store, router: router)
+            libraryStack
                 .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-        case .inspector(let bundle, let tab):
-            InspectorView(store: store, router: router, bundle: bundle, initialTab: tab) {
-                router.activeSheet = nil
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.hidden)
-            .interactiveDismissDisabled()
+                .presentationDragIndicator(router.libraryPath.isEmpty ? .visible : .hidden)
+                // Scrubbing a take must never pull the whole Library down.
+                .interactiveDismissDisabled(!router.libraryPath.isEmpty)
         case .export(let bundle):
-            ExportSheetView(store: store, router: router, bundle: bundle) {
-                router.activeSheet = nil
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+            exportSheet(bundle) { router.activeSheet = nil }
         case .offload(let bundle):
-            OffloadSheetView(store: store, selectedBundle: bundle) {
-                router.activeSheet = nil
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+            offloadSheet(bundle) { router.activeSheet = nil }
         case .settings:
             SettingsSheetView(store: store, router: router) {
                 router.activeSheet = nil
@@ -322,11 +305,114 @@ struct RootView: View {
         }
     }
 
+    // MARK: - Library Stack
+
+    /// The Library owns one stack: recordings, a take, then its files. `LibraryView`, `InspectorView`
+    /// and `BrowseFilesView` add titles and toolbars, never another `NavigationStack`.
+    private var libraryStack: some View {
+        NavigationStack(path: $router.libraryPath) {
+            LibraryView(store: store, router: router)
+                .navigationDestination(for: LibraryRoute.self) { route in
+                    libraryDestination(route)
+                }
+        }
+        .environment(\.libraryZoom, libraryZoom)
+        .sheet(item: $router.librarySheet) { sheet in
+            librarySheetContent(sheet)
+                .preferredColorScheme(.dark)
+                .tint(WT.ink)
+        }
+    }
+
+    @ViewBuilder
+    private func libraryDestination(_ route: LibraryRoute) -> some View {
+        switch route {
+        case .take(let bundle):
+            InspectorView(
+                store: store,
+                router: router,
+                bundle: latest(bundle),
+                initialTab: router.requestedInspectorTab,
+                onClose: { router.popLibrary() }
+            )
+            .navigationTransition(.zoom(sourceID: bundle.id, in: libraryZoom))
+        case .files(let bundle):
+            BrowseFilesView(store: store, bundle: latest(bundle))
+        }
+    }
+
+    @ViewBuilder
+    private func librarySheetContent(_ sheet: LibrarySheet) -> some View {
+        switch sheet {
+        case .export(let bundle):
+            exportSheet(bundle) { router.librarySheet = nil }
+        case .offload(let bundle):
+            offloadSheet(bundle) { router.librarySheet = nil }
+        }
+    }
+
+    private func exportSheet(_ bundle: RecordingBundle, onClose: @escaping () -> Void) -> some View {
+        ExportSheetView(store: store, router: router, bundle: latest(bundle), onClose: onClose)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+    }
+
+    private func offloadSheet(_ bundle: RecordingBundle?, onClose: @escaping () -> Void) -> some View {
+        OffloadSheetView(store: store, selectedBundle: bundle.map(latest), onClose: onClose)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+    }
+
+    /// Routes hold a copy, so look the recording up again after a rename, note or circle.
+    private func latest(_ bundle: RecordingBundle) -> RecordingBundle {
+        store.recordings.first { $0.id == bundle.id } ?? bundle
+    }
+
+    private var halfSheetDetents: Set<PresentationDetent> {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.launch.tallSheet { return [.large] }
+        #endif
+        return [.medium, .large]
+    }
+
+    // MARK: - Onboarding
+
+    private func finishOnboarding() {
+        let isFirstRun = !hasStartedV2
+        hasStartedV2 = true
+        UserDefaults.standard.set(true, forKey: "started")
+        // Apply before the camera resumes, so the session opens once and in the right mode.
+        // Replaying Welcome without changing the answer leaves the current settings alone.
+        if isFirstRun || store.setupMode != setupBeforeOnboarding {
+            store.backend?.applySetupMode(store.setupMode)
+        }
+        setupBeforeOnboarding = store.setupMode
+        withAnimation(WT.motion(WT.medium, reduce: reduceMotion)) {
+            router.showOnboarding = false
+        }
+        store.backend?.refreshPermissions()
+    }
+
+    /// Clears what a sheet leaves behind, once it really closes.
+    private func sheetDidClose(_ old: ActiveSheet, next: ActiveSheet?) {
+        guard old != next else { return }
+        switch old {
+        case .library:
+            router.librarySheet = nil
+        case .settings:
+            router.settingsPath = []
+        case .audio:
+            store.appendTarget = nil
+        default:
+            break
+        }
+    }
+
     private func sheetMountsOwnToast(_ sheet: ActiveSheet) -> Bool {
         switch sheet {
         case .library, .export:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .inspector, .offload, .settings:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .offload, .settings:
             false
         }
     }
@@ -366,8 +452,8 @@ struct RootView: View {
               canHandleHardwareCapture,
               !router.isSheetPresented,
               !router.isCoverPresented else { return }
-        if router.isProDrawerOpen {
-            router.closePro()
+        if router.isControlsOpen && !router.isLandscape {
+            router.closeControls()
         }
         store.backend?.triggerPrimaryAction()
     }

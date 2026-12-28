@@ -342,7 +342,7 @@ enum TakeRecovery {
         let issue = HealthIssue(
             code: "recovered_orphan",
             severity: playable ? .warn : .error,
-            title: playable ? "Recovered after crash" : "Unfinished recording",
+            title: playable ? "Recovered after an interruption" : "Unfinished recording",
             detail: actions.isEmpty ? "Bundle was closed cleanly after an unexpected exit." : actions.joined(separator: "; "),
             stream: nil,
             atSeconds: nil

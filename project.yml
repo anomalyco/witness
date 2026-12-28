@@ -24,6 +24,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: anomaly.witness
+        DEVELOPMENT_TEAM: 5NZ4Q7NXJ4
         SWIFT_OBJC_BRIDGING_HEADER: Witness/Soft.h
         TARGETED_DEVICE_FAMILY: "1"
       configs:

@@ -129,7 +129,7 @@ struct Setup: Codable, Equatable, Sendable {
         var mesh = true
         var classification = true
         var vertexColor = true
-        var face = true
+        var face = false
         var goesOn = true
         var saveKeyframes = true
         var keyframeMinSpacingM = 0.18
@@ -470,7 +470,7 @@ final class Ways {
         let go = Setup()
         let first = Setup { $0.what = .both; $0.light.way = .held }
         let other = Setup {
-            $0.main = .other; $0.what = .both; $0.light.way = .held
+            $0.main = .other; $0.light.way = .held
             $0.face = .init(lens: "truedepth", width: 1920, height: 1080, fps: 60, megabits: 40)
             $0.room = .init(lens: "ultra wide")
             $0.shutter = 240; $0.sound.both = true
@@ -501,7 +501,7 @@ final class Ways {
         self.defaults = defaults
         #if DEBUG || targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("-fresh") {
-            for k in ["way", "ways", "plainColor", "noLiveLog", "plainSound"] {
+            for k in ["way", "ways", "plainColor", "noLiveLog", "plainSound", "witness.simpleControls.v1", AppSetupMode.defaultsKey] {
                 defaults.removeObject(forKey: k)
             }
         }
@@ -533,6 +533,7 @@ final class Ways {
         chosen = defaults.string(forKey: "way") ?? "go"
         if !all.contains(where: { $0.id == chosen }) { chosen = "go" }
         if older { takeOver(defaults) }
+        simplifyOnce(defaults)
     }
 
     private func takeOver(_ d: UserDefaults) {
@@ -555,6 +556,26 @@ final class Ways {
         save()
     }
 
+    /// Runs once: clears hidden values and maps retired presets onto the ones the new app uses.
+    private func simplifyOnce(_ d: UserDefaults) {
+        let key = "witness.simpleControls.v1"
+        guard !d.bool(forKey: key) else { return }
+        for i in all.indices {
+            all[i].setup.resetRetiredControls()
+            if all[i].id == "go" || all[i].id == "other" {
+                all[i].setup.what = .take
+                all[i].setup.live = true
+            }
+        }
+        if chosen != "go", chosen != "other", !now.own {
+            AppSetupMode.saved(in: d).save(in: d)
+            chosen = "go"
+            d.set(chosen, forKey: "way")
+        }
+        save()
+        d.set(true, forKey: key)
+    }
+
     private func save() {
         let encoded = all.compactMap { w -> [String: Any]? in
             guard w.own || w.changed || w.shown != Self.ready.first(where: { $0.id == w.id })?.shown,
@@ -573,6 +594,11 @@ final class Ways {
         chosen = id
     }
     func reset() { change(chosen) { $0.setup = $0.made } }
+    /// Applies one change to every preset, for app-wide preferences such as saving a copy to Photos.
+    func updateAll(_ edit: (inout Setup) -> Void) {
+        for i in all.indices { edit(&all[i].setup) }
+        save()
+    }
     func show(_ id: String, _ on: Bool) {
         change(id) { $0.shown = on }
         if !strip.contains(where: { $0.id == chosen }), let f = strip.first { chosen = f.id }

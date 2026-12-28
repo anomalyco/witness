@@ -163,7 +163,24 @@ final class LiveWitnessBackend: WitnessBackend {
         let front: Bool?
         let setup: Setup?
         let wayID: String?
+        var mode: CaptureMode? = nil
         let label: String
+    }
+
+    /// What the cameras were doing before a change that is published in one go.
+    private struct CaptureSnapshot {
+        let setup: Setup
+        let front: Bool
+        let mode: CaptureMode
+        let fps: Double
+    }
+
+    /// Where to return when a job opened from Tools ends.
+    private struct ToolOrigin {
+        var mode: CaptureMode
+        var scan: ScanSubmode
+        var hdri: HDRISubmode
+        var isFront: Bool
     }
 
     private struct AudioOpenConfig: Equatable, Sendable {
@@ -240,6 +257,13 @@ final class LiveWitnessBackend: WitnessBackend {
     private var savedTakeWayID: String?
     private var savedTakeIsFront: Bool?
     private var suppressApplySetup = false
+    /// Capture was last on Both, so leaving Scan or Light returns there.
+    private var lastCaptureWasBoth = false
+    private var toolOrigin: ToolOrigin?
+    /// A setup chosen before this iPhone's hardware was known.
+    private var pendingSetupMode: AppSetupMode?
+    /// Mirrors the engine's own white balance lock. The reading also says "locked" for manual values.
+    private var isAWBLockOn = false
 
     // Active capture state
     private var activeBundle: ActiveBundle? {
@@ -320,7 +344,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private var manifestGenerations: [String: UInt64] = [:]
     private var offloadGeneration: UInt64 = 0
     private var offloadDesiredEnabled = false
-    private var offloadDesiredRequirePIN = false
+    private var offloadDesiredRequirePIN = true
     private var offloadResumeConfig: (requirePIN: Bool, pin: String?)?
     private var offloadStartTask: Task<Void, Never>?
     private var offloadStopTask: Task<Void, Never>?
@@ -383,6 +407,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.reading.aeLocked = false
         store.reading.afLocked = false
         store.reading.awbLocked = false
+        isAWBLockOn = false
     }
 
     private func showBlockedTransitionToast(action: String) {
@@ -526,7 +551,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
         wireCallbacks()
         installSystemObservers()
+        syncRestoredPreset()
+        #if DEBUG || targetEnvironment(simulator)
         applyLaunchOptions(launch)
+        #endif
 
         store.doItAll.steps = store.setup.doItAllSteps.compactMap(DoItAllStep.init(rawValue:))
         if store.doItAll.steps.isEmpty { store.doItAll.steps = DoItAllStep.allCases }
@@ -603,6 +631,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
             }
 
+            #if DEBUG || targetEnvironment(simulator)
             if launch.screen == "ruler" || launch.screen == "survey" {
                 self.setSurveyActive(true)
             } else if launch.screen == "flicker" {
@@ -613,7 +642,10 @@ final class LiveWitnessBackend: WitnessBackend {
                 if self.store.phase == .idle {
                     self.triggerPrimaryAction()
                 }
-            } else if self.completedTakeCount == 0 {
+                return
+            }
+            #endif
+            if self.completedTakeCount == 0 {
                 self.store.coachHint = self.coach.showWelcomeIfNeeded(at: ClockSync.hostTimeNow())
             }
         }
@@ -633,6 +665,11 @@ final class LiveWitnessBackend: WitnessBackend {
             self.isDiscoveringGear = false
             self.gearDiscoveryTask = nil
             self.audioTools.updateCapabilities(supportsFOA: gear.supportsFOA, supportsStereo: gear.supportsStereoAudio)
+            if let pending = self.pendingSetupMode {
+                // Every caller reconciles after discovery, so the cameras still open only once.
+                self.pendingSetupMode = nil
+                self.adoptSetupMode(pending)
+            }
             let eff = self.effectiveSetup()
             self.store.telemetry.estimatedMBps = gear.estimatedMBps(eff, front: self.effectiveIsFront(for: eff))
             if self.store.mode == .scan && self.store.scanSubmode == .object && !self.isObjectCaptureActive {
@@ -1403,7 +1440,7 @@ final class LiveWitnessBackend: WitnessBackend {
         // Never leave a Do It All run silently open (with `activeBundle` hijacking standalone captures).
         if store.doItAll.active && mode != .doItAll {
             if prev == .doItAll {
-                store.showToast("Tap Finish to end Do It All before switching modes")
+                store.showToast("End Guided Set Capture first")
                 return
             }
             finishDoItAll()
@@ -1441,14 +1478,10 @@ final class LiveWitnessBackend: WitnessBackend {
         if store.survey.active && mode != .scan {
             store.survey.active = false
         }
+        if prev == .take || prev == .dual { lastCaptureWasBoth = prev == .dual }
         store.mode = mode
         store.telemetry.activeFallbackNote = nil
-        if mode == .scan && store.scanSubmode == .object {
-            store.objectCapture.stage = store.gear.supportsObjectCapture || store.isSimulated ? .ready : .unsupported
-        }
-        if mode == .scan && store.scanSubmode == .room {
-            store.roomPlan = RoomPlanSnapshot(stage: store.gear.supportsRoomPlan || store.isSimulated ? .idle : .unsupported)
-        }
+        refreshScanStage()
 
         let eff = effectiveSetup()
         let newFront = effectiveIsFront(for: eff)
@@ -1540,6 +1573,16 @@ final class LiveWitnessBackend: WitnessBackend {
         reconcileSession(forceRestart: forceRestart, allowInPlace: allowInPlace)
     }
 
+    private func refreshScanStage() {
+        guard store.mode == .scan else { return }
+        if store.scanSubmode == .object {
+            store.objectCapture.stage = store.gear.supportsObjectCapture || store.isSimulated ? .ready : .unsupported
+        }
+        if store.scanSubmode == .room {
+            store.roomPlan = RoomPlanSnapshot(stage: store.gear.supportsRoomPlan || store.isSimulated ? .idle : .unsupported)
+        }
+    }
+
     func selectScanSubmode(_ sub: ScanSubmode) {
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching scan modes")
@@ -1595,17 +1638,250 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func alternateBackLens(excluding lensName: String) -> String? {
-        let available = store.gear.names(front: false)
-        if available.isEmpty {
-            guard !store.didDiscoverGear else { return nil }
-            return lensName == "ultra wide" ? "wide" : "ultra wide"
+    // MARK: Viewfinder modes, cameras, setup and tools
+
+    func selectViewfinderMode(_ mode: ViewfinderMode) {
+        switch mode {
+        case .capture:
+            guard store.mode != .take, store.mode != .dual else { return }
+            let both = lastCaptureWasBoth && !store.setup.beside && store.gear.supportsMultiCam
+            selectMode(both ? .dual : .take)
+        case .scan:
+            selectMode(.scan)
+        case .light:
+            if store.mode == .hdri {
+                selectHDRISubmode(.probe)
+            } else {
+                enterHDRI(.probe)
+            }
         }
-        let preferred = ["ultra wide", "wide", "telephoto"]
-        for name in preferred where name != lensName && available.contains(name) {
-            return name
+    }
+
+    /// Opens a Light sub-mode with a single session change.
+    private func enterHDRI(_ sub: HDRISubmode) {
+        if !store.doItAll.active, canTransitionSession(allowCancelCountdown: true) {
+            store.hdriSubmode = sub
         }
-        return available.first { $0 != lensName }
+        selectMode(.hdri) // Explains itself when something is still running.
+    }
+
+    private func captureSnapshot() -> CaptureSnapshot {
+        let eff = effectiveSetup()
+        let front = effectiveIsFront(for: eff)
+        return CaptureSnapshot(setup: store.setup, front: store.isFront, mode: store.mode, fps: eff[keyPath: eff.lead(front: front)].fps)
+    }
+
+    /// Publishes mode, camera and preset changes already written to the store, without touching the session.
+    private func publishCaptureChange(from old: CaptureSnapshot) {
+        store.focusPoint = nil
+        resetLockUIState()
+        store.frameHub.clearAll()
+        store.telemetry.activeFallbackNote = nil
+        store.sessionError = nil
+        refreshScanStage()
+
+        let eff = effectiveSetup()
+        let front = effectiveIsFront(for: eff)
+        if store.isFront != front { store.isFront = front }
+        if case .between = store.phase {
+            pendingAutoStartOnStill = !eff.beside && front
+        }
+        if store.setup != old.setup {
+            applySetupSideEffects(store.setup, previous: old.setup, frontOverride: front)
+        }
+        let fps = eff[keyPath: eff.lead(front: front)].fps
+        if store.setup != old.setup || fps != old.fps {
+            clockSync.configureTimecode(source: eff.files.timecode, fps: fps)
+        }
+        #if targetEnvironment(simulator)
+        simulator.updateSecondaryFeedFlag()
+        simulator.updateReading()
+        #endif
+        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: front)
+    }
+
+    /// One restart for everything published. While a sheet has the camera paused, closing it does this instead.
+    private func restartForCaptureChange(rollback: SessionRollback? = nil) {
+        guard !isBackgrounded, !isModalPaused else { return }
+        reconcileSession(forceRestart: true, rollback: rollback)
+    }
+
+    func setCaptureCameras(_ choice: CaptureCameraChoice) {
+        guard store.cameraChoices.contains(choice) else { return }
+        let isCapturing = store.mode == .take || store.mode == .dual
+        if isCapturing && store.captureCameras == choice { return }
+        if store.doItAll.active {
+            if choice == .both || store.setup.beside {
+                store.showToast("End Guided Set Capture first")
+            } else {
+                setFrontCamera(choice == .front)
+            }
+            return
+        }
+        guard canTransitionSession(allowCancelCountdown: true, allowBetween: true) else {
+            showBlockedTransitionToast(action: "switching cameras")
+            return
+        }
+
+        let old = captureSnapshot()
+        savedTakeWayID = nil
+        savedTakeIsFront = nil
+        store.survey.active = false
+        suppressApplySetup = true
+        if store.setup.beside {
+            store.updateSetup { $0.face.on = choice == .both }
+            store.mode = .take
+            store.isFront = false
+        } else {
+            store.mode = choice == .both ? .dual : .take
+            store.isFront = choice != .back
+        }
+        if store.mode == .take, store.setup.what == .scan {
+            store.updateSetup { $0.what = .take }
+        }
+        suppressApplySetup = false
+
+        let label = switch choice {
+        case .back: "back camera"
+        case .both: "both cameras"
+        case .front: "front camera"
+        }
+        publishCaptureChange(from: old)
+        AppLogger.info("session", "setCaptureCameras -> \(choice.rawValue) (\(old.mode.rawValue) -> \(store.mode.rawValue))")
+        restartForCaptureChange(rollback: SessionRollback(
+            front: old.front,
+            setup: store.setup != old.setup ? old.setup : nil,
+            wayID: nil,
+            mode: old.mode,
+            label: label
+        ))
+    }
+
+    func applySetupMode(_ mode: AppSetupMode) {
+        guard !store.doItAll.active else {
+            store.showToast("End Guided Set Capture first")
+            return
+        }
+        guard canTransitionSession(allowCancelCountdown: true) else {
+            showBlockedTransitionToast(action: "changing setup")
+            return
+        }
+        store.setupMode = mode
+        guard store.didDiscoverGear else {
+            pendingSetupMode = mode
+            return
+        }
+        pendingSetupMode = nil
+        adoptSetupMode(mode)
+        restartForCaptureChange()
+    }
+
+    /// Moves to the setup's preset and first mode. The caller restarts the session.
+    private func adoptSetupMode(_ mode: AppSetupMode) {
+        let gear = store.gear
+        let old = captureSnapshot()
+        let oldQuality = store.videoQuality
+        suppressApplySetup = true
+        store.ways.select(mode.wayID)
+        store.updateSetup { s in
+            s.adoptPreferences(from: old.setup)
+            mode.apply(to: &s, gear: gear)
+            if !s.beside, s.back.lens != "wide" {
+                s.back.lens = "wide"
+                let formats = gear.formats(s, \.back)
+                if !formats.isEmpty { s.back = Gear.nearest(formats, s.back) }
+            }
+            // Last, because Smooth Motion turns 3D tracking off and the setup's defaults turn it on.
+            oldQuality?.apply(to: &s, gear: gear)
+        }
+        suppressApplySetup = false
+
+        savedTakeWayID = nil
+        savedTakeIsFront = nil
+        lastCaptureWasBoth = false
+        toolOrigin = nil
+        store.survey.active = false
+        store.hdriSubmode = .probe
+        let scan = mode.openingScan(gear: gear)
+        if let scan { store.scanSubmode = scan }
+        store.scanProgress = ScanProgress()
+        store.mode = mode.openingMode == .scan && scan != nil ? .scan : .take
+        store.isFront = false
+        publishCaptureChange(from: old)
+        AppLogger.info("session", "setup -> \(mode.rawValue) (mode=\(store.mode.rawValue), preset=\(mode.wayID))")
+    }
+
+    func beginToolCapture(_ tool: ToolCapture) {
+        if store.toolCapture == tool, tool != .guidedSet || store.doItAll.active { return }
+        guard !store.doItAll.active else {
+            store.showToast("End Guided Set Capture first")
+            return
+        }
+        guard canTransitionSession(allowCancelCountdown: true) else {
+            showBlockedTransitionToast(action: "opening \(tool.title)")
+            return
+        }
+        // Going from one tool to another still returns to where the first one started.
+        if store.toolCapture == nil || toolOrigin == nil {
+            toolOrigin = ToolOrigin(
+                mode: store.toolCapture == nil && store.mode != .audio ? store.mode : .take,
+                scan: store.scanSubmode,
+                hdri: .probe,
+                isFront: store.isFront
+            )
+        }
+        switch tool {
+        case .guidedSet:
+            startDoItAll()
+            if store.toolCapture == nil { toolOrigin = nil }
+        case .cleanPlate, .chart:
+            let sub: HDRISubmode = tool == .chart ? .chart : .cleanPlate
+            if store.mode == .hdri {
+                selectHDRISubmode(sub)
+            } else {
+                enterHDRI(sub)
+            }
+        }
+    }
+
+    func endToolCapture() {
+        guard store.toolCapture != nil else {
+            toolOrigin = nil
+            return
+        }
+        if store.doItAll.active {
+            // Saving takes a moment; finishDoItAllAsync returns to the origin once it is done.
+            if toolOrigin == nil { toolOrigin = defaultToolOrigin() }
+            finishDoItAll()
+            return
+        }
+        guard canTransitionSession(allowCancelCountdown: true) else {
+            showBlockedTransitionToast(action: "closing this tool")
+            return
+        }
+        let origin = toolOrigin ?? defaultToolOrigin()
+        if origin.mode == .hdri, store.mode == .hdri {
+            toolOrigin = nil
+            selectHDRISubmode(origin.hdri)
+            return
+        }
+        returnFromTool(to: origin)
+        restartForCaptureChange()
+    }
+
+    private func defaultToolOrigin() -> ToolOrigin {
+        ToolOrigin(mode: .take, scan: store.scanSubmode, hdri: .probe, isFront: store.isFront)
+    }
+
+    /// Puts the mode, scan type and cameras back. The caller restarts the session.
+    private func returnFromTool(to origin: ToolOrigin) {
+        let old = captureSnapshot()
+        toolOrigin = nil
+        store.scanSubmode = origin.scan
+        store.hdriSubmode = origin.hdri
+        store.isFront = store.setup.beside ? false : origin.isFront
+        store.mode = origin.mode
+        publishCaptureChange(from: old)
     }
 
     func setFrontCamera(_ front: Bool) {
@@ -1641,7 +1917,7 @@ final class LiveWitnessBackend: WitnessBackend {
         // In Dual mode, flipping to back requires two distinct rear lenses so `store.isFront`
         // stays aligned with `effectiveIsFront(for:)`.
         if !front && store.mode == .dual && store.setup.back.lens == store.setup.room.lens {
-            if let alt = alternateBackLens(excluding: store.setup.back.lens) {
+            if let alt = store.alternateBackLens(excluding: store.setup.back.lens) {
                 suppressApplySetup = true
                 store.updateSetup {
                     $0.room.lens = alt
@@ -1716,23 +1992,17 @@ final class LiveWitnessBackend: WitnessBackend {
         suppressApplySetup = true
         store.updateSetup {
             $0.back.lens = lensName
-            if !(!wasFront && old.live && old.back.lens == "wide" && lensName == "wide") {
-                $0.live = false
-            }
             let backFormats = store.gear.formats($0, \.back)
             if !backFormats.isEmpty {
                 $0.back = Gear.nearest(backFormats, $0.back)
             }
-            let roomActive = $0.room.on || (store.mode == .dual && !$0.beside)
-            if roomActive && $0.room.lens == lensName {
-                if let alt = alternateBackLens(excluding: lensName) {
-                    $0.room.lens = alt
-                    let roomFormats = store.gear.formats($0, \.room)
-                    if !roomFormats.isEmpty {
-                        $0.room = Gear.nearest(roomFormats, $0.room, beside: roomFormats.contains(where: \.beside))
-                    }
-                } else if $0.room.on {
-                    $0.room.on = false
+            // Only two back lenses running together can collide, so 0.5× alone never rewrites the second lens.
+            if store.mode == .dual, !$0.beside, $0.room.lens == lensName,
+               let alt = store.alternateBackLens(excluding: lensName) {
+                $0.room.lens = alt
+                let roomFormats = store.gear.formats($0, \.room)
+                if !roomFormats.isEmpty {
+                    $0.room = Gear.nearest(roomFormats, $0.room, beside: roomFormats.contains(where: \.beside))
                 }
             }
         }
@@ -2011,17 +2281,52 @@ final class LiveWitnessBackend: WitnessBackend {
         simulator.toggleAWBLock()
         #else
         if case .avCapture = store.sessionOwner {
-            store.reading.awbLocked = avCapture.toggleAWBLock()
+            isAWBLockOn = avCapture.toggleAWBLock()
+            store.reading.awbLocked = isAWBLockOn
         } else if case .arWorld = store.sessionOwner {
-            store.reading.awbLocked = arScan.toggleAWBLock()
+            isAWBLockOn = arScan.toggleAWBLock()
+            store.reading.awbLocked = isAWBLockOn
         }
         #endif
+    }
+
+    /// True when the exposure and focus lock itself is on, not merely a manual value that reads as locked.
+    private var isExposureFocusLockOn: Bool {
+        #if targetEnvironment(simulator)
+        let light = store.setup.light
+        return (store.reading.aeLocked && light.way != .hand) || (store.reading.afLocked && light.focus != .fixed)
+        #else
+        return store.focusLocked
+        #endif
+    }
+
+    private var isWhiteBalanceLockOn: Bool {
+        #if targetEnvironment(simulator)
+        return store.reading.awbLocked && !store.setup.light.whiteByHand
+        #else
+        return isAWBLockOn
+        #endif
+    }
+
+    func setVFXLock(_ on: Bool) {
+        // Both calls flip, so decide from the state before either one changes it.
+        let lock = store.vfxLock
+        let exposureFocusOn = isExposureFocusLockOn
+        let whiteBalanceOn = isWhiteBalanceLockOn
+        if on {
+            if !(lock.exposure && lock.focus), !exposureFocusOn { toggleAEAFLock() }
+            if !lock.whiteBalance, !whiteBalanceOn { toggleAWBLock() }
+        } else {
+            if exposureFocusOn { toggleAEAFLock() }
+            if whiteBalanceOn { toggleAWBLock() }
+        }
     }
 
     func seedManualFromLiveReading() {
         let r = store.reading
         #if targetEnvironment(simulator)
         store.updateSetup { s in
+            s.light.way = .hand
             s.light.iso = r.iso.rounded()
             s.light.kelvin = min(10_000, max(2500, (r.kelvin / 50).rounded() * 50))
             s.light.tint = min(100, max(-100, r.tint.rounded()))
@@ -2049,6 +2354,8 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             if let seeded {
                 self.store.updateSetup { s in
+                    // Matched values only take effect in Manual, so switch to it.
+                    s.light.way = .hand
                     s.light.iso = seeded.iso
                     s.light.kelvin = seeded.kelvin
                     s.light.tint = seeded.tint
@@ -2110,33 +2417,11 @@ final class LiveWitnessBackend: WitnessBackend {
     // MARK: - Effective Setup & Session Reconciliation
 
     private func effectiveSetup(from base: Setup? = nil) -> Setup {
-        var s = base ?? store.setup
-        if store.mode == .dual {
-            s.live = false
-            if s.beside {
-                s.face.on = true
-            } else {
-                s.room.on = true
-                if !store.isFront && s.back.lens == s.room.lens,
-                   let alt = alternateBackLens(excluding: s.back.lens) {
-                    s.room.lens = alt
-                    let roomFormats = store.gear.formats(s, \.room)
-                    if !roomFormats.isEmpty {
-                        s.room = Gear.nearest(roomFormats, s.room, beside: roomFormats.contains(where: \.beside))
-                    }
-                }
-            }
-        }
-        return s
+        store.effectiveSetup(from: base)
     }
 
     private func effectiveIsFront(for s: Setup) -> Bool {
-        if s.beside { return false }
-        if store.mode == .dual && !store.isFront {
-            // Dual back+room requires two distinct rear lenses; fall back to front+room on single-lens devices.
-            if s.back.lens == s.room.lens { return true }
-        }
-        return store.isFront
+        store.effectiveIsFront(for: s)
     }
 
     private func avCaptureOwner(for eff: Setup, front: Bool) -> SessionOwner {
@@ -2786,7 +3071,12 @@ final class LiveWitnessBackend: WitnessBackend {
         if let rollback {
             let currentSetup = store.setup
             let currentFront = store.isFront
+            let currentMode = store.mode
             var didRevert = false
+            if let prevMode = rollback.mode, store.mode != prevMode {
+                store.mode = prevMode
+                didRevert = true
+            }
             if let wayID = rollback.wayID, store.ways.chosen != wayID {
                 store.ways.select(wayID)
                 didRevert = true
@@ -2810,7 +3100,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 if store.setup != currentSetup {
                     applySetupSideEffects(store.setup, previous: currentSetup, frontOverride: effFront)
-                } else if currentFront != effFront {
+                } else if currentFront != effFront || currentMode != store.mode {
                     let fps = eff[keyPath: eff.lead(front: effFront)].fps
                     clockSync.configureTimecode(source: eff.files.timecode, fps: fps)
                 }
@@ -3181,7 +3471,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func startAppendCapture(into bundle: RecordingBundle, mode: CaptureMode, submode: String?) {
         guard canTransitionSession() else { return }
         guard !store.doItAll.active else {
-            store.showToast("Tap Finish to end Do It All first")
+            store.showToast("End Guided Set Capture first")
             return
         }
         guard FileManager.default.fileExists(atPath: bundle.url.path) else {
@@ -3380,6 +3670,9 @@ final class LiveWitnessBackend: WitnessBackend {
             await finalizeActiveBundle(showBanner: !isBackgrounded, finishedTake: hadTake)
         }
         resetHDRISession()
+        if let origin = toolOrigin, store.mode == .doItAll {
+            returnFromTool(to: origin)
+        }
         if reconcileAfter && !isBackgrounded && !isModalPaused && pendingModalPauseAllowPassive == nil && !store.phase.isBusy && canAutoReconcile {
             reconcileSession(forceRestart: true)
         }
@@ -4734,7 +5027,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 summary = evaluated.summary
             } else if worst == priorGrade,
                       let priorSummary = (b.existingInfo["health_summary"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? derivedPriorSummary {
-                summary = priorSummary
+                summary = HealthEvaluator.plainSummary(priorSummary)
             } else if worst == .drops {
                 summary = totalDrops > 0
                     ? (totalDrops == 1 ? "1 dropped frame" : "\(totalDrops) dropped frames")
@@ -4851,14 +5144,14 @@ final class LiveWitnessBackend: WitnessBackend {
             return (.warn, "Unfinished recording")
         }
         if (existingInfo["recovered"] as? Bool) == true {
-            return (.warn, "Recovered after crash")
+            return (.warn, "Recovered after an interruption")
         }
         if let takeInfo = SafeJSON.readDictionary(from: bundleURL.appending(path: "take/info.json")) {
             if let peak = (takeInfo["sound_peak"] as? NSNumber)?.doubleValue, peak < 0.002 {
-                return (.warn, "Silent audio")
+                return (.warn, "No sound recorded")
             }
             if (takeInfo["microphones"] as? String) == "same" {
-                return (.warn, "Identical dual-mic tracks")
+                return (.warn, "Front and back mics recorded the same sound")
             }
         }
         return (.clean, nil)
@@ -6952,6 +7245,21 @@ final class LiveWitnessBackend: WitnessBackend {
         await refreshLibrary()
     }
 
+    func renameRecording(_ bundle: RecordingBundle, to title: String) async -> RecordingBundle? {
+        guard await BundleLibrary.rename(bundle, to: title) else { return nil }
+        await refreshLibrary()
+        // A newer refresh may have replaced this one, so read the recording itself.
+        return await BundleLibrary.readBundle(at: bundle.url, isExternal: bundle.isExternal)
+    }
+
+    func bundleFiles(for bundle: RecordingBundle) async -> [BundleFileGroup] {
+        await BundleLibrary.fileGroups(for: bundle)
+    }
+
+    func exportAvailability(for bundle: RecordingBundle) async -> ExportAvailability {
+        await BundleLibrary.exportAvailability(for: bundle)
+    }
+
     func loadDetail(for bundle: RecordingBundle) async -> RecordingDetail? {
         await BundleLibrary.loadDetail(for: bundle)
     }
@@ -7057,7 +7365,81 @@ final class LiveWitnessBackend: WitnessBackend {
             do {
                 switch format {
                 case .witnessBundle:
-                    finish(ExportProgress(format: format, fraction: 1, label: "Ready to share", outputURL: bundle.url, isDone: true))
+                    var shared = bundle.url
+                    if !options.includeLocation {
+                        let source = bundle.url
+                        let copy = Task.detached(priority: .userInitiated) { () throws -> URL? in
+                            guard LocationScrubber.hasLocation(in: source) else { return nil }
+                            return try Self.copyWithoutLocation(source, into: outDir, progress: report)
+                        }
+                        let cleaned = try await withTaskCancellationHandler {
+                            try await copy.value
+                        } onCancel: {
+                            copy.cancel()
+                        }
+                        shared = cleaned ?? shared
+                    }
+                    try Task.checkCancellation()
+                    finish(ExportProgress(format: format, fraction: 1, label: "Ready to share", outputURL: shared, isDone: true))
+
+                case .rawZip, .blenderZip, .afterEffectsZip, .premiereZip, .houdiniZip,
+                     .resolveZip, .finalCutZip, .openUSDZip, .nukeZip:
+                    guard let detail = await BundleLibrary.loadDetail(for: bundle) else { throw VideoDeveloperError.unreadable }
+                    try Task.checkCancellation()
+                    // Raw Data streams the files as they are, so it never needs the mesh in memory.
+                    let mesh = format == .rawZip ? MeshData() : await BundleLibrary.loadMesh(for: detail)
+                    try Task.checkCancellation()
+                    let zip = try await AppPackExporter.export(
+                        format, bundle: bundle, detail: detail, mesh: mesh,
+                        options: options, outputDir: outDir, progress: report
+                    )
+                    finish(ExportProgress(format: format, fraction: 1, label: "\(format.label) ready", outputURL: zip, isDone: true))
+
+                case .floorPlanPDF, .floorPlanSVG:
+                    report(0.2, "Drawing floor plan…")
+                    var plan = await Task.detached(priority: .userInitiated) {
+                        BundleLibrary.measuredPlan(in: bundle.url)
+                    }.value
+                    if plan == nil, let detail = await BundleLibrary.loadDetail(for: bundle) {
+                        let mesh = await BundleLibrary.loadMesh(for: detail)
+                        plan = await Task.detached(priority: .userInitiated) { FloorPlanExporter.slice(mesh) }.value
+                    }
+                    try Task.checkCancellation()
+                    guard let plan else { throw Self.exportError("This recording has no room to draw.") }
+                    let title = bundle.displayTitle(for: self.store.setupMode)
+                    let isPDF = format == .floorPlanPDF
+                    let out = try await Self.writeExport(to: outDir.appending(path: "\(safeStem)-floor-plan.\(isPDF ? "pdf" : "svg")")) {
+                        isPDF ? FloorPlanExporter.pdf(plan, title: title) : FloorPlanExporter.svg(plan, title: title)
+                    }
+                    finish(ExportProgress(format: format, fraction: 1, label: plan.isSlice ? "LiDAR slice ready" : "Floor plan ready", outputURL: out, isDone: true))
+
+                case .setReportPDF, .setReportCSV:
+                    guard let detail = await BundleLibrary.loadDetail(for: bundle) else { throw VideoDeveloperError.unreadable }
+                    report(0.4, "Writing set report…")
+                    let isPDF = format == .setReportPDF
+                    let includeLocation = options.includeLocation
+                    let out = try await Self.writeExport(to: outDir.appending(path: "\(safeStem)-set-report.\(isPDF ? "pdf" : "csv")")) {
+                        let sheet = try SetReport.make(bundle: bundle, detail: detail, includeLocation: includeLocation)
+                        return isPDF ? sheet.pdf() : sheet.csv()
+                    }
+                    try Task.checkCancellation()
+                    finish(ExportProgress(format: format, fraction: 1, label: "Set report ready", outputURL: out, isDone: true))
+
+                case .liveLinkFaceCSV:
+                    report(0.2, "Writing face animation…")
+                    let out = try await Self.writeExport(to: outDir.appending(path: "\(safeStem)-livelink-face.csv")) {
+                        guard let faceCSV = BundleLibrary.faceCSV(in: bundle.url) else {
+                            throw Self.exportError("This recording has no face capture.")
+                        }
+                        let info = SafeJSON.readDictionary(from: bundle.url.appending(path: "info.json"))
+                        return try AppPackExporter.liveLinkFaceCSV(
+                            faceCSV: faceCSV,
+                            clockOffsetToUnix: (info?["clock_offset_to_unix"] as? NSNumber)?.doubleValue ?? 0,
+                            fps: BundleLibrary.faceFPS(of: faceCSV)
+                        )
+                    }
+                    try Task.checkCancellation()
+                    finish(ExportProgress(format: format, fraction: 1, label: "Face animation ready", outputURL: out, isDone: true))
 
                 case .photosRec709, .photosAgX:
                     guard let vURL = bundle.primaryVideoURL else { throw VideoDeveloperError.unreadable }
@@ -7065,7 +7447,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     let mp4 = try await VideoExporter.exportSDR(
                         from: vURL, bundleID: safeStem, colorHint: bundle.primaryColorSpace,
                         look: look, lut: lut, creationDate: bundle.date
-                    ) { p in report(p * 0.9, "Developing \(look.label)…") }
+                    ) { p in report(p * 0.9, "Preparing video…") }
                     try Task.checkCancellation()
                     report(0.95, "Saving to Photos…")
                     try await VideoExporter.saveToPhotos(videoURL: mp4)
@@ -7087,12 +7469,12 @@ final class LiveWitnessBackend: WitnessBackend {
                     let mp4 = try await VideoExporter.exportSDR(
                         from: vURL, bundleID: safeStem, colorHint: bundle.primaryColorSpace,
                         look: .rec709, lut: nil, creationDate: bundle.date
-                    ) { p in report(p * 0.55, "Developing video…") }
+                    ) { p in report(p * 0.55, "Preparing video…") }
                     try Task.checkCancellation()
                     let mesh = await BundleLibrary.loadMesh(for: detail)
                     let zip = try await ParcelExporter.exportVFXPack(
                         bundle: bundle, detail: detail, mesh: mesh,
-                        developedVideoURL: mp4, outputDir: outDir
+                        developedVideoURL: mp4, outputDir: outDir, includeLocation: options.includeLocation
                     ) { p, lbl in report(0.55 + p * 0.44, lbl) }
                     finish(ExportProgress(format: format, fraction: 1, label: "VFX Pack ready", outputURL: zip, isDone: true))
 
@@ -7106,11 +7488,9 @@ final class LiveWitnessBackend: WitnessBackend {
                             let u = outDir.appending(path: "\(safeStem).usdz")
                             if mesh.vertices.isEmpty || mesh.indices.isEmpty {
                                 let fm = FileManager.default
-                                let existingUSDZ = [
-                                    detail.objectUSDZURL,
-                                    detail.roomPlanUSDZURL,
-                                    bundle.url.appending(path: "scan/room.usdz"),
-                                ].compactMap { $0 }.first { fm.fileExists(atPath: $0.path) }
+                                let existingUSDZ = BundleLibrary.usdzCandidates
+                                    .map { bundle.url.appending(path: $0) }
+                                    .first { fm.fileExists(atPath: $0.path) }
                                 if let existingUSDZ {
                                     if fm.fileExists(atPath: u.path) {
                                         try? fm.removeItem(at: u)
@@ -7169,6 +7549,61 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    private nonisolated static func exportError(_ message: String) -> NSError {
+        NSError(domain: "WitnessExport", code: 404, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// Builds a small export off the main thread and writes it in one step.
+    private nonisolated static func writeExport(to url: URL, make: @escaping @Sendable () throws -> Data) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try make()
+            guard !data.isEmpty else { throw exportError("This export came out empty.") }
+            try data.write(to: url, options: .atomic)
+            return url
+        }.value
+    }
+
+    /// Copies a recording with its coordinates removed. The files are clones, so on this iPhone the copy takes
+    /// almost no space, and the recording itself is only read.
+    private nonisolated static func copyWithoutLocation(
+        _ source: URL,
+        into outDir: URL,
+        progress: @Sendable (Double, String) -> Void
+    ) throws -> URL {
+        let fm = FileManager.default
+        let edits = try LocationScrubber.edits(for: source)
+        // Earlier copies go first. Each export has its own folder, so a cancelled one can't delete the next.
+        let shelf = outDir.appending(path: "Without Location", directoryHint: .isDirectory)
+        try? fm.removeItem(at: shelf)
+        let holder = shelf.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let copy = holder.appending(path: source.lastPathComponent, directoryHint: .isDirectory)
+        do {
+            var files = try ManifestEngine.eligibleFiles(in: source)
+            let manifest = source.appending(path: ManifestEngine.filename)
+            if fm.fileExists(atPath: manifest.path) {
+                files.append((relPath: ManifestEngine.filename, url: manifest, size: nil))
+            }
+            let total = Double(max(1, files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }))
+            var done: Int64 = 0
+            for file in files where !edits.omitting.contains(file.relPath) {
+                try Task.checkCancellation()
+                let target = copy.appending(path: file.relPath)
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let data = edits.replacing[file.relPath] {
+                    try data.write(to: target, options: .atomic)
+                } else {
+                    try fm.copyItem(at: file.url, to: target)
+                }
+                done += file.size ?? 0
+                progress(Double(done) / total, "Removing location…")
+            }
+            return copy
+        } catch {
+            try? fm.removeItem(at: holder)
+            throw error
+        }
+    }
+
     func cancelExport() {
         exportGeneration &+= 1
         exportTask?.cancel()
@@ -7202,7 +7637,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     }
                 }
                 if self.exportGeneration == gen {
-                    self.store.exportProgress = ExportProgress(format: .witnessBundle, fraction: 1, label: "Copied & verified", outputURL: dst, isDone: true)
+                    self.store.exportProgress = ExportProgress(format: .witnessBundle, fraction: 1, label: "Copied and verified", outputURL: dst, isDone: true)
                 }
                 await self.refreshLibrary()
             } catch is CancellationError {
@@ -7750,6 +8185,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.reading.aeLocked = res.aeafLocked
         store.reading.afLocked = res.aeafLocked
         store.reading.awbLocked = res.awbLocked
+        isAWBLockOn = res.awbLocked
         let troubleMsg = pendingAVTroubleMessage
         pendingAVTroubleMessage = nil
         if res.isInterrupted || !res.isRunning {
@@ -8655,20 +9091,27 @@ final class LiveWitnessBackend: WitnessBackend {
         })
     }
 
-    private func applyLaunchOptions(_ launch: LaunchOptions) {
-        // Mirror `selectWay`'s mode/facing sync for the persisted preset restored by `Ways.init`.
-        if let f = launch.front {
-            store.isFront = store.setup.beside ? false : f
-        } else if store.setup.beside {
+    /// Mirrors selectWay's mode and facing sync for the preset restored by Ways.
+    private func syncRestoredPreset() {
+        if store.setup.beside {
             store.isFront = false
         } else if store.ways.chosen == "talk" {
             store.isFront = true
         }
-        if let m = launch.mode {
-            store.mode = m
-        } else if store.setup.what == .scan {
+        // The setup may already have opened Scan with its own scan type.
+        if store.setup.what == .scan, store.mode != .scan {
             store.mode = .scan
             store.scanSubmode = .lidar
+        }
+    }
+
+    #if DEBUG || targetEnvironment(simulator)
+    private func applyLaunchOptions(_ launch: LaunchOptions) {
+        if let f = launch.front {
+            store.isFront = store.setup.beside ? false : f
+        }
+        if let m = launch.mode {
+            store.mode = m
         }
         if store.mode == .take && store.setup.what == .scan && launch.front == nil {
             store.isFront = false
@@ -8706,6 +9149,7 @@ final class LiveWitnessBackend: WitnessBackend {
             suppressApplySetup = false
         }
     }
+    #endif
 
     // MARK: - Background Task Guard
 
