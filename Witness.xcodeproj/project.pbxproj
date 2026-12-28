@@ -122,7 +122,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		003C9498EA506F48F2E4ECF9 /* Witness.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Witness.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		003C9498EA506F48F2E4ECF9 /* Witness.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Witness.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		04E7C34662F51E45A1CC58D3 /* HDRExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HDRExporter.swift; sourceTree = "<group>"; };
 		05622EF94376F4E8A63FBA59 /* ClockSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClockSync.swift; sourceTree = "<group>"; };
 		098F776A4AE8CFF583EAD2B3 /* SettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSheetView.swift; sourceTree = "<group>"; };
@@ -131,7 +131,7 @@
 		0E7F44B24D67E6093141226E /* WitnessTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = WitnessTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		11D66828F6BABE6F246E876E /* FaceScanEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceScanEngine.swift; sourceTree = "<group>"; };
 		1F013092DE73F29EA93DC6F8 /* EXRExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EXRExporter.swift; sourceTree = "<group>"; };
-		20C4C85ACC866606DB86391C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		20C4C85ACC866606DB86391C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		2321568E2E254C49B3942099 /* ToolsMenuSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsMenuSheet.swift; sourceTree = "<group>"; };
 		245FF0632197D30B7302744D /* MovieWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieWriter.swift; sourceTree = "<group>"; };
 		2B5D1A201E4E31254951305B /* PrompterOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrompterOverlay.swift; sourceTree = "<group>"; };
@@ -584,7 +584,6 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					8926EE529F16A78EF6D2B226 = {
-						DevelopmentTeam = 5NZ4Q7NXJ4;
 						ProvisioningStyle = Automatic;
 					};
 					89D6D0C06414FF70DF7E7EC1 = {
@@ -756,6 +755,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = 5NZ4Q7NXJ4;
 				ENABLE_TESTABILITY = NO;
 				INFOPLIST_FILE = Witness/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -945,6 +945,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = 5NZ4Q7NXJ4;
 				ENABLE_TESTABILITY = YES;
 				INFOPLIST_FILE = Witness/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
