@@ -1,0 +1,524 @@
+import Foundation
+import os
+
+/// Tracks when an ARKit-backed session (`ARSession`, `ObjectCaptureSession`, `RoomCaptureSession`)
+/// was last paused or cancelled. `ARSession.pause()` tears down its internal `AVCaptureSession`
+/// asynchronously with no completion callback; opening a new camera owner immediately (< 5 ms)
+/// causes 10–32 s `mediaserverd` stalls on iPhone 18 Pro. Recording the pause timestamp lets
+/// non-camera transitions (`-> Idle`, `-> Audio`) proceed in 0 ms while camera handoffs wait only
+/// the remaining settle window (cancellable on supersession).
+enum ARKitHandoffGate {
+    private static let lastPausedHost = OSAllocatedUnfairLock<Double>(initialState: 0)
+    static let defaultSettleSeconds: Double = 0.15
+
+    static func markPaused() {
+        #if !targetEnvironment(simulator)
+        lastPausedHost.withLock { $0 = ClockSync.hostTimeNow() }
+        #endif
+    }
+
+    static func waitIfNeeded(settleSeconds: Double = defaultSettleSeconds) async throws {
+        #if !targetEnvironment(simulator)
+        let pausedAt = lastPausedHost.withLock { $0 }
+        guard pausedAt > 0 else { return }
+        let elapsed = ClockSync.hostTimeNow() - pausedAt
+        let remaining = settleSeconds - elapsed
+        guard remaining > 0.002, remaining <= settleSeconds + 0.05 else { return }
+        let ns = UInt64(remaining * 1_000_000_000)
+        AppLogger.debug("session", "ARKit handoff settle \(Int((remaining * 1000).rounded())) ms")
+        try await Task.sleep(nanoseconds: ns)
+        #else
+        _ = settleSeconds
+        #endif
+    }
+}
+
+/// Serialized async state machine enforcing strict `SessionOwner` exclusivity.
+/// Coalesces rapid transition requests to the latest target using a monotonic generation counter,
+/// cancels superseded in-flight starts, and always awaits full teardown of the active owner before
+/// starting the next (never spawning a second conflicting `AVCaptureSession`).
+actor SessionCoordinator {
+    struct Request: Sendable {
+        let generation: UInt64
+        let target: SessionOwner
+        let forceRestart: Bool
+        let keepExistingIfARWorld: Bool
+        let allowInPlaceReconfigure: Bool
+        let start: @Sendable () async throws -> (@Sendable () async -> Void)
+        let onComplete: (@Sendable (Result<SessionOwner, Error>) -> Void)?
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<SessionOwner, Never>
+    }
+
+    private(set) var currentOwner: SessionOwner = .none
+    private(set) var generation: UInt64 = 0
+    private var settledGeneration: UInt64 = 0
+    private var inFlightTarget: SessionOwner?
+    private var inFlightStartTask: Task<(@Sendable () async -> Void), Error>?
+    private var activeNeedsRestart = false
+    private var activeTeardown: (@Sendable () async -> Void)?
+    private var activeOwnerLabel: String = SessionOwner.none.label
+    private var pending: Request?
+    private var isDraining = false
+    private var didEmitCurrentOwner = true
+    private var lastSettleError: String?
+    private var stageToken: UInt64 = 0
+    private var activeStage: (label: String, isTeardown: Bool, stalled: Bool)?
+    private let slowWarningSeconds: Double
+    private let watchdogTimeoutSeconds: Double
+    private var waiters: [UInt64: [Waiter]] = [:]
+    private var onStateChange: (@Sendable (SessionOwner, Bool, String?) -> Void)?
+
+    init(
+        slowWarningSeconds: Double = 2.5,
+        watchdogTimeoutSeconds: Double = 7.0,
+        onStateChange: (@Sendable (SessionOwner, Bool, String?) -> Void)? = nil
+    ) {
+        self.slowWarningSeconds = max(0.1, slowWarningSeconds)
+        self.watchdogTimeoutSeconds = max(self.slowWarningSeconds + 0.1, watchdogTimeoutSeconds)
+        self.onStateChange = onStateChange
+    }
+
+    func setStateChangeHandler(_ handler: (@Sendable (SessionOwner, Bool, String?) -> Void)?) {
+        self.onStateChange = handler
+        if let handler, !didEmitCurrentOwner, !isDraining {
+            didEmitCurrentOwner = true
+            if case .none = currentOwner {
+                handler(.none, false, lastSettleError)
+            } else {
+                handler(currentOwner, true, lastSettleError)
+            }
+        }
+    }
+
+    /// Cancels any currently running `start` task (e.g. on user-initiated Retry).
+    func cancelInFlightStart() {
+        inFlightStartTask?.cancel()
+    }
+
+    /// Returns the currently stalled stage if the watchdog has fired and it has not yet finished.
+    func currentStalledStage() -> (stage: String, isTeardown: Bool)? {
+        guard let activeStage, activeStage.stalled else { return nil }
+        return (activeStage.label, activeStage.isTeardown)
+    }
+
+    private func emitState(_ owner: SessionOwner, ready: Bool, error: String?) {
+        lastSettleError = error
+        if let onStateChange {
+            didEmitCurrentOwner = true
+            onStateChange(owner, ready, error)
+        } else {
+            didEmitCurrentOwner = false
+        }
+    }
+
+    private func submit(
+        to target: SessionOwner,
+        forceRestart: Bool,
+        keepExistingIfARWorld: Bool,
+        allowInPlaceReconfigure: Bool,
+        start: @escaping @Sendable () async throws -> (@Sendable () async -> Void),
+        onComplete: (@Sendable (Result<SessionOwner, Error>) -> Void)?
+    ) -> UInt64 {
+        generation &+= 1
+        let gen = generation
+        // Preserve a restart requirement against the active/in-flight owner across intermediate
+        // coalesced targets (e.g. A(force) -> B -> A must still restart A).
+        if forceRestart {
+            if target == currentOwner || target == inFlightTarget || target == .none {
+                activeNeedsRestart = true
+            } else if case .arWorld = target {
+                if case .arWorld = currentOwner { activeNeedsRestart = true }
+                if case .arWorld = inFlightTarget { activeNeedsRestart = true }
+            } else if case .avPhoto = target {
+                if case .avPhoto = currentOwner { activeNeedsRestart = true }
+                if case .avPhoto = inFlightTarget { activeNeedsRestart = true }
+            }
+        }
+        let matchesActive = (target == currentOwner || target == inFlightTarget)
+        let effectiveForce = forceRestart
+            || (pending?.target == target && pending?.forceRestart == true)
+            || (activeNeedsRestart && matchesActive)
+        let canKeep = !effectiveForce && !activeNeedsRestart
+        pending = Request(
+            generation: gen,
+            target: target,
+            forceRestart: effectiveForce,
+            keepExistingIfARWorld: keepExistingIfARWorld && canKeep,
+            allowInPlaceReconfigure: allowInPlaceReconfigure && canKeep,
+            start: start,
+            onComplete: onComplete
+        )
+        // Cancel a superseded in-flight start immediately so engines can abort before startRunning()
+        // or between fallback candidates. drainLoop still awaits completion for strict exclusivity.
+        if let runningStart = inFlightStartTask, (target != inFlightTarget || effectiveForce) {
+            runningStart.cancel()
+        }
+        if !isDraining {
+            isDraining = true
+            // Retain self until drainLoop finishes so queued continuations can never be leaked.
+            Task {
+                await self.drainLoop()
+            }
+        }
+        return gen
+    }
+
+    /// Requests a transition to `target`. If another transition is in flight, replaces any queued
+    /// intermediate target so only the latest request executes. Returns the settled `SessionOwner`
+    /// once this generation (or a superseding generation) completes.
+    @discardableResult
+    func transition(
+        to target: SessionOwner,
+        forceRestart: Bool = false,
+        keepExistingIfARWorld: Bool = false,
+        allowInPlaceReconfigure: Bool = false,
+        start: @escaping @Sendable () async throws -> (@Sendable () async -> Void) = { {} }
+    ) async -> SessionOwner {
+        let gen = submit(
+            to: target,
+            forceRestart: forceRestart,
+            keepExistingIfARWorld: keepExistingIfARWorld,
+            allowInPlaceReconfigure: allowInPlaceReconfigure,
+            start: start,
+            onComplete: nil
+        )
+        return await wait(for: gen)
+    }
+
+    /// Waits until `gen` (or a superseding generation) settles and returns the settled `SessionOwner`.
+    /// Resumes promptly with `currentOwner` if the calling task is cancelled.
+    func wait(for gen: UInt64) async -> SessionOwner {
+        if gen <= settledGeneration || (!isDraining && pending == nil) || Task.isCancelled {
+            return currentOwner
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if gen <= settledGeneration || (!isDraining && pending == nil) || Task.isCancelled {
+                    cont.resume(returning: currentOwner)
+                } else {
+                    waiters[gen, default: []].append(Waiter(id: waiterID, continuation: cont))
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID, gen: gen)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID, gen: UInt64) {
+        guard var list = waiters[gen], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let removed = list.remove(at: idx)
+        if list.isEmpty {
+            waiters.removeValue(forKey: gen)
+        } else {
+            waiters[gen] = list
+        }
+        removed.continuation.resume(returning: currentOwner)
+    }
+
+    /// Fire-and-forget transition enqueue; returns the assigned generation counter.
+    @discardableResult
+    func enqueue(
+        to target: SessionOwner,
+        forceRestart: Bool = false,
+        keepExistingIfARWorld: Bool = false,
+        allowInPlaceReconfigure: Bool = false,
+        start: @escaping @Sendable () async throws -> (@Sendable () async -> Void) = { {} },
+        onComplete: (@Sendable (Result<SessionOwner, Error>) -> Void)? = nil
+    ) -> UInt64 {
+        submit(
+            to: target,
+            forceRestart: forceRestart,
+            keepExistingIfARWorld: keepExistingIfARWorld,
+            allowInPlaceReconfigure: allowInPlaceReconfigure,
+            start: start,
+            onComplete: onComplete
+        )
+    }
+
+    /// Tears down whatever owner is currently active and settles on `.none`.
+    func stopAll() async {
+        _ = await transition(to: .none, forceRestart: true, start: { {} })
+    }
+
+    /// Tears down the active owner only if it is still `expected` and no newer transition is queued.
+    func stopIfOwned(by expected: SessionOwner) async {
+        guard currentOwner == expected, pending == nil else { return }
+        await stopAll()
+    }
+
+    /// Returns `true` if `gen` is still the latest requested generation.
+    func isCurrent(_ gen: UInt64) -> Bool {
+        gen == generation
+    }
+
+    private func beginWatchdog(
+        stage: String,
+        shortLabel: String,
+        isTeardown: Bool,
+        gen: UInt64
+    ) -> (token: UInt64, task: Task<Void, Never>) {
+        stageToken &+= 1
+        let tok = stageToken
+        activeStage = (label: stage, isTeardown: isTeardown, stalled: false)
+        let warnSec = slowWarningSeconds
+        let timeoutSec = watchdogTimeoutSeconds
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(warnSec * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.handleWatchdogSlow(token: tok, stage: stage, seconds: warnSec)
+            let rem = max(0.05, timeoutSec - warnSec)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(rem * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.handleWatchdogTimeout(
+                token: tok,
+                stage: stage,
+                shortLabel: shortLabel,
+                isTeardown: isTeardown,
+                gen: gen,
+                seconds: timeoutSec
+            )
+        }
+        return (tok, task)
+    }
+
+    private func endWatchdog(token: UInt64, task: Task<Void, Never>) {
+        task.cancel()
+        if stageToken == token {
+            activeStage = nil
+        }
+    }
+
+    private func handleWatchdogSlow(token: UInt64, stage: String, seconds: Double) {
+        guard stageToken == token, activeStage != nil else { return }
+        AppLogger.warn("session", "slow transition stage (\(String(format: "%.1f", seconds))s): \(stage)")
+        AppLogger.shared.flushAsync()
+    }
+
+    private func handleWatchdogTimeout(
+        token: UInt64,
+        stage: String,
+        shortLabel: String,
+        isTeardown: Bool,
+        gen: UInt64,
+        seconds: Double
+    ) {
+        guard stageToken == token, var cur = activeStage else { return }
+        cur.stalled = true
+        activeStage = cur
+        AppLogger.error("session", "WATCHDOG: stuck \(String(format: "%.1f", seconds))s in \(stage)")
+        AppLogger.shared.flushAsync()
+        if !isTeardown {
+            // Ask a stuck start to abort between steps/fallbacks; do NOT spawn a conflicting session.
+            inFlightStartTask?.cancel()
+        }
+        let message = isTeardown
+            ? "Camera is slow to release (\(shortLabel))."
+            : "Camera is taking too long to start (\(shortLabel))."
+        emitState(currentOwner, ready: false, error: message)
+        // Unblock awaiting callers (e.g. background stop or capture start) without claiming readiness.
+        resumeWaiters(upTo: gen, owner: currentOwner, advanceSettled: false)
+    }
+
+    private func runWatchedTeardown(
+        _ teardown: @Sendable () async -> Void,
+        label: String,
+        nextLabel: String,
+        gen: UInt64
+    ) async {
+        let stage = "teardown \(label) -> \(nextLabel) (gen \(gen))"
+        let t0 = ClockSync.hostTimeNow()
+        AppLogger.info("session", "teardown start \(label) -> \(nextLabel) (gen \(gen))")
+        AppLogger.shared.flushAsync()
+        let wd = beginWatchdog(stage: stage, shortLabel: label, isTeardown: true, gen: gen)
+        await teardown()
+        endWatchdog(token: wd.token, task: wd.task)
+        let ms = Int(((ClockSync.hostTimeNow() - t0) * 1000).rounded())
+        AppLogger.info("session", "teardown done \(label) in \(ms) ms (gen \(gen))")
+    }
+
+    private func drainLoop() async {
+        while let req = pending {
+            pending = nil
+
+            let mustRestart = req.forceRestart || (activeNeedsRestart && req.target == currentOwner)
+            let hasValidActive = (currentOwner == .none) || (activeTeardown != nil)
+
+            // Fast-path no-op when already on the exact same owner and no restart requested.
+            // Do not re-emit ready=true / error=nil when already emitted, because the active engine
+            // may be stopped or interrupted externally and re-emitting would wipe `sessionError`.
+            if !mustRestart, hasValidActive, req.target == currentOwner, req.generation == generation {
+                if !didEmitCurrentOwner {
+                    emitState(currentOwner, ready: currentOwner != .none, error: lastSettleError)
+                }
+                req.onComplete?(.success(currentOwner))
+                if pending == nil {
+                    resumeWaiters(upTo: req.generation, owner: currentOwner)
+                }
+                continue
+            }
+
+            // Allow serialized in-place reconfiguration for ARWorld (film <-> scan <-> survey)
+            // and AVPhoto (probe <-> cleanPlate <-> chart) without tearing down the underlying session.
+            let reconfigureInPlace: Bool = {
+                guard !mustRestart, !activeNeedsRestart, activeTeardown != nil else { return false }
+                if case .arWorld = currentOwner, case .arWorld = req.target {
+                    return req.keepExistingIfARWorld || req.allowInPlaceReconfigure
+                }
+                if case .avPhoto = currentOwner, case .avPhoto = req.target {
+                    return req.allowInPlaceReconfigure
+                }
+                return false
+            }()
+
+            var priorInPlaceTeardown: (@Sendable () async -> Void)?
+            var priorInPlaceLabel: String = activeOwnerLabel
+            if reconfigureInPlace {
+                if pending != nil || req.generation != generation {
+                    AppLogger.debug("session", "coalesced stale in-place target \(req.target.label) (gen \(req.generation))")
+                    continue
+                }
+                priorInPlaceTeardown = activeTeardown
+                priorInPlaceLabel = activeOwnerLabel
+                activeTeardown = nil
+                AppLogger.info("session", "reconfigure in-place \(currentOwner.label) -> \(req.target.label) (gen \(req.generation))")
+            } else if let teardown = activeTeardown {
+                // Always tear down the previous owner completely before starting any new owner.
+                activeTeardown = nil
+                activeNeedsRestart = false
+                let prevLabel = activeOwnerLabel
+                activeOwnerLabel = SessionOwner.none.label
+                currentOwner = .transitioning(to: req.target.label)
+                emitState(currentOwner, ready: false, error: nil)
+                await runWatchedTeardown(teardown, label: prevLabel, nextLabel: req.target.label, gen: req.generation)
+                currentOwner = .none
+            }
+
+            // If a newer request arrived during teardown, skip starting this stale target!
+            if pending != nil || req.generation != generation {
+                if let priorInPlaceTeardown {
+                    activeTeardown = priorInPlaceTeardown
+                    activeOwnerLabel = priorInPlaceLabel
+                }
+                AppLogger.debug("session", "coalesced stale target \(req.target.label) (gen \(req.generation))")
+                continue
+            }
+
+            if case .none = req.target {
+                activeNeedsRestart = false
+                currentOwner = .none
+                activeOwnerLabel = SessionOwner.none.label
+                emitState(.none, ready: false, error: nil)
+                req.onComplete?(.success(.none))
+                resumeWaiters(upTo: req.generation, owner: .none)
+                continue
+            }
+
+            activeNeedsRestart = false
+            inFlightTarget = req.target
+            currentOwner = .transitioning(to: req.target.label)
+            emitState(currentOwner, ready: false, error: nil)
+
+            let startT0 = ClockSync.hostTimeNow()
+            let startStage = "start \(req.target.label) (gen \(req.generation))"
+            AppLogger.info("session", "start enter \(req.target.label) (gen \(req.generation))")
+            let startClosure = req.start
+            let startTask = Task<(@Sendable () async -> Void), Error>(priority: .userInitiated) {
+                try await startClosure()
+            }
+            inFlightStartTask = startTask
+            let wd = beginWatchdog(stage: startStage, shortLabel: req.target.label, isTeardown: false, gen: req.generation)
+            do {
+                let teardown = try await startTask.value
+                endWatchdog(token: wd.token, task: wd.task)
+                inFlightStartTask = nil
+                inFlightTarget = nil
+                let ms = Int(((ClockSync.hostTimeNow() - startT0) * 1000).rounded())
+                // If superseded while starting, keep `currentOwner` as `.transitioning` (not `req.target`)
+                // so the next loop iteration tears down `activeTeardown` even for a same-target request.
+                activeTeardown = teardown
+                activeOwnerLabel = req.target.label
+                if pending != nil || req.generation != generation {
+                    AppLogger.info("session", "superseded during start of \(req.target.label) after \(ms) ms (gen \(req.generation))")
+                    if pending == nil, let stale = activeTeardown {
+                        activeTeardown = nil
+                        activeOwnerLabel = SessionOwner.none.label
+                        await runWatchedTeardown(stale, label: req.target.label, nextLabel: SessionOwner.none.label, gen: req.generation)
+                        currentOwner = .none
+                        emitState(.none, ready: false, error: nil)
+                    }
+                    continue
+                }
+                AppLogger.info("session", "start done \(req.target.label) in \(ms) ms (gen \(req.generation))")
+                currentOwner = req.target
+                emitState(req.target, ready: true, error: nil)
+                req.onComplete?(.success(req.target))
+                resumeWaiters(upTo: req.generation, owner: req.target)
+            } catch {
+                let wasStalled = activeStage?.stalled == true
+                endWatchdog(token: wd.token, task: wd.task)
+                inFlightStartTask = nil
+                inFlightTarget = nil
+                let ms = Int(((ClockSync.hostTimeNow() - startT0) * 1000).rounded())
+                if let priorInPlaceTeardown {
+                    await runWatchedTeardown(
+                        priorInPlaceTeardown,
+                        label: priorInPlaceLabel,
+                        nextLabel: pending?.target.label ?? SessionOwner.none.label,
+                        gen: req.generation
+                    )
+                }
+                activeTeardown = nil
+                activeOwnerLabel = SessionOwner.none.label
+                currentOwner = .none
+                let isCancel = (error is CancellationError) || (pending != nil || req.generation != generation)
+                let msg = (error is CancellationError && wasStalled)
+                    ? "Camera timed out starting \(req.target.label)."
+                    : error.localizedDescription
+                if isCancel && !wasStalled {
+                    AppLogger.debug("session", "start cancelled/superseded \(req.target.label) after \(ms) ms (gen \(req.generation)): \(msg)")
+                } else {
+                    AppLogger.error("session", "failed to start \(req.target.label) after \(ms) ms (gen \(req.generation)): \(msg)")
+                }
+                if pending == nil {
+                    let reportedError: String? = (error is CancellationError && !wasStalled) ? nil : msg
+                    emitState(.none, ready: false, error: reportedError)
+                    let surfaced: Error = (error is CancellationError && wasStalled)
+                        ? NSError(domain: "anomaly.witness.session", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+                        : error
+                    req.onComplete?(.failure(surfaced))
+                    resumeWaiters(upTo: req.generation, owner: .none)
+                }
+            }
+        }
+        isDraining = false
+        // Resume any straggler waiters safely in generation order.
+        resumeWaiters(upTo: generation, owner: currentOwner)
+    }
+
+    private func resumeWaiters(upTo gen: UInt64, owner: SessionOwner, advanceSettled: Bool = true) {
+        if advanceSettled, gen > settledGeneration { settledGeneration = gen }
+        let keys = waiters.keys.filter { $0 <= gen }.sorted()
+        for k in keys {
+            if let list = waiters.removeValue(forKey: k) {
+                for waiter in list {
+                    waiter.continuation.resume(returning: owner)
+                }
+            }
+        }
+    }
+}

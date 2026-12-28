@@ -1,0 +1,17 @@
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+*.witness
+build/
+build.log
+.DS_Store
+proofs/
+recordings/
+.env
+*.p8
+*.p12
+*.mobileprovision

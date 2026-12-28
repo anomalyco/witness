@@ -1,0 +1,136 @@
+name: Witness
+options:
+  bundleIdPrefix: anomaly
+  deploymentTarget: { iOS: "26.0" }
+  generateEmptyDirectories: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 5NZ4Q7NXJ4
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "6"
+    TARGETED_DEVICE_FAMILY: "1"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+targets:
+  Witness:
+    type: application
+    platform: iOS
+    sources:
+      - path: Witness
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.witness
+        SWIFT_OBJC_BRIDGING_HEADER: Witness/Soft.h
+        TARGETED_DEVICE_FAMILY: "1"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: "YES"
+        Release:
+          ENABLE_TESTABILITY: "NO"
+    info:
+      path: Witness/Info.plist
+      properties:
+        CFBundleDisplayName: Witness
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: To film your shot, scan rooms, objects, and faces in 3D, and capture lighting probes.
+        NSMicrophoneUsageDescription: To record multi-mic audio, room tone, and acoustic sync for your shot.
+        NSMotionUsageDescription: To log camera motion and barometric height while you film.
+        NSLocationWhenInUseUsageDescription: To put the sun where it really stood and record compass heading.
+        NSSpeechRecognitionUsageDescription: To follow your voice through your script on-device.
+        NSPhotoLibraryAddUsageDescription: To save exported videos and plates to Photos.
+        NSLocalNetworkUsageDescription: To offload recordings directly to your computer over local Wi-Fi.
+        NSBonjourServices:
+          - _witness._tcp
+          - _http._tcp
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CADisableMinimumFrameDurationOnPhone: true
+        UIUserInterfaceStyle: Dark
+        ITSAppUsesNonExemptEncryption: false
+        UIRequiredDeviceCapabilities:
+          - arm64
+          - arkit
+          - metal
+          - video-camera
+          - still-camera
+          - auto-focus-camera
+          - front-facing-camera
+          - microphone
+          - gyroscope
+          - accelerometer
+          - magnetometer
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: anomaly.witness.recording
+            UTTypeDescription: Witness recording
+            UTTypeConformsTo:
+              - com.apple.package
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - witness
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: dev.vogel.witness.recording
+            UTTypeDescription: Witness recording
+            UTTypeConformsTo:
+              - com.apple.package
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - witness
+          - UTTypeIdentifier: anomaly.witness.cube-lut
+            UTTypeDescription: 3D/1D Cube LUT
+            UTTypeConformsTo:
+              - public.plain-text
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - cube
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Witness recording
+            LSItemContentTypes:
+              - anomaly.witness.recording
+              - dev.vogel.witness.recording
+            LSHandlerRank: Owner
+            CFBundleTypeRole: Viewer
+          - CFBundleTypeName: Cube LUT
+            LSItemContentTypes:
+              - anomaly.witness.cube-lut
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+  WitnessTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: WitnessTests
+    dependencies:
+      - target: Witness
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.witness.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        ENABLE_TESTING_SEARCH_PATHS: "YES"
+        TARGETED_DEVICE_FAMILY: "1"
+schemes:
+  Witness:
+    build:
+      targets:
+        Witness: all
+        WitnessTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - WitnessTests
+    archive:
+      config: Release

@@ -1,0 +1,319 @@
+import Foundation
+import Observation
+import AVFoundation
+import SwiftUI
+import RealityKit
+import RoomPlan
+import UIKit
+
+/// Backend contract implemented by `LiveWitnessBackend` and invoked by `WitnessStore`.
+/// All methods are `@MainActor` entry points; heavy work must run off the main thread.
+@MainActor
+protocol WitnessBackend: AnyObject {
+    // Lifecycle & permissions
+    func start(launch: LaunchOptions)
+    func enterForeground()
+    func enterBackground()
+    func pauseForModal(allowPassiveCalibration: Bool)
+    func resumeFromModal()
+    func reconcileSessionIfIdle()
+    func retrySession()
+    func setInterfaceOrientation(_ orientation: UIInterfaceOrientation)
+    func requestCorePermissions() async
+    func requestOptionalPermission(_ kind: OptionalPermission) async
+    func refreshPermissions()
+
+    // Mode, camera & setup
+    func selectMode(_ mode: CaptureMode)
+    func selectScanSubmode(_ sub: ScanSubmode)
+    func selectHDRISubmode(_ sub: HDRISubmode)
+    func selectAudioSubmode(_ sub: AudioSubmode)
+    func setFrontCamera(_ front: Bool)
+    func selectBackLens(_ lensName: String)
+    func applySetup(_ setup: Setup, previous: Setup?)
+    func selectWay(_ wayID: String)
+    func tapToFocus(normalizedPoint: CGPoint, lock: Bool)
+    func setEVBias(_ ev: Double)
+    func toggleAEAFLock()
+    func toggleAWBLock()
+    func seedManualFromLiveReading()
+
+    // Primary capture actions
+    func triggerPrimaryAction()
+    func cancelPendingAction()
+    func skipCurrentStep()
+    func addVFXMarker(label: String)
+    func startPostTakeScan(for bundle: RecordingBundle)
+    func startAppendCapture(into bundle: RecordingBundle, mode: CaptureMode, submode: String?)
+
+    // Do It All guided workflow
+    func startDoItAll()
+    func advanceDoItAll(skip: Bool)
+    func finishDoItAll()
+    func setDoItAllSteps(_ steps: [DoItAllStep])
+
+    // Object Capture & RoomPlan & Face
+    func objectCaptureStartDetecting()
+    func objectCaptureResetDetection()
+    func objectCaptureStartCapturing()
+    func objectCaptureRequestShot()
+    func objectCaptureBeginNewPass(flipped: Bool)
+    func objectCaptureSetAuto(_ enabled: Bool)
+    func objectCaptureFinish(reconstructOnDevice: Bool)
+    func objectCaptureCancel()
+    func roomPlanStart()
+    func roomPlanFinish()
+    func roomPlanCancel()
+    func captureNeutralFace()
+
+    // HDRI / Clean Plate / Chart
+    func captureHDRISector()
+    func captureAREnvironmentProbe()
+    func finishHDRIStitch()
+    func resetHDRISession()
+    func captureCleanPlate()
+    func captureReferenceChart(label: String)
+
+    // Audio / Room Tone / Wild Track / IR
+    func refreshAudioRoute()
+    func setAudioDataSource(_ name: String)
+    func setAudioPolarPattern(_ polar: Setup.Sound.Polar)
+    func setInputGain(_ gain: Float)
+    func resetClipHold()
+    func showSystemMicModePicker()
+    func startRoomTone(seconds: Int, attachTo: RecordingBundle?)
+    func extendRoomTone(by seconds: Int)
+    func stopRoomTone(discard: Bool)
+    func startWildTrack(tag: String, note: String, attachTo: RecordingBundle?)
+    func stopWildTrack()
+    func startIRCapture(method: IRSnapshot.Method, attachTo: RecordingBundle?)
+    func cancelIRCapture()
+
+    // Supervisor tools
+    func triggerSlateClap(metadata: SlateMetadata) -> SlateEvent
+    func recordSlateFlashPresented(eventID: UUID, tHost: Double)
+    func recordTrackingMarkerTap(normalizedPoint: CGPoint, tHost: Double)
+    func setSurveyActive(_ active: Bool)
+    func addSurveyPoint(kind: SurveyPoint.Kind, label: String?)
+    func setSurveyFloorFromReticle()
+    func removeLastSurveyPoint()
+    func clearSurveyPoints()
+    func saveSurvey(attachTo: RecordingBundle?)
+    func setFlickerAnalysisActive(_ active: Bool)
+    func applyFlickerShutter(denominator: Int, mainsHz: Int?)
+    func runLensCalibration() async
+    func saveACamMetadata(_ meta: ACamMetadata, attachTo: RecordingBundle?)
+    func saveSlateMetadata(_ meta: SlateMetadata, attachTo: RecordingBundle?)
+
+    // Prompter & Practical Light (Ride)
+    func updatePrompterScript(_ script: String)
+    func prompterStep(delta: Int)
+    func prompterReset()
+    func logRideFrame(tHost: Double, travelM: Double, speedMps: Double, doors: Double, level: Double, headroom: Double)
+    func setPracticalLightActive(_ active: Bool, preset: String)
+
+    // LUT library
+    func refreshLUTs()
+    func importLUT(from url: URL) async throws -> LUTItem
+    func deleteLUT(_ item: LUTItem)
+    func selectLUT(filename: String?)
+
+    // Library, Inspector & Media
+    func refreshLibrary() async
+    func importExternalBundle(from url: URL) async -> RecordingBundle?
+    func deleteRecording(_ bundle: RecordingBundle) async
+    func deleteEmptyRecordings() async -> Int
+    func toggleFlag(_ bundle: RecordingBundle) async
+    func updateRecordingNotes(_ bundle: RecordingBundle, notes: String, slate: SlateMetadata?) async
+    func loadDetail(for bundle: RecordingBundle) async -> RecordingDetail?
+    func loadThumbnail(for bundle: RecordingBundle, maxSize: CGFloat) async -> UIImage?
+    func loadMesh(for detail: RecordingDetail) async -> MeshData
+    func loadDepthFrame(stream: DepthStreamRef, index: Int) async -> DepthFrameData?
+    func loadWaveform(track: AudioTrackRef, buckets: Int) async -> WaveformData?
+    func makePlaybackComposition(for video: VideoStreamRef, look: Setup.Screen.PreviewLook) async -> AVVideoComposition?
+    func verifyManifest(for bundle: RecordingBundle) async -> ManifestReport
+    func generateManifest(for bundle: RecordingBundle) async -> ManifestReport
+
+    // Export, Storage & Offload
+    func startExport(bundle: RecordingBundle, format: ExportFormat, options: ExportOptions)
+    func cancelExport()
+    func copyBundleToStorage(bundle: RecordingBundle, targetID: String)
+    func refreshStorageTargets()
+    func addExternalStorageFolder(_ url: URL) async throws
+    func removeExternalStorageFolder(id: String)
+    func selectStorageTarget(id: String)
+    func benchmarkStorageTarget(id: String) async -> Double?
+    func setOffloadServer(enabled: Bool, requirePIN: Bool)
+    #if DEBUG || targetEnvironment(simulator)
+    func seedDemoBundlesIfNeeded(force: Bool) async
+    #endif
+}
+
+enum OptionalPermission: String, Sendable {
+    case location, motion, speech, photos, externalStorage
+}
+
+/// Observable state shared by the capture engine and the UI.
+/// High-frequency video frames & audio/IMU samples bypass SwiftUI via `frameHub` and `meterHub`.
+@MainActor
+@Observable
+final class WitnessStore {
+    @ObservationIgnored var backend: (any WitnessBackend)?
+    @ObservationIgnored let frameHub = LiveFrameHub()
+    @ObservationIgnored let meterHub = MeterHub()
+
+    // Core configuration & hardware
+    var ways = Ways()
+    /// On real hardware, starts as `Gear.empty` until `GearDiscovery` finishes so sessions
+    /// never open against fake simulator capabilities.
+    var gear: Gear = {
+        #if targetEnvironment(simulator)
+        return .simulatorProfile
+        #else
+        return .empty
+        #endif
+    }() {
+        didSet {
+            if !gear.isEmpty || gear.isSimulated {
+                didDiscoverGear = true
+            }
+        }
+    }
+    /// `true` once initial `GearDiscovery` has populated `gear` (always `true` in Simulator).
+    var didDiscoverGear: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }()
+    var isSimulated: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }()
+    var permissions = PermissionsSnapshot()
+    var interfaceOrientation: UIInterfaceOrientation = .portrait
+    var shouldLockOrientation: Bool {
+        if case .between = phase, isFront && !setup.beside { return false }
+        return phase.isActivelyRecording || phase == .saving(label: "Saving") || phase.isWaiting
+    }
+
+    // Active mode & session
+    var mode: CaptureMode = .take
+    var scanSubmode: ScanSubmode = .lidar
+    var hdriSubmode: HDRISubmode = .probe
+    var audioSubmode: AudioSubmode = .roomTone
+    var isFront: Bool = false
+    var sessionOwner: SessionOwner = .none
+    var isSessionReady: Bool = false
+    var sessionError: String?
+    var phase: CapturePhase = .idle
+    var elapsedSeconds: Double = 0
+    var activeBundleName: String?
+    var appendTarget: RecordingBundle?
+    var doItAll = DoItAllState()
+    var liveMarkers: [VFXMarker] = []
+    var cameraControlFullscreen: Bool = false
+
+    // Live readings & telemetry (updated ~2–10 Hz by the capture engine)
+    var reading = CameraReading()
+    var telemetry = TelemetrySnapshot()
+    var audioRoute = AudioRouteInfo()
+    var audioSummary = AudioMeterSnapshot()
+    var sun: SunPositionInfo?
+    var coachHint: CoachHint?
+    var postTakeBanner: PostTakeBanner?
+    var focusPoint: CGPoint?
+    var focusLocked: Bool = false
+    var hasSecondaryFeed: Bool = false
+    var activePreviewAspect: CGFloat = 16.0 / 9.0
+    var statusToast: String?
+
+    // Mode-specific snapshots
+    var scanProgress = ScanProgress()
+    var objectCapture = ObjectCaptureSnapshot()
+    var roomPlan = RoomPlanSnapshot()
+    var hdriProgress = HDRIProgress()
+    var roomTone = RoomToneSnapshot()
+    var irSnapshot = IRSnapshot()
+    var isRecordingWildTrack: Bool = false
+    var wildTrackElapsed: Double = 0
+    var wildTrackTag: String = "Dialogue"
+    var recentWildTracks: [WildTrackInfo] = []
+    var survey = SurveySnapshot()
+    var flicker = FlickerReading()
+    var calibrations: [LensCalibrationSummary] = []
+    var isCalibrating: Bool = false
+    var calibrationNote: String?
+
+    // Supervisor metadata & tools
+    var slate = SlateMetadata()
+    var lastSlateEvent: SlateEvent?
+    var acam = ACamMetadata()
+    var trackingMarkers = TrackingMarkerConfig()
+    var prompter = PrompterState()
+    var isRideActive: Bool = false
+    var rideDoorsOpen: Bool = false
+    var luts: [LUTItem] = []
+
+    // Native framework preview hosts (populated by the capture engine on real hardware when active)
+    var objectCaptureSession: ObjectCaptureSession?
+    var roomCaptureView: RoomCaptureView?
+    var arPreviewView: UIView?
+
+    // Library, storage, export, offload, recovery
+    var recordings: [RecordingBundle] = []
+    var isLoadingLibrary: Bool = false
+    var latestThumbnail: UIImage?
+    var autoSaveProgress: Double? // observable (fixes v1 Saver bug!)
+    var exportProgress: ExportProgress?
+    var storageTargets: [StorageTarget] = []
+    var offload = OffloadStatus()
+    var recoveries: [RecoveryReport] = []
+    var manifestProgress: [String: ManifestReport] = [:]
+
+    // Launch options
+    var launch = LaunchOptions.current()
+
+    var setup: Setup {
+        get { ways.setup }
+        set {
+            let old = ways.setup
+            guard old != newValue else { return }
+            ways.setup = newValue
+            backend?.applySetup(newValue, previous: old)
+        }
+    }
+
+    var activeCamera: Setup.Camera {
+        setup[keyPath: setup.lead(front: isFront)]
+    }
+
+    var currentClash: Gear.Clash? {
+        guard didDiscoverGear, mode == .take || mode == .dual || mode == .doItAll else { return nil }
+        return gear.clash(setup, front: isFront)
+    }
+
+    var activeStorageTarget: StorageTarget? {
+        storageTargets.first { $0.id == setup.files.storageTargetID } ?? storageTargets.first
+    }
+
+    var lastRecording: RecordingBundle? { recordings.first }
+
+    func updateSetup(_ mutate: (inout Setup) -> Void) {
+        var copy = setup
+        mutate(&copy)
+        setup = copy
+    }
+
+    func showToast(_ message: String) {
+        statusToast = message
+    }
+
+    func hostTimeNow() -> Double {
+        CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    }
+}
