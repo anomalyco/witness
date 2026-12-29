@@ -4,7 +4,7 @@ VFX and CGI capture camera, built for iPhone Pro with LiDAR.
 
 Witness films a take and saves the data a CG shot needs with it: lens values for every frame, depth, the camera's path, lighting and sound. Each recording is one open `.witness` folder.
 
-Public TestFlight beta coming soon · [Privacy Policy](PRIVACY.md) · [Support](https://github.com/anomalyco/witness/issues)
+[Join the TestFlight beta](https://testflight.apple.com/join/9UccZ4G3) · [Privacy Policy](PRIVACY.md) · [Support](https://github.com/anomalyco/witness/issues)
 
 ## Features
 
