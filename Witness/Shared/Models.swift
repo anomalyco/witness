@@ -987,7 +987,7 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .witnessBundle: "Opens in Witness on another iPhone"
         case .photosRec709: "Standard color, ready to share"
-        case .photosAgX: "Gentler contrast for bright scenes"
+        case .photosAgX: "Lower contrast for bright scenes"
         case .photosHDR: "Keeps the full HDR picture"
         case .vfxPackZip: "MP4, camera & room .usda, .jsx, .py, JSON"
         case .meshUSDZ: "Opens on iPhone, iPad and Mac"

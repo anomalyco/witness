@@ -1651,7 +1651,7 @@ struct InspectorTechnicalView: View {
             parts.append(String(format: "longest gap %.1f ms", stat.maxDtMs))
         }
         if stat.droppedFrames > 0 { parts.append("\(stat.droppedFrames) missed") }
-        if stat.thermalShed > 0 { parts.append("\(stat.thermalShed) skipped to stay cool") }
+        if stat.thermalShed > 0 { parts.append("\(stat.thermalShed) skipped due to heat") }
         return parts.joined(separator: " · ")
     }
 

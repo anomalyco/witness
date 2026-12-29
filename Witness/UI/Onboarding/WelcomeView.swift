@@ -129,7 +129,7 @@ struct WelcomeView: View {
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, 8)
 
-            Text("Film a shot and capture the space around it.")
+            Text("A camera and 3D scanner for VFX.")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

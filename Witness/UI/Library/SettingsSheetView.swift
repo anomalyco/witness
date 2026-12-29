@@ -125,7 +125,7 @@ struct SettingsSheetView: View {
     private func shortDetail(_ mode: AppSetupMode) -> String {
         switch mode {
         case .companion: "Mounted on your main camera"
-        case .solo: "Camera tracking and depth built in"
+        case .solo: "Camera tracking and depth"
         case .scan: "3D models and floor plans"
         }
     }

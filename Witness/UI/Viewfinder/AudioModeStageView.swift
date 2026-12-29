@@ -546,11 +546,11 @@ struct AudioModeStageView: View {
     private func echoStatus(_ echo: IRSnapshot) -> (text: String, color: Color?) {
         let note = echo.qualityNote.trimmingCharacters(in: .whitespacesAndNewlines)
         switch echo.phase {
-        case .idle: return ("How long sound rings in this room", nil)
+        case .idle: return ("How long sound echoes in this room", nil)
         case .armed: return (echo.method == .clap ? "Clap once, sharply" : "Starting the sweep", nil)
         case .capturing: return ("Listening", nil)
         case .analyzing: return ("Measuring", nil)
-        case .done: return (note.isEmpty ? "for the echo to fade" : note, nil)
+        case .done: return (note.isEmpty ? "Echo time (RT60)" : note, nil)
         case .failed: return (note.isEmpty ? "Couldn’t measure the echo." : note, WT.tally)
         }
     }

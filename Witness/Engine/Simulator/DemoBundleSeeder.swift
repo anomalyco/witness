@@ -750,7 +750,7 @@ actor DemoBundleSeeder {
             id: "why-fake-backgrounds-look-fake", title: "Why Fake Backgrounds Look Fake",
             body: """
             ## Hook
-            Look at the gap under this door. That little strip of black is giving away the entire shot.
+            Look at the gap under this door. That strip is pure black, and nothing else in the shot is.
             [Cut to raw plate]
 
             ## Black Levels
@@ -762,7 +762,7 @@ actor DemoBundleSeeder {
 
             ## Wrap
             [Split screen: before and after]
-            Watch the door again. The door hasn’t moved an inch. But now I believe he could turn around and open it.
+            The blacks match now, and the light on his shoulder comes from the window.
             """,
             notes: "Hold up the grey and chrome ball during the lighting beat.",
             camera: .front, wpm: 145, createdAt: created, updatedAt: now.addingTimeInterval(-600)
@@ -795,7 +795,7 @@ actor DemoBundleSeeder {
             The track is solid. But the phone reads the top of the frame before the bottom, so the doorframe leans as I pan.
 
             ## Fix
-            I’ll skew the sign until its edge follows the doorframe. Now scrub back through the shake. It sticks.
+            I’ll skew the sign until its edge follows the doorframe. Then I’ll scrub back through the shake to check that it stays on the wall.
             """,
             notes: "Start with the phone on the desk, then pick it up.",
             camera: .front, wpm: 135, createdAt: created, updatedAt: now.addingTimeInterval(-86_400)
@@ -1173,7 +1173,7 @@ actor DemoBundleSeeder {
             "phone": "iPhone 18 Pro", "system": "27.2", "heat": 0,
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
-            "flagged": true, "notes": "Best take. The room scan, light map, clean plate and room sound are all here.",
+            "flagged": true, "notes": "Best take. Has room scan, light map, clean plate and room tone.",
             "has_hdri": true, "has_room_tone": true, "has_ir": true, "has_clean_plate": true,
             "has_survey": true, "has_object_scan": false, "has_room_plan": true, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],

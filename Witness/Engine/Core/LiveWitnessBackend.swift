@@ -4623,7 +4623,7 @@ final class LiveWitnessBackend: WitnessBackend {
             let eff = effectiveSetup()
             let keepSpace = shouldUseARFilm(setup: eff)
             if !keepSpace { bundle?.arSessionResetSinceScan = true }
-            store.phase = .between(prompt: eff.beside ? "Press to roll witness take" : "Frame your shot and press to film")
+            store.phase = .between(prompt: eff.beside ? "Press to record" : "Frame your shot and press to film")
             pendingAutoStartOnStill = !eff.beside && effectiveIsFront(for: eff)
             reconcileSession(forceRestart: !keepSpace, keepARSpace: keepSpace)
             return

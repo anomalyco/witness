@@ -555,7 +555,7 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No Scripts", systemImage: "text.alignleft")
         } description: {
-            Text("Saved scripts group every take you record for them.")
+            Text("Takes you record with a script are grouped under it.")
         } actions: {
             Button("Open Scripts") { router.openScripts() }
                 .witnessProminent()

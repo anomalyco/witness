@@ -453,7 +453,7 @@ struct SetReport: Sendable {
 
         let footerY = area.maxY - 12
         line(footerY - 4, area.minX, area.width)
-        text("Recorded on device · Complete metadata in set_report.json", CGRect(x: area.minX, y: footerY, width: area.width - 80, height: 11), style(7.5, .regular, Ink.quiet))
+        text("Full metadata in set_report.json", CGRect(x: area.minX, y: footerY, width: area.width - 80, height: 11), style(7.5, .regular, Ink.quiet))
         text("Witness", CGRect(x: area.maxX - 80, y: footerY, width: 80, height: 11), style(7.5, .medium, Ink.quiet, align: .right))
     }
 

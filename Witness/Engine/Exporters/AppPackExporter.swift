@@ -1663,7 +1663,7 @@ enum PackReadme {
                 "Click Run Script (the play button).",
             ]) + [
                 "",
-                "This sets the size, frame rate and frame range, then adds whatever this folder holds: camera, video behind the camera, 3D scan, light map, sound and timeline markers.",
+                "This sets the size, frame rate and frame range, then imports any of these that are in the folder: camera, video behind the camera, 3D scan, light map, sound and timeline markers.",
                 files.contains("room.obj") ? "room.obj is a spare copy of the 3D scan for other apps." : nil,
                 scene.lightMap != nil && scene.sunIsUp ? "The sun lamp starts hidden, because the light map already lights the scene." : nil,
             ].compactMap { $0 })
@@ -1673,12 +1673,12 @@ enum PackReadme {
                 "Pick import_witness.jsx.",
             ]) + [
                 "",
-                "This makes a comp with whatever this folder holds: video, camera, survey points, sound and markers. One metre is 100 pixels.",
+                "This makes a comp with any of these that are in the folder: video, camera, survey points, sound and markers. One metre is 100 pixels.",
             ])
         case .premiereZip where files.contains("sequence.xml"):
             section("Open in Premiere Pro", steps([
                 "Choose File > Import and pick sequence.xml.",
-                "If Premiere asks where a file is, pick it in the media or audio folder. It finds the rest by itself.",
+                "If Premiere asks where a file is, pick it in the media or audio folder. Premiere then finds the other files.",
                 "Open the new sequence.",
             ]))
         case .resolveZip:
@@ -1726,7 +1726,7 @@ enum PackReadme {
             section("Lens distortion", hasMaps ? [
                 "Connect a map in lens/ to the stmap input of an STMap node and set its UV channels to rgb.",
                 "stmap_undistort.exr straightens the video. stmap_redistort.exr puts the lens distortion back.",
-            ] : scene.main == nil ? [] : ["No STMaps this time. lens/distortion.json says why."])
+            ] : scene.main == nil ? [] : ["This export has no STMaps. The reason is in lens/distortion.json."])
         default:
             break
         }
@@ -1763,7 +1763,7 @@ enum PackReadme {
             section("Sound", sound)
         }
 
-        section("Also here", [
+        section("Other files", [
             "set_report.pdf, .csv, .json - lens, light and slate details",
             hasPoses ? "camera_track.json - the camera frame by frame, for your own tools" : "camera_track.json - size, frame rate, markers and slate, for your own tools",
             files.contains("lens/distortion.json") ? "lens/distortion.json - lens calibration" : nil,

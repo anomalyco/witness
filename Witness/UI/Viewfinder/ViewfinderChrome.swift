@@ -68,7 +68,7 @@ extension ScanSubmode {
         switch self {
         case .room: "Walls, doors, and a floor plan"
         case .lidar: "Detailed 3D surface"
-        case .object: "One prop from every side"
+        case .object: "3D model of one object"
         case .face: "Expressions and head movement"
         }
     }
@@ -533,7 +533,7 @@ struct GuidedStepsView: View {
     }
 
     private var title: String {
-        guard state.active, let step = state.current else { return "\(state.steps.count) steps, one recording" }
+        guard state.active, let step = state.current else { return "\(state.steps.count) steps" }
         let name = switch step {
         case .scan: "Scan the room"
         case .hdri: "Capture the light"
@@ -900,7 +900,7 @@ struct ScanProgressCard: View {
             let size = Self.roomSize(areaM2: snap.floorAreaM2, heightM: snap.ceilingHeightM)
             return Content(title: "Point at walls, corners, and doors", detail: size)
         case .processing:
-            return Content(title: "Building your room", isWorking: true)
+            return Content(title: "Building the room model", isWorking: true)
         case .unsupported, .idle, .completed, .failed:
             return nil
         }
@@ -1291,7 +1291,7 @@ struct ShutterDockView: View {
         }
         if store.mode == .scan, store.scanSubmode == .room {
             if store.roomPlan.stage == .scanning { return .stop }
-            if store.roomPlan.stage == .processing { return .wait(label: "Building your room") }
+            if store.roomPlan.stage == .processing { return .wait(label: "Building the room model") }
         }
         return .record
     }
@@ -1432,7 +1432,7 @@ struct ShutterDockView: View {
                 WT.hapticLight()
                 store.backend?.captureNeutralFace()
             }
-            .accessibilityHint("Saves a relaxed face as the starting point")
+            .accessibilityHint("Saves your neutral face as the reference pose")
         } else if store.phase == .scanning, store.vfIsFilmMode, store.setup.what == .both {
             GlassTextButton(title: "Skip", id: "vf.skip") { store.backend?.skipCurrentStep() }
         } else if store.phase == .recording, store.setup.elevator.on {

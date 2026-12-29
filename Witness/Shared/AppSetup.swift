@@ -30,8 +30,8 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .companion: "Mount this iPhone on your main camera to record the room, movement and sound."
-        case .solo: "Film with camera tracking and depth built in."
-        case .scan: "Turn rooms and objects into 3D models and floor plans."
+        case .solo: "Film with camera tracking and depth."
+        case .scan: "Scan rooms and objects. Export 3D models and floor plans."
         }
     }
     var symbol: String {

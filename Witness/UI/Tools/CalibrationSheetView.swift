@@ -58,7 +58,7 @@ struct CalibrationSheetView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
                 } footer: {
-                    Text(note ?? "Reads how each lens bends the picture, so 3D elements line up with your footage.")
+                    Text(note ?? "Measures the distortion of each iPhone lens.")
                         .monospacedDigit()
                         .accessibilityIdentifier("cal.note")
                 }

@@ -659,7 +659,7 @@ private struct ProPageView: View {
         } header: {
             Text("Monitor")
         } footer: {
-            Text("Changes the screen, not your recording.")
+            Text("These only affect the preview.")
         }
     }
 
