@@ -405,7 +405,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     func close() async {
         let t0 = ClockSync.hostTimeNow()
         AppLogger.info("facescan", "close enter")
-        let (orphan, wasOpen): (ActiveRun?, Bool) = await withCheckedContinuation { cont in
+        let (orphan, wasOpen, wasStarting): (ActiveRun?, Bool, Bool) = await withCheckedContinuation { cont in
             queue.async { [self] in
                 let detached = run
                 run = nil
@@ -416,6 +416,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 latestTracked = nil
                 pendingNeutral = nil
                 lastFaceSeenHost = 0
+                let hadFirstFrame = loggedFirstFrame
                 loggedFirstFrame = false
                 let openBefore = stateLock.withLock { s -> Bool in
                     let prev = s.isOpen
@@ -425,19 +426,17 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.progress.seesFace = false
                     return prev
                 }
-                cont.resume(returning: (detached, openBefore || hadCfg))
+                cont.resume(returning: (detached, openBefore || hadCfg, openBefore && !hadFirstFrame))
             }
         }
         // Pause OFF `session.delegateQueue` (`queue`) to avoid self-deadlock on callback drain.
         let arSession = self.session
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if wasOpen { ARKitHandoffGate.beginPause(wasStarting: wasStarting) }
             pauseQueue.async {
                 arSession.pause()
                 cont.resume()
             }
-        }
-        if wasOpen {
-            ARKitHandoffGate.markPaused()
         }
         frameHub.clearAll()
         if let orphan {
