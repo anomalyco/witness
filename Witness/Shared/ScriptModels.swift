@@ -27,7 +27,7 @@ enum ScriptError: Error, LocalizedError, Equatable, Sendable {
         case .notFound:
             "Script not found."
         case .unsupportedFile:
-            "Choose a Markdown (.md), plain text (.txt), or JSON (.json) file."
+            "Choose a .md, .txt or .json file."
         case .ioFailed(let detail):
             detail
         }

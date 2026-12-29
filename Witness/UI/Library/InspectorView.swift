@@ -374,7 +374,7 @@ struct InspectorView: View {
         ZStack {
             InspectorPlayerLayerView(player: playback.player)
             if let error = playback.videoError {
-                ContentUnavailableView("This video can’t be played", systemImage: "film", description: Text(error))
+                ContentUnavailableView("This video can’t be played", systemImage: "film", description: error.isEmpty ? nil : Text(error))
             } else if !playback.isItemReady {
                 ProgressView()
             }
@@ -1655,7 +1655,7 @@ private final class InspectorPlaybackController {
             isPlaying = false
             pendingPlayAfterSeek = false
             deferredSeekTime = nil
-            videoError = errorMessage ?? "Unable to play video"
+            videoError = errorMessage ?? ""
         case .unknown:
             break
         @unknown default:

@@ -241,8 +241,6 @@ struct RootView: View {
                     router.activeSheet = nil
                 }
                 Button("Keep Recording", role: .cancel) {}
-            } message: {
-                Text("Closing the Audio sheet will stop the active audio capture.")
             }
         case .acam:
             ACamSheetView(store: store, attachTarget: store.appendTarget) {

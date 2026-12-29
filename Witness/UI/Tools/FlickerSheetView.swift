@@ -105,10 +105,10 @@ struct FlickerSheetView: View {
         let rate = detectedText.map { " at \($0)" } ?? ""
         switch severity {
         case .severe: return "Strong flicker\(rate). Use a safe shutter, or turn this light off."
-        case .moderate: return "Flicker\(rate). Use a safe shutter below."
-        case .low: return "Slight flicker\(rate). A safe shutter hides it."
+        case .moderate: return "Flicker\(rate)."
+        case .low: return "Slight flicker\(rate)."
         case .none:
-            return flicker.systemFlickerSignal ? "This light flickers. Use a safe shutter below." : "No flicker from this light."
+            return flicker.systemFlickerSignal ? "This light flickers." : "No flicker from this light."
         }
     }
 

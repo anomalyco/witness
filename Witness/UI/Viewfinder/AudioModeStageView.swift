@@ -373,7 +373,7 @@ struct AudioModeStageView: View {
             return (count > 0 ? noises : "Recorded, but the room is noisy", WT.warn)
         case .failed:
             let message = tone.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (message.isEmpty ? "Room tone didn’t record. Try again." : message, WT.tally)
+            return (message.isEmpty ? "Room tone didn’t record." : message, WT.tally)
         }
     }
 
@@ -399,7 +399,7 @@ struct AudioModeStageView: View {
         Section {
             hero(
                 Text(Formatters.duration(max(0, store.wildTrackElapsed))), id: "audio.wild.timer",
-                status: isRecording ? "Recording \(tag)" : "Sound on its own, without picture", statusID: "audio.wild.status"
+                status: isRecording ? "Recording \(tag)" : "Sound without picture", statusID: "audio.wild.status"
             )
             meterRow
         }
@@ -434,7 +434,7 @@ struct AudioModeStageView: View {
             .tint(.secondary)
             .disabled(isRecording)
             .accessibilityIdentifier("audio.wild.tag")
-            TextField("Note, like footsteps on concrete", text: wildNote)
+            TextField("Note", text: wildNote)
                 .submitLabel(.done)
                 .focused($isWildNoteFocused)
                 .onSubmit { isWildNoteFocused = false }
@@ -551,7 +551,7 @@ struct AudioModeStageView: View {
         case .capturing: return ("Listening", nil)
         case .analyzing: return ("Measuring", nil)
         case .done: return (note.isEmpty ? "for the echo to fade" : note, nil)
-        case .failed: return (note.isEmpty ? "That didn’t work. Try again." : note, WT.tally)
+        case .failed: return (note.isEmpty ? "Couldn’t measure the echo." : note, WT.tally)
         }
     }
 

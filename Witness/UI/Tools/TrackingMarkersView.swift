@@ -372,22 +372,10 @@ struct TrackingMarkersView: View {
                 scale: screenScale
             )
             : nil
-        let subtitle: String = {
-            if let checkerLayout {
-                return String(
-                    format: "%d×%d · %.1f mm/sq",
-                    checkerLayout.columns,
-                    checkerLayout.rows,
-                    checkerLayout.mmPerSquare
-                )
-            }
-            return "\(store.trackingMarkers.columns)×\(store.trackingMarkers.rows) · \(effectiveStyle.label)"
-        }()
 
         return VStack(spacing: 0) {
             WitnessSheetHeader(
                 title: "Tracking Markers",
-                subtitle: subtitle,
                 onClose: {
                     WT.hapticLight()
                     closeView()
@@ -649,7 +637,7 @@ struct TrackingMarkersView: View {
             .accessibilityHint("Hold top-left 1.2s or triple-tap to unlock")
             .accessibilityIdentifier("markers.lock")
 
-            Text("Hold the top left corner or tap three times to unlock")
+            Text("Hold top-left or triple-tap to unlock")
                 .font(.footnote)
                 .foregroundStyle(Color.white.opacity(0.82))
                 .lineLimit(1)

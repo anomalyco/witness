@@ -1304,7 +1304,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 // Do not spawn a conflicting AVCaptureSession while an OS teardown is still blocked;
                 // queue the desired target so it opens the instant teardown returns.
                 AppLogger.warn("session", "retrySession: teardown still blocked (\(stalled.stage)); queueing restart")
-                self.store.showToast("Waiting for camera hardware to release…")
+                self.store.showToast("Waiting for the camera…")
                 self.reconcileSession(forceRestart: true)
                 return
             }
@@ -3712,13 +3712,13 @@ final class LiveWitnessBackend: WitnessBackend {
             return false
         }
         if let overrideURL = targetURLOverride, !FileManager.default.fileExists(atPath: overrideURL.path) {
-            store.showToast("Target recording is no longer available")
+            store.showToast("That recording is no longer available")
             return false
         }
         if targetURLOverride == nil, activeBundle == nil, let append = store.appendTarget,
            !FileManager.default.fileExists(atPath: append.url.path) {
             cleanupStateForRemovedBundle(id: append.id, url: append.url)
-            store.showToast("Target recording is no longer available")
+            store.showToast("That recording is no longer available")
             return false
         }
         let resolved = storage.resolveActiveRoot(preferredID: store.setup.files.storageTargetID)
@@ -3742,7 +3742,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let rateBytes = Int64(max(estimatedMBpsOverride != nil ? 0.25 : 1.0, estMBps) * 1_000_000.0)
         let needed = Self.storageFloorBytes + Int64(Self.storageFloorSeconds) * rateBytes
         if cap.total > 0 && cap.free < needed {
-            store.showToast("Not enough free storage to record safely")
+            store.showToast("Not enough free storage to record")
             return false
         }
         return true
@@ -4662,7 +4662,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 throw NSError(
                     domain: "WitnessStorage",
                     code: 404,
-                    userInfo: [NSLocalizedDescriptionKey: "Target recording is no longer available."]
+                    userInfo: [NSLocalizedDescriptionKey: "That recording is no longer available."]
                 )
             }
             let infoURL = append.url.appending(path: "info.json")
@@ -4872,7 +4872,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 throw NSError(
                     domain: "WitnessStorage",
                     code: 404,
-                    userInfo: [NSLocalizedDescriptionKey: "Target recording is no longer available."]
+                    userInfo: [NSLocalizedDescriptionKey: "That recording is no longer available."]
                 )
             }
             beginSideCaptureJournal(at: t.url, isNew: false, modeName: modeName, part: part)
@@ -4888,7 +4888,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 throw NSError(
                     domain: "WitnessStorage",
                     code: 404,
-                    userInfo: [NSLocalizedDescriptionKey: "Target recording is no longer available."]
+                    userInfo: [NSLocalizedDescriptionKey: "That recording is no longer available."]
                 )
             }
             beginSideCaptureJournal(at: t.url, isNew: false, modeName: modeName, part: part)
@@ -5837,7 +5837,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 } else {
                     await self.cleanupEmptyHDRIBundleIfNeeded(bURL, isNew: target.isNew)
                     if !self.isBackgrounded && !Task.isCancelled {
-                        self.store.showToast("No AR probe ready yet — pan briefly and try again")
+                        self.store.showToast("Pan around briefly and try again")
                     }
                 }
                 self.resetHDRIPhaseIfOwned()
@@ -6175,7 +6175,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         guard store.permissions.microphone == .granted else {
             if !isBackgrounded {
-                store.showToast("Microphone access is required. Enable it in Settings.")
+                store.showToast("Allow microphone access in Settings")
             }
             return false
         }
@@ -6759,7 +6759,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #else
         if active && !isFlickerSupportedByCurrentOwner {
             store.flicker.isAnalyzing = false
-            store.flicker.note = "Switch to Take or Dual mode for live flicker detection."
+            store.flicker.note = "Switch to Capture to check for flicker."
             avCapture.setFlickerActive(false)
             arScan.setFlickerActive(false)
             flickerAnalyzer.setActive(false)
@@ -6846,7 +6846,7 @@ final class LiveWitnessBackend: WitnessBackend {
             if requireModalPaused {
                 if modalMatches() { await stopSessionAll() }
             } else {
-                store.calibrationNote = "Stop active capture before calibrating lenses."
+                store.calibrationNote = "Stop capture before calibrating lenses."
                 showBlockedTransitionToast(action: "calibrating lenses")
             }
             return
@@ -7955,7 +7955,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     func removeExternalStorageFolder(id: String) {
         if exportTargetID == id {
-            store.showToast("Wait for the active copy to finish before removing this folder")
+            store.showToast("Wait for the copy to finish before removing this drive")
             return
         }
         if let folderURL = store.storageTargets.first(where: { $0.id == id })?.url {
@@ -7976,7 +7976,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 || recoveringBundlePaths.contains(where: { Self.isPath($0, insideFolder: folderPath) })
                 || sideCaptureJournals.keys.contains(where: { Self.isPath($0, insideFolder: folderPath) })
             if hasActiveURL || hasActivePath {
-                store.showToast("Finish recording or exporting before removing this folder")
+                store.showToast("Finish recording or exporting before removing this drive")
                 return
             }
             if let append = store.appendTarget, Self.isPath(Self.normalizedPath(append.url), insideFolder: folderPath) {
@@ -8646,7 +8646,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 if self.store.flicker.isAnalyzing && !self.isFlickerSupportedByCurrentOwner {
                     if case .transitioning = owner {} else {
                         self.store.flicker.isAnalyzing = false
-                        self.store.flicker.note = "Switch to Take or Dual mode for live flicker detection."
+                        self.store.flicker.note = "Switch to Capture to check for flicker."
                         self.avCapture.setFlickerActive(false)
                         self.arScan.setFlickerActive(false)
                         self.flickerAnalyzer.setActive(false)

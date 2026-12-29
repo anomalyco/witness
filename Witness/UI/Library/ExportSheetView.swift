@@ -184,7 +184,7 @@ struct ExportSheetView: View {
                 .disabled(isRunning)
                 .accessibilityIdentifier("export.include_location")
         } footer: {
-            Text("Adds where this was filmed. Send to Mac and Copy to Drive always keep it.")
+            Text("Send to Mac and Copy to Drive always keep it.")
         }
     }
 

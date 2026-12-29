@@ -3898,7 +3898,7 @@ final class AudioToolsEngine: @unchecked Sendable {
             do {
                 if method == .sweep {
                     guard try self.prepareEngineForSweepOnQueue() else {
-                        let msg = "Disconnect headphones before running a sweep IR"
+                        let msg = "Disconnect headphones before the speaker sweep"
                         self.publishIR(IRSnapshot(phase: .failed, method: .sweep, qualityNote: msg))
                         self.onError?(msg)
                         return

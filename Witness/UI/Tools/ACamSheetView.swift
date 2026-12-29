@@ -216,7 +216,7 @@ private struct ACamNotesSection: View {
 
     var body: some View {
         Section("Notes") {
-            TextField("Lighting, rigging, anything to remember", text: $notes, axis: .vertical)
+            TextField("Lighting, rigging", text: $notes, axis: .vertical)
                 .lineLimit(3...6)
                 .focused(focusedField, equals: .notes)
                 .accessibilityLabel("Notes")
@@ -253,7 +253,7 @@ private struct ACamMountSection: View {
             }
         } footer: {
             if store.setup.beside {
-                Text("This iPhone films the room while your main camera films the shot.")
+                Text("This iPhone films the room.")
             }
         }
         .disabled(store.phase.isBusy)

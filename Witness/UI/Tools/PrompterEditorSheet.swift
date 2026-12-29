@@ -187,7 +187,7 @@ struct PrompterEditorSheet: View {
             .accessibilityLabel(canAsk ? "Allow Speech Recognition" : "Open Settings for Speech Recognition")
             .accessibilityIdentifier(canAsk ? "prompter.speech.allow" : "prompter.speech.settings")
         } label: {
-            Text("Following your voice needs Speech Recognition")
+            Text("Voice needs Speech Recognition")
         }
     }
 
@@ -198,9 +198,9 @@ struct PrompterEditorSheet: View {
         case .unknown, .installed:
             EmptyView()
         case .unavailable:
-            speechNote("Voice isn’t available on this iPhone, so the script scrolls on its own")
+            speechNote("Voice isn’t available on this iPhone · Using Auto")
         case .unsupported:
-            speechNote("Voice isn’t available in your language, so the script scrolls on its own")
+            speechNote("Voice isn’t available in your language · Using Auto")
         case .notInstalled:
             speechDownload("Voice needs a one-time download", button: "Download")
         case .failed(let message):

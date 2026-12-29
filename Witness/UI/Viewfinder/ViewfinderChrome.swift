@@ -67,7 +67,7 @@ extension ScanSubmode {
     var viewfinderLine: String {
         switch self {
         case .room: "Walls, doors, and a floor plan"
-        case .lidar: "Detailed 3D surface for VFX"
+        case .lidar: "Detailed 3D surface"
         case .object: "One prop from every side"
         case .face: "Expressions and head movement"
         }
@@ -495,10 +495,12 @@ struct GuidedStepsView: View {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text(line)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let line {
+                        Text(line)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
@@ -542,12 +544,12 @@ struct GuidedStepsView: View {
         return "\(state.currentIndex + 1) of \(state.steps.count) · \(name)"
     }
 
-    private var line: String {
+    private var line: String? {
         guard state.active, let step = state.current else { return "Press the shutter to begin." }
         return switch step {
         case .scan: "Turn slowly, then tilt up and down once."
         case .hdri: "Stand where your subject will be."
-        case .take: "Frame the shot and record."
+        case .take: nil
         case .cleanPlate: "Clear the frame and hold steady."
         case .roomTone: "Keep everyone quiet for a few seconds."
         }
@@ -874,7 +876,7 @@ struct ScanProgressCard: View {
         if store.telemetry.trackingState < 2 {
             title = "Move slowly"
         } else if p.coverageFraction >= 0.999 {
-            title = "All covered. Stop when you're ready"
+            title = "All covered"
         } else if !p.azimuthBins.allSatisfy({ $0 }) {
             title = "Turn slowly, all the way around"
         } else if !p.lookedUp {
@@ -1210,8 +1212,8 @@ struct CameraControl: View {
     private func detail(_ choice: CaptureCameraChoice) -> String? {
         switch choice {
         case .back: store.gear.tracks(store.setup, front: false) ? "3D tracking" : nil
-        case .both: "Front and back, no 3D tracking"
-        case .front: "Front camera only"
+        case .both: "No 3D tracking"
+        case .front: nil
         }
     }
 }

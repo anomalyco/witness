@@ -60,8 +60,6 @@ struct SettingsSheetView: View {
         .alert("Photos access is off", isPresented: $showPhotosDenied) {
             Button("Open Settings") { WT.openAppSettings() }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Allow Witness to add to Photos to save a copy of each take.")
         }
         .onAppear(perform: refresh)
         .onChange(of: scenePhase) { _, phase in
@@ -428,9 +426,7 @@ private struct AdvancedSettingsView: View {
             } header: {
                 Text("Send to Mac")
             } footer: {
-                Text(requirePIN
-                    ? "Asks for a 6-digit PIN before anyone can copy files."
-                    : "Anyone on the same Wi-Fi can copy your recordings.")
+                if !requirePIN { Text("Anyone on the same Wi-Fi can copy your recordings.") }
             }
 
             Section {
@@ -446,8 +442,6 @@ private struct AdvancedSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("settings.timecode_source")
-            } header: {
-                Text("Time")
             } footer: {
                 Text("Internet time comes from time.apple.com when you start recording.")
             }
@@ -459,18 +453,12 @@ private struct AdvancedSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("settings.light_map_size")
-            } header: {
-                Text("Light")
             }
 
             Section {
                 Toggle("Swap Front and Back Mics", isOn: store.preference(\.sound.foaFlipX))
                     .witnessSwitch()
                     .accessibilityIdentifier("settings.swap_mics")
-            } header: {
-                Text("Sound")
-            } footer: {
-                Text("Turn on if front and back sound are the wrong way round.")
             }
 
             if ARWorldTrackingConfiguration.supportsUserFaceTracking {
@@ -478,8 +466,6 @@ private struct AdvancedSettingsView: View {
                     Toggle("Capture My Expressions While Scanning", isOn: store.preference(\.scan.face))
                         .witnessSwitch()
                         .accessibilityIdentifier("settings.capture_expressions")
-                } header: {
-                    Text("Scan")
                 } footer: {
                     Text("The front camera saves your face movement in the recording while you make a Mesh scan.")
                 }
@@ -490,8 +476,6 @@ private struct AdvancedSettingsView: View {
                     ForEach(drives) { drive in
                         speedTestRow(drive)
                     }
-                } header: {
-                    Text("Drive")
                 }
             }
 

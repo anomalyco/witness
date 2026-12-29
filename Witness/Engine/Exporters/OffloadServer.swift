@@ -12,7 +12,7 @@ enum OffloadError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidPort(let p): "Invalid TCP port \(p)."
-        case .startFailed(let m): "Failed to start offload server: \(m)"
+        case .startFailed(let m): "Could not start: \(m)"
         case .cancelled: "Offload server startup was cancelled."
         }
     }
@@ -33,7 +33,7 @@ final class OffloadServer: @unchecked Sendable {
     private static let startupTimeoutSeconds: Double = 10.0
     private static let bonjourStartupTimeoutSeconds: Double = 60.0
     private static let dnsPolicyDeniedCode: Int32 = -65570 // kDNSServiceErr_PolicyDenied
-    private static let localNetworkDeniedMessage = "Local Network access is denied. Enable Local Network for Witness in Settings > Privacy & Security > Local Network."
+    private static let localNetworkDeniedMessage = "Turn on Witness in Settings > Privacy & Security > Local Network."
     private static let pinPeerBackoffThreshold = 3
     private static let pinGlobalBackoffThreshold = 10
     private static let pinLockoutThreshold = 30
@@ -2532,7 +2532,7 @@ final class OffloadServer: @unchecked Sendable {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Witness Offload — PIN</title>
+        <title>Witness Offload</title>
         <style>
         *{box-sizing:border-box}
         body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101214;color:#F2F2EF;font:15px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;padding:24px}
@@ -2563,7 +2563,7 @@ final class OffloadServer: @unchecked Sendable {
     private static func renderIndexPage(takes: [TakeSummary]) -> String {
         var rows = ""
         if takes.isEmpty {
-            rows = "<div class=\"empty\">No .witness recordings found.</div>"
+            rows = "<div class=\"empty\">No recordings yet.</div>"
         } else {
             for t in takes {
                 let encID = urlSegmentEncode(t.id)

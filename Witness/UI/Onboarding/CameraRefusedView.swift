@@ -40,7 +40,7 @@ struct CameraRefusedView: View {
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("refused.title")
 
-            Text("Turn it on in Settings to film and scan.")
+            Text("Witness needs it to film and scan.")
                 .font(.body)
                 .foregroundStyle(.secondary)
         }

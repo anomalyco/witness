@@ -2521,7 +2521,7 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
                     self.classMeshBuffer = built
                 }
                 if built == nil {
-                    self.reportMeshError("Mesh preview unavailable (too large for available memory or contains no valid triangles).")
+                    self.reportMeshError("Mesh preview unavailable")
                 } else {
                     self.reportMeshError(nil)
                 }

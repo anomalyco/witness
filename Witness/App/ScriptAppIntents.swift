@@ -92,7 +92,6 @@ struct AddScriptIntent: AppIntent {
 
 struct OpenScriptIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Script in Witness"
-    static let description = IntentDescription("Opens a saved script in Witness.")
     static let supportedModes: IntentModes = .foreground(.immediate)
 
     @Parameter(title: "Script") var script: ScriptEntity

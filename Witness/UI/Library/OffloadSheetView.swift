@@ -112,13 +112,6 @@ struct OffloadSheetView: View {
                 Text("Copy recordings to a computer on the same Wi-Fi.")
                     .foregroundStyle(Color.white.opacity(0.75))
 
-                if requirePIN {
-                    Text("A 6-digit PIN protects your files.")
-                        .font(.footnote)
-                        .foregroundStyle(Color.white.opacity(0.72))
-                        .padding(.top, 4)
-                }
-
                 if let error = status.errorMessage, !error.isEmpty {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)

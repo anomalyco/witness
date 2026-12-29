@@ -19,7 +19,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
             switch self {
             case .targetNotFound: "Storage destination was not found."
             case .targetDisconnected: "External drive is disconnected."
-            case .targetHasNoFolder: "Choose a folder on this drive using the folder picker first."
+            case .targetHasNoFolder: "Choose a folder on this drive first."
             case .notADirectory: "Selected item is not a folder."
             case .accessDenied: "Could not access the selected external folder."
             case .checksumMismatch(let f): "SHA-256 verification failed for \(f)."

@@ -8,7 +8,8 @@ struct ToolsMenuSheet: View {
     private struct Tool: Identifiable {
         let id: String
         let title: String
-        let detail: String
+        /// Only when the title doesn’t say what the tool does.
+        var detail = ""
         let symbol: String
         /// Only when it matters.
         var value: String? = nil
@@ -102,7 +103,7 @@ struct ToolsMenuSheet: View {
 
     private var slate: Tool {
         Tool(
-            id: "tools.slate", title: "Slate", detail: "Set the scene and take, then clap",
+            id: "tools.slate", title: "Slate",
             symbol: "movieclapper",
             value: "\(store.slate.scene)\(store.slate.shot), take \(store.slate.take)"
         ) { router.openCover(.slate) }
@@ -111,14 +112,14 @@ struct ToolsMenuSheet: View {
     private var acam: Tool {
         let body = store.acam.body.trimmingCharacters(in: .whitespacesAndNewlines)
         return Tool(
-            id: "tools.acam", title: "A-Cam Notes", detail: "Save your main camera’s lens and settings",
+            id: "tools.acam", title: "A-Cam Notes",
             symbol: "camera", value: body.isEmpty ? nil : body
         ) { router.openSheet(.acam) }
     }
 
     private var markers: Tool {
         Tool(
-            id: "tools.markers", title: "Tracking Markers", detail: "Show tracking marks on this screen",
+            id: "tools.markers", title: "Tracking Markers", detail: "Show on this screen",
             symbol: "plus.viewfinder"
         ) { router.openMarkers() }
     }
@@ -128,27 +129,27 @@ struct ToolsMenuSheet: View {
     private var guidedSet: Tool {
         Tool(
             id: "tools.guided", title: ToolCapture.guidedSet.title,
-            detail: "Scan, light, take, plate, and sound in one go", symbol: "list.bullet.clipboard"
+            detail: "Scan, light, take, plate, and sound", symbol: "list.bullet.clipboard"
         ) { begin(.guidedSet) }
     }
 
     private var audio: Tool {
         Tool(
-            id: "tools.audio", title: "Room Tone & Audio", detail: "Record the room or check your mics",
+            id: "tools.audio", title: "Room Tone & Audio",
             symbol: "waveform", value: store.audioRoute.isExternal ? store.audioRoute.inputName : nil
         ) { router.openSheet(.audio) }
     }
 
     private var cleanPlate: Tool {
         Tool(
-            id: "tools.clean_plate", title: ToolCapture.cleanPlate.title, detail: "Photograph the empty frame",
+            id: "tools.clean_plate", title: ToolCapture.cleanPlate.title,
             symbol: "photo"
         ) { begin(.cleanPlate) }
     }
 
     private var chart: Tool {
         Tool(
-            id: "tools.chart", title: ToolCapture.chart.title, detail: "Photograph a chart or ball",
+            id: "tools.chart", title: ToolCapture.chart.title, detail: "Includes chrome and grey balls",
             symbol: "swatchpalette"
         ) { begin(.chart) }
     }
@@ -157,7 +158,7 @@ struct ToolsMenuSheet: View {
         let count = store.scripts.filter { !$0.isArchived }.count
         let saved = count == 0 ? nil : count == 1 ? "1 script" : "\(count) scripts"
         return Tool(
-            id: "tools.scripts", title: "Scripts", detail: "Saved scripts and teleprompter",
+            id: "tools.scripts", title: "Scripts", detail: "Teleprompter",
             symbol: "text.alignleft", value: store.setup.script.on ? "On" : saved
         ) { router.openScripts() }
     }
@@ -180,7 +181,7 @@ struct ToolsMenuSheet: View {
         let hasLiDAR = store.gear.laser || store.isSimulated
         return Tool(
             id: "tools.ruler", title: "Ruler",
-            detail: hasLiDAR ? "Measure real distances" : "Measure real distances, less exact without LiDAR",
+            detail: hasLiDAR ? "" : "Less exact without LiDAR",
             symbol: "ruler", value: count == 0 ? nil : count == 1 ? "1 point" : "\(count) points"
         ) {
             router.activeSheet = nil
@@ -193,14 +194,14 @@ struct ToolsMenuSheet: View {
         let reading = store.flicker
         let flickers = reading.systemFlickerSignal || ["moderate", "severe"].contains(reading.severity)
         return Tool(
-            id: "tools.flicker", title: "Flicker Check", detail: "Find flickering lights before you film",
+            id: "tools.flicker", title: "Flicker Check",
             symbol: "lightbulb.led", value: flickers ? "Flicker found" : nil, isWarning: true
         ) { router.openSheet(.flicker) }
     }
 
     private var calibration: Tool {
         Tool(
-            id: "tools.calibration", title: "Lens Calibration", detail: "Measure this iPhone’s lenses",
+            id: "tools.calibration", title: "Lens Calibration",
             symbol: "camera.aperture", value: store.isCalibrating ? "Running" : nil
         ) { router.openSheet(.calibration) }
     }
@@ -210,14 +211,14 @@ struct ToolsMenuSheet: View {
     private var settings: Tool {
         let target = store.activeStorageTarget
         return Tool(
-            id: "tools.settings", title: "Settings", detail: "", symbol: "gearshape",
+            id: "tools.settings", title: "Settings", symbol: "gearshape",
             value: target.flatMap { $0.kind == .internalDisk ? nil : $0.name }
         ) { router.openSettings() }
     }
 
     private var feedback: Tool {
         Tool(
-            id: "tools.feedback", title: "Send Feedback", detail: "", symbol: "exclamationmark.bubble"
+            id: "tools.feedback", title: "Send Feedback", symbol: "exclamationmark.bubble"
         ) { router.openFeedback() }
     }
 

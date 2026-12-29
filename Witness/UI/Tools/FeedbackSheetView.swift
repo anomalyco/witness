@@ -102,8 +102,8 @@ struct FeedbackError: LocalizedError, Equatable, Sendable {
     let message: String
     var errorDescription: String? { message }
 
-    static let generic = FeedbackError(message: "Couldn’t send feedback. Try again in a moment.")
-    static let tooLong = FeedbackError(message: "Message is too long. Shorten it and try again.")
+    static let generic = FeedbackError(message: "Couldn’t send.")
+    static let tooLong = FeedbackError(message: "Message is too long.")
 }
 
 struct FeedbackClient: Sendable {
@@ -175,11 +175,11 @@ struct FeedbackClient: Sendable {
     private static func failure(for code: URLError.Code) -> FeedbackError {
         switch code {
         case .notConnectedToInternet, .dataNotAllowed:
-            FeedbackError(message: "You’re offline. Check your connection and try again.")
+            FeedbackError(message: "You’re offline.")
         case .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
-            FeedbackError(message: "Couldn’t reach the server. Check your connection and try again.")
+            FeedbackError(message: "Couldn’t reach the server.")
         case .timedOut:
-            FeedbackError(message: "Request timed out. Try again.")
+            FeedbackError(message: "Request timed out.")
         default:
             .generic
         }
@@ -188,11 +188,11 @@ struct FeedbackClient: Sendable {
     private static func failure(status: Int, serverText: String?) -> FeedbackError {
         switch status {
         case 400:
-            FeedbackError(message: readable(serverText) ?? "Couldn’t send that message. Check it and try again.")
+            FeedbackError(message: readable(serverText) ?? "Couldn’t send. Check your message.")
         case 413:
             .tooLong
         case 429:
-            FeedbackError(message: "Too many messages right now. Try again in a moment.")
+            FeedbackError(message: "Too many messages. Try again shortly.")
         default:
             .generic
         }
@@ -256,7 +256,7 @@ struct FeedbackSheetView: View {
                     form.transition(.opacity)
                 }
             }
-            .navigationTitle("Send Feedback")
+            .navigationTitle("Feedback")
             .navigationBarTitleDisplayMode(.inline)
             .containerBackground(.clear, for: .navigation)
             .toolbar { toolbarContent }
@@ -405,7 +405,7 @@ struct FeedbackSheetView: View {
     private var sentView: some View {
         ContentUnavailableView {
             Label {
-                Text("Thanks — sent")
+                Text("Sent")
                     .accessibilityIdentifier("feedback.sent")
             } icon: {
                 Image(systemName: "checkmark.circle.fill")
@@ -509,6 +509,6 @@ struct FeedbackSheetView: View {
             errorMessage = error
             phase = next
         }
-        AccessibilityNotification.Announcement(error ?? "Thanks — sent").post()
+        AccessibilityNotification.Announcement(error ?? "Sent").post()
     }
 }

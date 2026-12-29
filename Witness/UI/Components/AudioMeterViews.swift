@@ -1188,7 +1188,7 @@ struct SchroederDecayChart: View {
     private var emptyPrompt: String {
         switch snapshot.phase {
         case .armed:
-            snapshot.method == .clap ? "Armed — waiting for clap" : "Armed for sweep"
+            snapshot.method == .clap ? "Waiting for clap" : "Armed for sweep"
         case .capturing:
             "Capturing decay…"
         case .analyzing:

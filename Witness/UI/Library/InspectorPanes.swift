@@ -1094,10 +1094,12 @@ enum InspectorNames {
 
 /// Older recordings store engineering terms, so every problem is worded from its code instead.
 private enum PlainHealth {
-    static let good = "Good take. No problems found."
+    static let good = "No problems found"
+    /// The clean summary as stored in recordings.
+    private static let storedGood = "Good take. No problems found."
 
     static func summary(_ raw: String, grade: HealthGrade) -> String {
-        if grade == .clean || raw == "All streams intact" || raw == good { return good }
+        if grade == .clean || raw == "All streams intact" || raw == storedGood { return good }
         if raw.contains("dropped frame"), let count = firstNumber(in: raw) { return "Missed \(frames(count))" }
         return raw.isEmpty ? "This take has a problem." : raw
     }
@@ -1528,7 +1530,7 @@ struct InspectorInfoPane: View {
             } header: {
                 Text("Details")
             } footer: {
-                Text("Some details couldn’t be read. You can still browse or export the files.")
+                Text("Some details couldn’t be read.")
             }
         }
     }
@@ -1950,7 +1952,7 @@ struct InspectorTechnicalView: View {
         } header: {
             Text("File Check")
         } footer: {
-            Text("Makes sure no file has changed or gone missing, using SHA-256.")
+            Text("Uses SHA-256 checksums.")
         }
     }
 

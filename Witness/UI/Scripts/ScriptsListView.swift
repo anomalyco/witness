@@ -233,7 +233,7 @@ struct ScriptsListView: View {
         ContentUnavailableView {
             Label("No Scripts", systemImage: "text.alignleft")
         } description: {
-            Text("Write a script, paste one, or drop a Markdown file into Witness/Scripts in Files.")
+            Text("Drop Markdown files into Witness/Scripts in Files.")
         } actions: {
             Button("New Script") { presented = .newScript }
                 .witnessProminent()

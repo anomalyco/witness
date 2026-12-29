@@ -1781,7 +1781,7 @@ private struct SlateEditSheet: View {
         if let attachTargetName, !attachTargetName.isEmpty {
             return "Part of the slate’s QR code. Saves to \(attachTargetName)."
         }
-        return "Part of the slate’s QR code, and added to your next recording."
+        return "Part of the slate’s QR code."
     }
 
     var body: some View {

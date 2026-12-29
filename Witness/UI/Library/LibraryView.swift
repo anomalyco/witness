@@ -67,8 +67,6 @@ struct LibraryView: View {
             .alert("Delete Empty Recordings?", isPresented: $confirmsDeleteEmpty) {
                 Button("Delete", role: .destructive) { deleteEmpty() }
                 Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("These recordings have nothing in them.")
             }
             .task {
                 store.backend?.refreshStorageTargets()
@@ -607,8 +605,6 @@ struct LibraryView: View {
     private var emptyLibrary: some View {
         ContentUnavailableView {
             Label("No recordings yet", systemImage: "film.stack")
-        } description: {
-            Text("Everything you film or scan appears here.")
         } actions: {
             Button("Start Recording") { router.activeSheet = nil }
                 .witnessProminent()
@@ -628,17 +624,10 @@ struct LibraryView: View {
 
     private var noMatches: some View {
         ContentUnavailableView {
-            Label(
-                trimmedQuery.isEmpty ? "Nothing here yet" : "No results for “\(trimmedQuery)”",
-                systemImage: trimmedQuery.isEmpty ? "square.stack" : "magnifyingglass"
-            )
-        } description: {
             if !trimmedQuery.isEmpty {
-                Text("Check the spelling or try another word.")
-            } else if showsScripts {
-                Text("No scripts match this filter.")
+                Label("No results for “\(trimmedQuery)”", systemImage: "magnifyingglass")
             } else {
-                Text("No recordings match this filter.")
+                Label(showsScripts ? "No matching scripts" : "No matching recordings", systemImage: "square.stack")
             }
         } actions: {
             Button(showsScripts ? "Show All Scripts" : "Show All Recordings") {

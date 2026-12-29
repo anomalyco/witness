@@ -32,7 +32,7 @@ final class HDRIEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             case .notOpen: "HDRI photo session is not open."
             case .busy: "A photo capture is already in progress."
             case .configurationFailed(let msg): "Could not configure photo camera: \(msg)"
-            case .captureFailed(let msg): "Photo capture failed: \(msg)"
+            case .captureFailed(let msg): msg
             case .noSectorsCaptured: "Capture at least one HDRI sector before stitching."
             case .mergeFailed: "Could not merge bracketed exposures."
             case .stitchFailed: "Could not stitch equirectangular HDRI."

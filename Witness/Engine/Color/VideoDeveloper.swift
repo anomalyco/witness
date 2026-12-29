@@ -39,9 +39,9 @@ enum VideoDeveloperError: LocalizedError, Equatable, Sendable {
                 "The exported video could not be written."
             }
         case .passthroughUnsupported:
-            "This video cannot be exported in passthrough HDR mode."
+            "This video cannot be exported in HDR."
         case .photosDenied:
-            "Allow adding to Photos in Settings to save exported videos."
+            "Allow adding to Photos in Settings."
         case .photosSaveFailed:
             "Photos could not save the exported video."
         }

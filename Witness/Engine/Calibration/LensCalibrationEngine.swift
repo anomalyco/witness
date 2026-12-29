@@ -932,7 +932,7 @@ enum LensCalibrationEngine {
             let existing = loadSummaries(from: lensesURL)
             let note = existing.isEmpty
                 ? "No factory calibration data was offered by this device's cameras."
-                : "Could not refresh calibration; keeping \(existing.count) saved lens(es)."
+                : "Could not refresh calibration; keeping saved lenses."
             return (existing, note)
         }
 
