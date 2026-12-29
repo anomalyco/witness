@@ -692,16 +692,17 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let activeSession: ARSession
         if shouldRecreate {
             await detachPreviewViewOnMain()
-            let wasRunning: Bool = try await withCheckedThrowingContinuation { cont in
+            let (wasRunning, wasStarting): (Bool, Bool) = try await withCheckedThrowingContinuation { cont in
                 queue.async { [self] in
                     guard session === existingSession, needsSessionRecreation else {
                         cont.resume(throwing: CancellationError())
                         return
                     }
-                    cont.resume(returning: detachSessionOnQueue().wasRunning)
+                    let detached = detachSessionOnQueue()
+                    cont.resume(returning: (detached.wasRunning, detached.wasStarting))
                 }
             }
-            activeSession = await pauseSession(existingSession, wasRunning: wasRunning, shouldRecreate: true)
+            activeSession = await pauseSession(existingSession, wasRunning: wasRunning, wasStarting: wasStarting, shouldRecreate: true)
             try await ARKitHandoffGate.waitIfNeeded()
             if Task.isCancelled || isCancelled() { throw CancellationError() }
         } else {
@@ -840,7 +841,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Detach ARView first so RealityKit stops rendering/polling our ARSession before we pause it.
         await detachPreviewViewOnMain()
 
-        let (wasRunning, sessionToPause, shouldRecreate): (Bool, ARSession, Bool) = await withCheckedContinuation { cont in
+        let (wasRunning, wasStarting, sessionToPause, shouldRecreate): (Bool, Bool, ARSession, Bool) = await withCheckedContinuation { cont in
             queue.async { [self] in
                 openGeneration &+= 1
                 cancelScheduledWorkOnQueue()
@@ -890,7 +891,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
 
         let pauseT0 = ClockSync.hostTimeNow()
-        await pauseSession(sessionToPause, wasRunning: wasRunning, shouldRecreate: shouldRecreate)
+        await pauseSession(sessionToPause, wasRunning: wasRunning, wasStarting: wasStarting, shouldRecreate: shouldRecreate)
         let pauseMs = Int(((ClockSync.hostTimeNow() - pauseT0) * 1000).rounded())
 
         frameHub.clearAll()
@@ -899,29 +900,26 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         AppLogger.info("arscan", "ARSession paused & closed in \(totalMs) ms (pause=\(pauseMs)ms, wasRunning=\(wasRunning))")
     }
 
-    private func detachSessionOnQueue() -> (wasRunning: Bool, sessionToPause: ARSession, shouldRecreate: Bool) {
-        let wasRunning = sessionRunningUnpaused || currentPurpose != nil
+    private func detachSessionOnQueue() -> (wasRunning: Bool, wasStarting: Bool, sessionToPause: ARSession, shouldRecreate: Bool) {
+        let wasUnpaused = sessionRunningUnpaused
+        let wasRunning = wasUnpaused || currentPurpose != nil
+        let wasStarting = wasUnpaused && !loggedFirstFrame && seenFrames == 0
         session.delegate = nil
         session.delegateQueue = nil
         sessionRunningUnpaused = false
         spaceWasResetOrPaused = true
-        return (wasRunning, session, needsSessionRecreation)
+        return (wasRunning, wasStarting, session, needsSessionRecreation)
     }
 
     @discardableResult
-    private func pauseSession(_ sessionToPause: ARSession, wasRunning: Bool, shouldRecreate: Bool) async -> ARSession {
+    private func pauseSession(_ sessionToPause: ARSession, wasRunning: Bool, wasStarting: Bool, shouldRecreate: Bool) async -> ARSession {
         // Pause off the delegate queue so ARKit can synchronously drain in-flight callbacks.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if wasRunning { ARKitHandoffGate.beginPause(wasStarting: wasStarting) }
             pauseQueue.async {
                 sessionToPause.pause()
                 cont.resume()
             }
-        }
-        if wasRunning {
-            // Record pause time for ARKitHandoffGate so camera-to-camera handoffs wait only the
-            // remaining 150 ms settle window (preventing 10–32 s mediaserverd stalls) while
-            // transitions to Idle or Audio proceed immediately with 0 ms sleep.
-            ARKitHandoffGate.markPaused()
         }
 
         guard shouldRecreate else { return sessionToPause }
@@ -1863,7 +1861,8 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 550_000_000)
         }
 
-        let extracted: (run: ScanRun, mesh: MeshData, meshParts: Int, probe: (texture: MTLTexture, transform: simd_float4x4)?, kept: Bool, session: ARSession)? =
+        let extracted: (run: ScanRun, mesh: MeshData, meshParts: Int, probe: (texture: MTLTexture, transform: simd_float4x4)?,
+                        kept: Bool, session: ARSession, wasStarting: Bool)? =
             await withCheckedContinuation { cont in
                 queue.async { [self] in
                     guard let run = scanRun else {
@@ -1884,12 +1883,12 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     let mesh = Self.extractMesh(from: meshAnchors)
                     let probe = run.wantEnvProbe ? Self.bestProbe(from: frame) : nil
                     let kept = run.didKeepSpace && !spaceWasResetOrPaused
-                    let scanSession = pauseBeforeExport ? detachSessionOnQueue().sessionToPause : session
+                    let detached = pauseBeforeExport ? detachSessionOnQueue() : nil
                     stateLock.withLockUnchecked { $0.isRecording = false }
-                    cont.resume(returning: (run, mesh, meshAnchors.count, probe, kept, scanSession))
+                    cont.resume(returning: (run, mesh, meshAnchors.count, probe, kept, detached?.sessionToPause ?? session, detached?.wasStarting ?? false))
                 }
             }
-        guard let (run, rawMesh, meshParts, probe, kept, scanSession) = extracted else { return nil }
+        guard let (run, rawMesh, meshParts, probe, kept, scanSession, wasStarting) = extracted else { return nil }
 
         // Kick off probe export (before any background transition skips .private cubemap blits) and
         // ARWorldMap capture concurrently while the session runs, without blocking room.mov finalization.
@@ -1906,7 +1905,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
         if pauseBeforeExport {
             // Release camera hardware before offline keyframe/OBJ/PLY/EXR export during close().
-            await pauseSession(scanSession, wasRunning: true, shouldRecreate: false)
+            await pauseSession(scanSession, wasRunning: true, wasStarting: wasStarting, shouldRecreate: false)
         }
 
         // Drain queued depth I/O BEFORE stopping DropTracker and closing depth files.

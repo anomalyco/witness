@@ -1,37 +1,257 @@
 import Foundation
+import AVFoundation
 import os
 
-/// Tracks the settle window after an ARKit pause or a failed camera start.
-/// `ARSession.pause()` tears down its internal `AVCaptureSession`
-/// asynchronously with no completion callback; opening a new camera owner immediately (< 5 ms)
-/// causes 10–32 s `mediaserverd` stalls on iPhone 18 Pro. Recording a deadline lets
-/// non-camera transitions (`-> Idle`, `-> Audio`) proceed in 0 ms while camera handoffs wait only
-/// the remaining settle window (cancellable on supersession).
+/// ARSession.pause() returns before its capture session releases the camera. Only the
+/// next camera owner waits for the stop notification and the remaining settle window.
 enum ARKitHandoffGate {
-    private static let timing = OSAllocatedUnfairLock(initialState: (pausedAt: 0.0, settleUntilHost: 0.0))
     static let defaultSettleSeconds: Double = 0.15
+    static let midStartupSettleSeconds: Double = 0.4
     static let rollbackSettleSeconds: Double = 0.4
+    static let maxStopWaitSeconds: Double = 2.0
+
+    final class Tracker: Sendable {
+        private struct Entry: Sendable {
+            let seq: UInt64
+            let isRunning: @Sendable () -> Bool
+        }
+
+        private struct State: Sendable {
+            var entrySeq: UInt64 = 0
+            var running: [ObjectIdentifier: Entry] = [:]
+            var pausedAt = 0.0
+            var settleUntilHost = 0.0
+            var rearmOnStartUntilHost = 0.0
+            var pendingSettleSeconds = 0.0
+            var awaitingStop = false
+            var sawRunningSession = false
+            var stopWaitDeadlineHost = 0.0
+            var hardStopDeadlineHost = 0.0
+            var stopWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+            mutating func drainWaiters() -> [CheckedContinuation<Void, Never>] {
+                defer { stopWaiters.removeAll() }
+                return Array(stopWaiters.values)
+            }
+
+            mutating func finishStopIfEmpty() -> [CheckedContinuation<Void, Never>] {
+                guard running.isEmpty, awaitingStop else { return [] }
+                awaitingStop = false
+                let settle = ClockSync.hostTimeNow() + pendingSettleSeconds
+                settleUntilHost = max(settleUntilHost, settle)
+                rearmOnStartUntilHost = max(rearmOnStartUntilHost, settle)
+                return drainWaiters()
+            }
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: State())
+
+        private func pruneStoppedSessions() {
+            // Query AVFoundation outside the lock. A newer start can reuse the same identifier.
+            let entries = lock.withLock { state in
+                state.running.map { ($0.key, $0.value.seq, $0.value.isRunning) }
+            }
+            let stopped = entries.filter { !$0.2() }
+            guard !stopped.isEmpty else { return }
+            let waiters = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+                for (id, seq, _) in stopped where state.running[id]?.seq == seq {
+                    state.running.removeValue(forKey: id)
+                }
+                guard state.sawRunningSession else { return [] }
+                return state.finishStopIfEmpty()
+            }
+            for waiter in waiters { waiter.resume() }
+        }
+
+        func markPaused(settleSeconds: Double = defaultSettleSeconds) {
+            lock.withLock { state in
+                let now = ClockSync.hostTimeNow()
+                state.pausedAt = now
+                state.settleUntilHost = max(state.settleUntilHost, now + max(0, settleSeconds))
+            }
+        }
+
+        func beginPause(wasStarting: Bool, settleSeconds: Double? = nil, maxStopWait: Double = maxStopWaitSeconds) {
+            pruneStoppedSessions()
+            let settle = max(0, settleSeconds ?? (wasStarting ? midStartupSettleSeconds : defaultSettleSeconds))
+            lock.withLock { state in
+                let now = ClockSync.hostTimeNow()
+                state.pausedAt = now
+                state.pendingSettleSeconds = state.awaitingStop ? max(state.pendingSettleSeconds, settle) : settle
+                state.settleUntilHost = max(state.settleUntilHost, now + settle)
+                let hasRunning = !state.running.isEmpty
+                // A run queued before the first frame may still be configuring its sensors.
+                guard hasRunning || wasStarting else { return }
+                state.awaitingStop = true
+                state.sawRunningSession = hasRunning
+                let wait = max(0, maxStopWait)
+                state.stopWaitDeadlineHost = max(state.stopWaitDeadlineHost, now + wait)
+                state.hardStopDeadlineHost = max(state.hardStopDeadlineHost, now + wait * 1.5)
+                state.rearmOnStartUntilHost = max(state.rearmOnStartUntilHost, now + settle)
+            }
+        }
+
+        func recordStarted(_ id: ObjectIdentifier, isRunning: @escaping @Sendable () -> Bool) {
+            lock.withLock { state in
+                state.entrySeq &+= 1
+                state.running[id] = Entry(seq: state.entrySeq, isRunning: isRunning)
+                let now = ClockSync.hostTimeNow()
+                // In-place reconfiguration can restart capture during the settle window.
+                guard state.awaitingStop || (now < state.rearmOnStartUntilHost && now < state.hardStopDeadlineHost) else { return }
+                state.awaitingStop = true
+                state.sawRunningSession = true
+                state.stopWaitDeadlineHost = min(state.hardStopDeadlineHost, max(state.stopWaitDeadlineHost, now + 1.0))
+            }
+        }
+
+        func recordStopped(_ id: ObjectIdentifier) {
+            let (waiters, needsPrune) = lock.withLock { state in
+                state.running.removeValue(forKey: id)
+                let needsPrune = !state.running.isEmpty && state.awaitingStop
+                return (state.finishStopIfEmpty(), needsPrune)
+            }
+            for waiter in waiters { waiter.resume() }
+            if needsPrune { pruneStoppedSessions() }
+        }
+
+        private func resumeWaiter(_ id: UUID) {
+            let waiter = lock.withLock { $0.stopWaiters.removeValue(forKey: id) }
+            waiter?.resume()
+        }
+
+        private func waitForStop(timeout: Double) async {
+            let id = UUID()
+            let timer = DispatchWorkItem { self.resumeWaiter(id) }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let registered = lock.withLock { state in
+                        guard state.awaitingStop, !Task.isCancelled else { return false }
+                        state.stopWaiters[id] = continuation
+                        return true
+                    }
+                    if registered {
+                        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: timer)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            } onCancel: {
+                self.resumeWaiter(id)
+            }
+            timer.cancel()
+        }
+
+        func waitIfNeeded(settleSeconds: Double? = nil) async throws {
+            while true {
+                try Task.checkCancellation()
+                pruneStoppedSessions()
+                let (pausedAt, awaitingStop, stopDeadline, settleUntil) = lock.withLock {
+                    ($0.pausedAt, $0.awaitingStop, $0.stopWaitDeadlineHost, $0.settleUntilHost)
+                }
+                guard pausedAt > 0 else { return }
+                let now = ClockSync.hostTimeNow()
+                if awaitingStop {
+                    let rem = stopDeadline - now
+                    if rem <= 0.002 {
+                        let waiters = lock.withLock { state -> [CheckedContinuation<Void, Never>]? in
+                            guard state.awaitingStop, ClockSync.hostTimeNow() >= state.stopWaitDeadlineHost - 0.002 else { return nil }
+                            state.awaitingStop = false
+                            state.rearmOnStartUntilHost = 0
+                            return state.drainWaiters()
+                        }
+                        if let waiters {
+                            for waiter in waiters { waiter.resume() }
+                            let ms = Int(((now - pausedAt) * 1000).rounded())
+                            AppLogger.warn("session", "ARKit handoff timed out waiting for capture session stop after \(ms) ms")
+                        }
+                    } else {
+                        await waitForStop(timeout: rem)
+                        try Task.checkCancellation()
+                    }
+                    continue
+                }
+
+                let deadline = max(settleUntil, pausedAt + (settleSeconds ?? 0))
+                let rem = deadline - now
+                if rem > 4.0 {
+                    lock.withLock { $0.rearmOnStartUntilHost = 0 }
+                    return
+                }
+                if rem > 0.002 {
+                    AppLogger.debug("session", "ARKit handoff settle \(Int((rem * 1000).rounded())) ms")
+                    try await Task.sleep(nanoseconds: UInt64(rem * 1_000_000_000))
+                    continue
+                }
+                // A restart or another pause may have raced the snapshot above.
+                let settled = lock.withLock { state in
+                    guard !state.awaitingStop, state.pausedAt == pausedAt,
+                          ClockSync.hostTimeNow() >= state.settleUntilHost - 0.002 else { return false }
+                    state.rearmOnStartUntilHost = 0
+                    return true
+                }
+                if settled { return }
+            }
+        }
+    }
+
+    #if !targetEnvironment(simulator)
+    private static let shared = Tracker()
+
+    private final class WeakCaptureSession: @unchecked Sendable {
+        weak var session: AVCaptureSession?
+        init(_ session: AVCaptureSession) { self.session = session }
+    }
+
+    private final class ObserverBox: @unchecked Sendable {
+        var tokens: [NSObjectProtocol] = []
+    }
+
+    private static let observers = OSAllocatedUnfairLock(initialState: ObserverBox())
+    #endif
+
+    static func installObserversIfNeeded() {
+        #if !targetEnvironment(simulator)
+        observers.withLock { box in
+            guard box.tokens.isEmpty else { return }
+            let center = NotificationCenter.default
+            box.tokens.append(center.addObserver(forName: AVCaptureSession.didStartRunningNotification, object: nil, queue: nil) { note in
+                guard let session = note.object as? AVCaptureSession else { return }
+                let weakSession = WeakCaptureSession(session)
+                shared.recordStarted(ObjectIdentifier(session)) { weakSession.session?.isRunning == true }
+            })
+            box.tokens.append(center.addObserver(forName: AVCaptureSession.didStopRunningNotification, object: nil, queue: nil) { note in
+                guard let session = note.object as? AVCaptureSession else { return }
+                shared.recordStopped(ObjectIdentifier(session))
+            })
+            box.tokens.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: nil, queue: nil) { note in
+                guard let session = note.object as? AVCaptureSession, !session.isRunning else { return }
+                shared.recordStopped(ObjectIdentifier(session))
+            })
+        }
+        #endif
+    }
+
+    static func beginPause(wasStarting: Bool, settleSeconds: Double? = nil) {
+        #if !targetEnvironment(simulator)
+        installObserversIfNeeded()
+        shared.beginPause(wasStarting: wasStarting, settleSeconds: settleSeconds)
+        #else
+        _ = wasStarting
+        _ = settleSeconds
+        #endif
+    }
 
     static func markPaused(settleSeconds: Double = defaultSettleSeconds) {
         #if !targetEnvironment(simulator)
-        timing.withLock { state in
-            let now = ClockSync.hostTimeNow()
-            state.pausedAt = now
-            state.settleUntilHost = max(state.settleUntilHost, now + max(0, settleSeconds))
-        }
+        shared.markPaused(settleSeconds: settleSeconds)
+        #else
+        _ = settleSeconds
         #endif
     }
 
     static func waitIfNeeded(settleSeconds: Double? = nil) async throws {
         #if !targetEnvironment(simulator)
-        let (pausedAt, settleUntilHost) = timing.withLock { $0 }
-        guard pausedAt > 0 else { return }
-        let deadline = max(settleUntilHost, pausedAt + (settleSeconds ?? 0))
-        let remaining = deadline - ClockSync.hostTimeNow()
-        guard remaining > 0.002, remaining <= 2.0 else { return }
-        let ns = UInt64(remaining * 1_000_000_000)
-        AppLogger.debug("session", "ARKit handoff settle \(Int((remaining * 1000).rounded())) ms")
-        try await Task.sleep(nanoseconds: ns)
+        try await shared.waitIfNeeded(settleSeconds: settleSeconds)
         #else
         _ = settleSeconds
         #endif

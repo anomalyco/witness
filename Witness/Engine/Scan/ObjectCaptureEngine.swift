@@ -232,7 +232,7 @@ final class ObjectCaptureEngine {
     func cancel() {
         isCancelled = true
         generation &+= 1
-        teardownActive(cancelReconstruction: true)
+        teardownActive(cancelReconstruction: true, armHandoff: true)
         snapshot = ObjectCaptureSnapshot(
             stage: .idle,
             shotsTaken: 0,
@@ -255,7 +255,7 @@ final class ObjectCaptureEngine {
         isCancelled = true
         generation &+= 1
         let recon = reconstructionTask
-        let cancellingSession = teardownActive(cancelReconstruction: true)
+        let cancellingSession = teardownActive(cancelReconstruction: true, armHandoff: true)
         snapshot = ObjectCaptureSnapshot(
             stage: .idle,
             shotsTaken: 0,
@@ -704,7 +704,7 @@ final class ObjectCaptureEngine {
     // MARK: - Helpers
 
     @discardableResult
-    private func teardownActive(cancelReconstruction: Bool) -> ObjectCaptureSession? {
+    private func teardownActive(cancelReconstruction: Bool, armHandoff: Bool = false) -> ObjectCaptureSession? {
         pendingStartDetecting = false
         cancelObservers()
         let ckpt = checkpointDir
@@ -715,6 +715,7 @@ final class ObjectCaptureEngine {
             case .completed, .failed:
                 break
             default:
+                if armHandoff { ARKitHandoffGate.beginPause(wasStarting: false) }
                 s.cancel()
                 cancellingSession = s
             }

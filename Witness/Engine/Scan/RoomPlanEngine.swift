@@ -23,6 +23,7 @@ final class RoomPlanEngine {
     private var proxy: DelegateProxy?
     private var exportTask: Task<Void, Never>?
     private var fallbackTask: Task<Void, Never>?
+    private var isARSessionRunning = false
     private var isFinishing = false
     private var isCancelled = false
     private var didStartExport = false
@@ -72,11 +73,16 @@ final class RoomPlanEngine {
 
         var config = RoomCaptureSession.Configuration()
         config.isCoachingEnabled = true
+        isARSessionRunning = true
         captureView.captureSession.run(configuration: config)
 
         snapshot = RoomPlanSnapshot(stage: .scanning)
         emitSnapshot()
         AppLogger.info("roomplan", "RoomCaptureSession started -> \(roomPlanDir.path)")
+    }
+
+    func releaseCaptureView() {
+        stopCaptureView()
     }
 
     func finish() {
@@ -87,6 +93,11 @@ final class RoomPlanEngine {
         snapshot.stage = .processing
         snapshot.errorMessage = nil
         emitSnapshot()
+        if isARSessionRunning {
+            let wasStarting = view.captureSession.arSession.currentFrame == nil
+            isARSessionRunning = false
+            ARKitHandoffGate.beginPause(wasStarting: wasStarting)
+        }
         view.captureSession.stop(pauseARSession: true)
         AppLogger.info("roomplan", "RoomCaptureSession stop requested for processing")
         // Watchdog in case `captureSession(_:didEndWith:error:)` never fires (e.g. stopped mid-startup).
@@ -132,9 +143,6 @@ final class RoomPlanEngine {
         fallbackTask?.cancel()
         fallbackTask = nil
         let hadView = stopCaptureView()
-        if hadView {
-            ARKitHandoffGate.markPaused()
-        }
         if let task = exportTask {
             exportTask = nil
             task.cancel()
@@ -223,9 +231,7 @@ final class RoomPlanEngine {
         guard isFinishing else {
             fallbackTask?.cancel()
             fallbackTask = nil
-            if stopCaptureView() {
-                ARKitHandoffGate.markPaused()
-            }
+            stopCaptureView()
             snapshot.stage = .idle
             emitSnapshot()
             emitCompletion(nil, generation: gen)
@@ -427,11 +433,15 @@ final class RoomPlanEngine {
             v.delegate = nil
             if let s = v.captureSession {
                 s.delegate = nil
+                let wasStarting = isARSessionRunning && s.arSession.currentFrame == nil
+                isARSessionRunning = false
+                ARKitHandoffGate.beginPause(wasStarting: wasStarting)
                 s.stop(pauseARSession: true)
                 s.arSession.pause()
             }
             v.removeFromSuperview()
         }
+        isARSessionRunning = false
         view = nil
         proxy = nil
         return hadView

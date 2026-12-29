@@ -561,6 +561,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
         wireCallbacks()
         installSystemObservers()
+        ARKitHandoffGate.installObserversIfNeeded()
         syncRestoredPreset()
         #if DEBUG || targetEnvironment(simulator)
         applyLaunchOptions(launch)
@@ -2066,6 +2067,7 @@ final class LiveWitnessBackend: WitnessBackend {
             && !isFinishingDoItAll
             && !isAudioToolActive
             && !isObjectOrRoomPlanActive
+            && !isStartingRoomPlan && !isStartingObjectCapture
             && !isHDRICaptureInFlight
         let desired = desiredOwner()
         if case .avCapture = store.sessionOwner {
@@ -2918,6 +2920,8 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
 
             case .roomPlan:
+                try await ARKitHandoffGate.waitIfNeeded()
+                if isSuperseded() { throw SessionSupersededError() }
                 let stillCurrent = await MainActor.run { [weak self] () -> Bool in
                     guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return false }
                     self.store.hasSecondaryFeed = false
@@ -5516,7 +5520,21 @@ final class LiveWitnessBackend: WitnessBackend {
             guard self.roomPlanStartGeneration == gen,
                   !Task.isCancelled,
                   !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
-                  settled == .roomPlan,
+                  settled == .roomPlan, self.inFlightSessionTarget == .roomPlan,
+                  self.store.mode == .scan, self.store.scanSubmode == .room,
+                  self.store.roomPlan.stage != .scanning,
+                  self.store.roomPlan.stage != .processing else { return }
+            self.store.roomCaptureView = nil
+            self.roomPlan.releaseCaptureView()
+            do {
+                try await ARKitHandoffGate.waitIfNeeded()
+            } catch {
+                return
+            }
+            guard self.roomPlanStartGeneration == gen,
+                  !Task.isCancelled,
+                  !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
+                  self.inFlightSessionTarget == .roomPlan,
                   self.store.mode == .scan, self.store.scanSubmode == .room,
                   self.store.roomPlan.stage != .scanning,
                   self.store.roomPlan.stage != .processing else { return }

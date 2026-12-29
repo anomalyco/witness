@@ -77,6 +77,69 @@ struct WritersAndCoordinatorTests {
         #expect(lines[1].contains("hello; world next line"))
     }
 
+    @Test("ARKit handoff waits for capture to stop and settle, including starts and restarts during teardown")
+    func arKitHandoffStopAndRestart() async throws {
+        for wasStarting in [false, true] {
+            let tracker = ARKitHandoffGate.Tracker()
+            let id = ObjectIdentifier(tracker)
+            if !wasStarting { tracker.recordStarted(id) { true } }
+            tracker.beginPause(wasStarting: wasStarting, settleSeconds: 0.04, maxStopWait: 0.5)
+            let waiter = Task {
+                try await tracker.waitIfNeeded()
+                return ClockSync.hostTimeNow()
+            }
+            if wasStarting {
+                // The first start arrives after the initial settle window.
+                try await Task.sleep(for: .milliseconds(60))
+                tracker.recordStarted(id) { true }
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            if wasStarting {
+                tracker.recordStopped(id)
+                tracker.recordStarted(id) { true }
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            let stopped = ClockSync.hostTimeNow()
+            tracker.recordStopped(id)
+            let settled = try await waiter.value
+            #expect(settled - stopped >= 0.035 && settled - stopped < 0.4)
+        }
+    }
+
+    @Test("ARKit handoff survives cancellation and only waits for a missing stop during startup")
+    func arKitHandoffCancellationAndTimeout() async throws {
+        let tracker = ARKitHandoffGate.Tracker()
+        let id = ObjectIdentifier(tracker)
+        tracker.recordStarted(id) { true }
+        tracker.beginPause(wasStarting: false, settleSeconds: 0, maxStopWait: 0.5)
+        let first = Task { try await tracker.waitIfNeeded() }
+        try await Task.sleep(for: .milliseconds(20))
+        first.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        let next = Task {
+            try await tracker.waitIfNeeded()
+            return ClockSync.hostTimeNow()
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        let stopped = ClockSync.hostTimeNow()
+        tracker.recordStopped(id)
+        let resumed = try await next.value
+        #expect(resumed >= stopped)
+
+        let empty = ARKitHandoffGate.Tracker()
+        let start = ClockSync.hostTimeNow()
+        empty.beginPause(wasStarting: true, settleSeconds: 0.04, maxStopWait: 0.15)
+        try await empty.waitIfNeeded()
+        let elapsed = ClockSync.hostTimeNow() - start
+        #expect(elapsed >= 0.14 && elapsed < 0.5)
+
+        let idle = ClockSync.hostTimeNow()
+        empty.beginPause(wasStarting: false, settleSeconds: 0.04, maxStopWait: 0.5)
+        try await empty.waitIfNeeded()
+        let settle = ClockSync.hostTimeNow() - idle
+        #expect(settle >= 0.035 && settle < 0.4)
+    }
+
     @Test("A custom watchdog cancels a stalled camera start and reports a timeout")
     func sessionCoordinatorWatchdog() async {
         let coord = SessionCoordinator(slowWarningSeconds: 0.1, watchdogTimeoutSeconds: 0.2)
