@@ -145,9 +145,9 @@ enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
     /// `tracked` is false beside another camera, where the iPhone never records its position.
     func detail(tracked: Bool) -> String {
         switch self {
-        case .bestForVFX: tracked ? "4K 30, Log color, 3D tracking" : "4K 30, Log color"
-        case .smoothMotion: tracked ? "4K 60, Log color, no 3D tracking" : "4K 60, Log color"
-        case .readyToShare: tracked ? "4K 30, standard color, 3D tracking" : "4K 30, standard color"
+        case .bestForVFX: tracked ? "4K 30, Log, depth" : "4K 30, Log"
+        case .smoothMotion: tracked ? "4K 60, Log, no depth" : "4K 60, Log"
+        case .readyToShare: tracked ? "4K 30, standard color, depth" : "4K 30, standard color"
         }
     }
 

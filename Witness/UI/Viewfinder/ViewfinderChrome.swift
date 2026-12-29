@@ -1211,8 +1211,8 @@ struct CameraControl: View {
 
     private func detail(_ choice: CaptureCameraChoice) -> String? {
         switch choice {
-        case .back: store.gear.tracks(store.setup, front: false) ? "3D tracking" : nil
-        case .both: "No 3D tracking"
+        case .back: store.gear.tracks(store.setup, front: false) ? "Live ARKit path" : nil
+        case .both: nil
         case .front: nil
         }
     }
