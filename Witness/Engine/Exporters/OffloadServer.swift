@@ -24,6 +24,7 @@ enum OffloadError: Error, LocalizedError, Equatable {
 final class OffloadServer: @unchecked Sendable {
     static let chunkSize = 262_144 // 256 KB
     private static let maxHeaderBytes = 65_536
+    private static let maxBodyBytes = 1_048_576
     private static let maxConnections = 24
     private static let maxDrainingConnections = 32
     private static let drainTimeoutSeconds: Double = 20.0
@@ -64,6 +65,8 @@ final class OffloadServer: @unchecked Sendable {
 
     private let rootsProvider: @Sendable () -> [URL]
     private let activeBundleProvider: @Sendable () -> URL?
+    private let scriptStore: ScriptStore?
+    private let onScriptsChanged: (@Sendable () -> Void)?
     private let onStatus: (@Sendable (OffloadStatus) -> Void)?
     private let lock = NSLock()
     private var state = State()
@@ -73,10 +76,14 @@ final class OffloadServer: @unchecked Sendable {
     init(
         rootsProvider: @escaping @Sendable () -> [URL],
         activeBundleProvider: @escaping @Sendable () -> URL? = { nil },
+        scriptStore: ScriptStore? = nil,
+        onScriptsChanged: (@Sendable () -> Void)? = nil,
         onStatus: (@Sendable (OffloadStatus) -> Void)? = nil
     ) {
         self.rootsProvider = rootsProvider
         self.activeBundleProvider = activeBundleProvider
+        self.scriptStore = scriptStore
+        self.onScriptsChanged = onScriptsChanged
         self.onStatus = onStatus
     }
 
@@ -640,6 +647,11 @@ final class OffloadServer: @unchecked Sendable {
         let rawPath: String
         let query: [String: String]
         let headers: [String: String]
+
+        var mediaType: String {
+            let value = headers["content-type"] ?? ""
+            return value.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces).lowercased()
+        }
     }
 
     private func receiveRequest(
@@ -687,7 +699,9 @@ final class OffloadServer: @unchecked Sendable {
                     self.sendText(status: 400, reason: "Bad Request", body: "Malformed HTTP request.\n", headOnly: false, on: connection, id: id, generation: generation)
                     return
                 }
-                self.route(req, on: connection, id: id, generation: generation)
+                let initialBody = buffer.subdata(in: (headerEnd + 4)..<buffer.count)
+                self.route(req, initialBody: initialBody, isComplete: isComplete,
+                           on: connection, id: id, generation: generation)
                 return
             }
             if buffer.count > Self.maxHeaderBytes {
@@ -774,6 +788,7 @@ final class OffloadServer: @unchecked Sendable {
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !key.isEmpty else { return nil }
+            if method == "POST", key == "content-length", headers[key] != nil { return nil }
             if key == "cookie", let existing = headers[key] {
                 headers[key] = existing + "; " + val
             } else {
@@ -786,17 +801,105 @@ final class OffloadServer: @unchecked Sendable {
 
     // MARK: - Routing & Auth
 
+    private func authenticate(
+        _ req: HTTPRequest,
+        supplied: String?,
+        expected: String,
+        on connection: NWConnection,
+        id: ObjectIdentifier,
+        generation: UInt64
+    ) -> Bool {
+        let headOnly = req.method == "HEAD"
+        let peer = Self.peerKey(for: connection)
+        if supplied != nil, let retryAfter = pinRetryAfterSeconds(for: peer, generation: generation) {
+            let limitHeaders: [(String, String)] = [
+                ("Retry-After", String(retryAfter)),
+                ("Cache-Control", "no-store"),
+            ]
+            sendJSON(
+                status: 429,
+                reason: "Too Many Requests",
+                object: ["error": "rate_limited", "message": "Too many incorrect PIN attempts. Try again in \(retryAfter)s."],
+                extraHeaders: limitHeaders,
+                headOnly: headOnly,
+                on: connection,
+                id: id,
+                generation: generation
+            )
+            return false
+        }
+        guard let supplied, Self.constantTimeEqual(supplied, expected) else {
+            if supplied != nil, let rotatedSnap = recordFailedPINAttempt(for: peer, generation: generation) {
+                onStatus?(rotatedSnap)
+            }
+            let authHeaders: [(String, String)] = [
+                ("WWW-Authenticate", "Bearer realm=\"Witness\""),
+                ("Cache-Control", "no-store"),
+            ]
+            if req.rawPath == "/" {
+                let html = Self.renderPINPage(hadWrongAttempt: supplied != nil)
+                sendResponse(
+                    status: 401,
+                    reason: "Unauthorized",
+                    headers: authHeaders + [("Content-Type", "text/html; charset=utf-8")],
+                    body: Data(html.utf8),
+                    headOnly: headOnly,
+                    on: connection,
+                    id: id,
+                    generation: generation
+                )
+            } else {
+                sendJSON(
+                    status: 401,
+                    reason: "Unauthorized",
+                    object: ["error": "unauthorized", "message": "Valid PIN required."],
+                    extraHeaders: authHeaders,
+                    headOnly: headOnly,
+                    on: connection,
+                    id: id,
+                    generation: generation
+                )
+            }
+            return false
+        }
+        clearPINFailures(for: peer, generation: generation)
+        return true
+    }
+
     private func route(
         _ req: HTTPRequest,
+        initialBody: Data,
+        isComplete: Bool,
         on connection: NWConnection,
         id: ObjectIdentifier,
         generation: UInt64
     ) {
-        guard req.method == "GET" || req.method == "HEAD" else {
+        let headOnly = req.method == "HEAD"
+        // The collection alone accepts a trailing slash. Validate encoded segments before
+        // choosing the method allowlist or deciding whether a query PIN is permitted.
+        let path = req.rawPath == "/api/scripts/" ? "/api/scripts" : req.rawPath
+        let validation: PathValidationResult = path == "/" ? .success([]) : Self.validateRequestPath(path)
+        let segments: [String]
+        switch validation {
+        case .success(let parts): segments = parts
+        case .failure: segments = []
+        }
+        let scripts = segments.starts(with: ["api", "scripts"])
+        let collection = scripts && segments.count == 2
+        let detail = scripts && segments.count == 3
+        let post = collection && req.method == "POST"
+        let delete = detail && req.method == "DELETE"
+        guard req.method == "GET" || headOnly || post || delete else {
+            if case .failure(let code) = validation, path.hasPrefix("/api/scripts/") {
+                sendJSON(status: code, reason: code == 403 ? "Forbidden" : "Bad Request",
+                         object: ["error": "invalid_path"], headOnly: false, on: connection, id: id, generation: generation)
+                return
+            }
+            let allow = collection ? "GET, HEAD, POST" : detail ? "GET, HEAD, DELETE" : "GET, HEAD"
             sendResponse(
                 status: 405,
                 reason: "Method Not Allowed",
-                headers: [("Allow", "GET, HEAD"), ("Content-Type", "text/plain; charset=utf-8")],
+                headers: [("Allow", allow), ("Content-Type", "text/plain; charset=utf-8")],
                 body: Data("Method Not Allowed\n".utf8),
                 headOnly: false,
                 on: connection,
@@ -805,67 +908,16 @@ final class OffloadServer: @unchecked Sendable {
             )
             return
         }
-        let headOnly = (req.method == "HEAD")
 
-        // PIN authentication check (returns 401 on GET / with HTML prompt and 401 JSON on /api/*).
         let auth = authConfig()
+        let supplied = Self.extractPIN(from: req, allowQuery: !scripts)
+        let needsBodyPIN = auth.requirePIN && supplied == nil && post &&
+            (req.mediaType == "application/json" || req.mediaType.isEmpty)
         var setCookieHeader: (String, String)?
-        if auth.requirePIN {
-            let peer = Self.peerKey(for: connection)
-            let supplied = Self.extractPIN(from: req)
-            if supplied != nil, let retryAfter = pinRetryAfterSeconds(for: peer, generation: generation) {
-                let limitHeaders: [(String, String)] = [
-                    ("Retry-After", String(retryAfter)),
-                    ("Cache-Control", "no-store"),
-                ]
-                sendJSON(
-                    status: 429,
-                    reason: "Too Many Requests",
-                    object: ["error": "rate_limited", "message": "Too many incorrect PIN attempts. Try again in \(retryAfter)s."],
-                    extraHeaders: limitHeaders,
-                    headOnly: headOnly,
-                    on: connection,
-                    id: id,
-                    generation: generation
-                )
-                return
-            }
-            guard let supplied, Self.constantTimeEqual(supplied.value, auth.pin) else {
-                if supplied != nil, let rotatedSnap = recordFailedPINAttempt(for: peer, generation: generation) {
-                    onStatus?(rotatedSnap)
-                }
-                let authHeaders: [(String, String)] = [
-                    ("WWW-Authenticate", "Bearer realm=\"Witness\""),
-                    ("Cache-Control", "no-store"),
-                ]
-                if req.rawPath == "/" {
-                    let html = Self.renderPINPage(hadWrongAttempt: supplied != nil)
-                    sendResponse(
-                        status: 401,
-                        reason: "Unauthorized",
-                        headers: authHeaders + [("Content-Type", "text/html; charset=utf-8")],
-                        body: Data(html.utf8),
-                        headOnly: headOnly,
-                        on: connection,
-                        id: id,
-                        generation: generation
-                    )
-                } else {
-                    sendJSON(
-                        status: 401,
-                        reason: "Unauthorized",
-                        object: ["error": "unauthorized", "message": "Valid PIN required."],
-                        extraHeaders: authHeaders,
-                        headOnly: headOnly,
-                        on: connection,
-                        id: id,
-                        generation: generation
-                    )
-                }
-                return
-            }
-            clearPINFailures(for: peer, generation: generation)
-            if supplied.fromQuery, req.rawPath == "/" {
+        if auth.requirePIN && !needsBodyPIN {
+            guard authenticate(req, supplied: supplied?.value, expected: auth.pin,
+                               on: connection, id: id, generation: generation) else { return }
+            if supplied?.fromQuery == true, req.rawPath == "/" {
                 let encoded = auth.pin.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? auth.pin
                 setCookieHeader = ("Set-Cookie", "witness_pin=\(encoded); Path=/; HttpOnly; SameSite=Strict")
             }
@@ -883,21 +935,32 @@ final class OffloadServer: @unchecked Sendable {
             return
         }
 
-        // Strict single-decode path validation across every segment of rawPath.
-        let segments: [String]
-        switch Self.validateRequestPath(req.rawPath) {
-        case .success(let segs):
-            segments = segs
-        case .failure(let code):
+        if case .failure(let code) = validation {
             let reason = code == 403 ? "Forbidden" : "Bad Request"
             sendJSON(status: code, reason: reason, object: ["error": "invalid_path"], headOnly: headOnly, on: connection, id: id, generation: generation)
+            return
+        }
+
+        if (collection || detail) && scriptStore == nil && !needsBodyPIN {
+            sendJSON(status: 404, reason: "Not Found", object: ["error": "not_found"],
+                     headOnly: headOnly, on: connection, id: id, generation: generation)
+            return
+        }
+        if post {
+            receiveScriptBody(req, initialBody: initialBody, isComplete: isComplete, needsPIN: needsBodyPIN,
+                              on: connection, id: id, generation: generation)
+            return
+        }
+        if collection || detail {
+            handleScripts(req, scriptID: detail ? segments[2] : nil, body: nil,
+                          on: connection, id: id, generation: generation)
             return
         }
 
         if segments == ["api", "takes"] {
             let takes = discoverTakes()
             let payload: [[String: Any]] = takes.map { t in
-                [
+                var item: [String: Any] = [
                     "id": t.id,
                     "name": t.name,
                     "size_bytes": t.sizeBytes,
@@ -905,7 +968,12 @@ final class OffloadServer: @unchecked Sendable {
                     "date": t.dateISO,
                     "has_manifest": t.hasManifest,
                     "file_count": t.fileCount,
+                    "flagged": t.flagged,
                 ]
+                item["script_id"] = t.scriptID
+                item["script_title"] = t.scriptTitle
+                item["script_take_number"] = t.scriptTakeNumber
+                return item
             }
             sendJSON(status: 200, reason: "OK", object: payload, headOnly: headOnly, on: connection, id: id, generation: generation)
             return
@@ -938,7 +1006,7 @@ final class OffloadServer: @unchecked Sendable {
         sendJSON(status: 404, reason: "Not Found", object: ["error": "not_found"], headOnly: headOnly, on: connection, id: id, generation: generation)
     }
 
-    private static func extractPIN(from req: HTTPRequest) -> (value: String, fromQuery: Bool)? {
+    private static func extractPIN(from req: HTTPRequest, allowQuery: Bool) -> (value: String, fromQuery: Bool)? {
         if let h = req.headers["x-witness-pin"], !h.isEmpty {
             return (h, false)
         }
@@ -949,7 +1017,7 @@ final class OffloadServer: @unchecked Sendable {
                 if !token.isEmpty { return (token, false) }
             }
         }
-        if let q = req.query["pin"], !q.isEmpty {
+        if allowQuery, let q = req.query["pin"], !q.isEmpty {
             return (q, true)
         }
         if let cookie = req.headers["cookie"] {
@@ -979,6 +1047,258 @@ final class OffloadServer: @unchecked Sendable {
             diff |= (x ^ y)
         }
         return diff == 0 && ab.count == bb.count
+    }
+
+    // MARK: - Script uploads
+
+    private static func isJSON(_ req: HTTPRequest, body: Data) -> Bool {
+        if !req.mediaType.isEmpty { return req.mediaType == "application/json" }
+        let bytes = body.dropFirst(body.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0)
+        let first = bytes.first { $0 != 0x20 && $0 != 0x09 && $0 != 0x0a && $0 != 0x0d }
+        return first == 0x7b || first == 0x5b
+    }
+
+    private func receiveScriptBody(
+        _ req: HTTPRequest,
+        initialBody: Data,
+        isComplete: Bool,
+        needsPIN: Bool,
+        on connection: NWConnection,
+        id: ObjectIdentifier,
+        generation: UInt64
+    ) {
+        @Sendable func reject(_ status: Int, _ reason: String, _ code: String, message: String? = nil) {
+            var error = ["error": code]
+            error["message"] = message
+            self.sendJSON(status: status, reason: reason, object: error, extraHeaders: [("Cache-Control", "no-store")],
+                          headOnly: false, on: connection, id: id, generation: generation)
+        }
+
+        guard req.headers["transfer-encoding"] == nil else {
+            reject(501, "Not Implemented", "unsupported_transfer_encoding",
+                   message: "Send Content-Length instead of chunked encoding.")
+            return
+        }
+        guard let raw = req.headers["content-length"] else {
+            if needsPIN {
+                _ = authenticate(req, supplied: nil, expected: authConfig().pin,
+                                 on: connection, id: id, generation: generation)
+            } else {
+                reject(411, "Length Required", "length_required")
+            }
+            return
+        }
+        guard !raw.isEmpty, raw.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            reject(400, "Bad Request", "invalid_content_length")
+            return
+        }
+        guard let length = Int(raw), length <= Self.maxBodyBytes, initialBody.count <= Self.maxBodyBytes else {
+            reject(413, "Payload Too Large", "payload_too_large")
+            return
+        }
+
+        let done = OSAllocatedUnfairLock(initialState: false)
+        @Sendable func finish() -> Bool {
+            done.withLock { finished in
+                guard !finished else { return false }
+                finished = true
+                return true
+            }
+        }
+        let timeout = DispatchWorkItem { [weak self, weak connection] in
+            guard finish() else { return }
+            connection?.cancel()
+            self?.removeConnection(id, generation: generation)
+        }
+
+        @Sendable func consume(_ body: Data, complete: Bool) {
+            guard self.isCurrent(generation) else {
+                timeout.cancel()
+                connection.cancel()
+                return
+            }
+            let remaining = length - body.count
+            if remaining > 0 && !complete {
+                guard !done.withLock({ $0 }) else { return }
+                connection.receive(minimumIncompleteLength: min(remaining, 65_536), maximumLength: remaining) {
+                    content, _, ended, error in
+                    var buffer = body
+                    if let content { buffer.append(content) }
+                    consume(buffer, complete: ended || error != nil)
+                }
+                return
+            }
+            guard finish() else { return }
+            timeout.cancel()
+            guard body.count <= Self.maxBodyBytes else {
+                reject(413, "Payload Too Large", "payload_too_large")
+                return
+            }
+            guard remaining == 0 else {
+                reject(400, "Bad Request", "invalid_body_length")
+                return
+            }
+            if needsPIN {
+                var pin: String?
+                if Self.isJSON(req, body: body),
+                   let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    pin = object["pin"] as? String
+                }
+                guard self.authenticate(req, supplied: pin, expected: self.authConfig().pin,
+                                        on: connection, id: id, generation: generation) else { return }
+            }
+            self.handleScripts(req, scriptID: nil, body: body, on: connection, id: id, generation: generation)
+        }
+
+        if initialBody.count < length && !isComplete {
+            ioQueue.asyncAfter(deadline: .now() + 15, execute: timeout)
+            if req.headers["expect"]?.lowercased() == "100-continue" {
+                connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { error in
+                    consume(initialBody, complete: error != nil)
+                })
+                return
+            }
+        }
+        consume(initialBody, complete: isComplete)
+    }
+
+    private static func parseUpload(_ req: HTTPRequest, body: Data) throws -> (drafts: [ScriptDraft], batch: Bool) {
+        if isJSON(req, body: body) {
+            // The parser extracts only script fields, ignoring any top-level PIN.
+            let drafts = try ScriptDocumentParser.parseJSON(body, allowEmptyBody: false)
+            let object = try JSONSerialization.jsonObject(with: body)
+            let batch = object is [Any] || (object as? [String: Any])?["scripts"] != nil
+            return (drafts, batch)
+        }
+        guard ["", "text/plain", "text/markdown", "text/x-markdown"].contains(req.mediaType) else {
+            throw ScriptError.unsupportedFile(req.mediaType)
+        }
+        guard let text = String(data: body, encoding: .utf8) else {
+            throw ScriptError.invalidPayload("Expected UTF-8 text.")
+        }
+        let headerID = req.headers["x-script-id"] ?? ""
+        if !headerID.isEmpty, !ScriptDocumentParser.isValidScriptID(headerID) {
+            throw ScriptError.invalidID(headerID)
+        }
+        let draft = ScriptDocumentParser.parseMarkdown(
+            text, fallbackTitle: req.headers["x-script-title"], fallbackID: headerID.isEmpty ? nil : headerID
+        )
+        return ([draft], false)
+    }
+
+    // MARK: - Scripts API
+
+    private func handleScripts(
+        _ req: HTTPRequest,
+        scriptID: String?,
+        body: Data?,
+        on connection: NWConnection,
+        id: ObjectIdentifier,
+        generation: UInt64
+    ) {
+        guard isCurrent(generation) else { connection.cancel(); return }
+        func respond(_ status: Int, _ reason: String, _ object: Any) {
+            sendJSON(status: status, reason: reason, object: object, extraHeaders: [("Cache-Control", "no-store")],
+                     headOnly: req.method == "HEAD", on: connection, id: id, generation: generation)
+        }
+        guard let scriptStore else {
+            respond(404, "Not Found", ["error": "not_found"])
+            return
+        }
+        do {
+            if let scriptID {
+                guard ScriptDocumentParser.isValidScriptID(scriptID) else { throw ScriptError.invalidID(scriptID) }
+                if req.method == "DELETE" {
+                    let count = discoverTakes().filter { $0.scriptID == scriptID }.count
+                    let archive = req.query["archive"] == "true" || req.query["archive"] == "1"
+                    if archive {
+                        try scriptStore.setArchived(id: scriptID, archived: true)
+                    } else {
+                        try scriptStore.delete(id: scriptID)
+                    }
+                    onScriptsChanged?()
+                    let result: [String: Any] = [
+                        archive ? "archived" : "deleted": true, "id": scriptID, "keptTakeCount": count,
+                    ]
+                    respond(200, "OK", result)
+                } else {
+                    guard let script = scriptStore.script(id: scriptID) else { throw ScriptError.notFound(scriptID) }
+                    respond(200, "OK", scriptPayloads([script], full: true)[0])
+                }
+            } else if let body {
+                let upload = try Self.parseUpload(req, body: body)
+                let saved = try scriptStore.upsertBatch(upload.drafts, allowEmptyBody: false)
+                onScriptsChanged?()
+                let results = scriptPayloads(saved, full: true)
+                if upload.batch {
+                    respond(201, "Created", ["scripts": results, "count": saved.count] as [String: Any])
+                } else {
+                    respond(201, "Created", results[0])
+                }
+            } else {
+                respond(200, "OK", scriptPayloads(scriptStore.list(), full: false))
+            }
+        } catch let error as ScriptError {
+            switch error {
+            case .notFound: respond(404, "Not Found", ["error": "not_found"])
+            case .invalidID: respond(400, "Bad Request", ["error": "invalid_id"])
+            case .invalidPayload: respond(400, "Bad Request", ["error": "invalid_payload"])
+            case .emptyScript: respond(400, "Bad Request", ["error": "empty_script"])
+            case .tooManyScripts: respond(400, "Bad Request", ["error": "too_many_scripts"])
+            case .payloadTooLarge: respond(413, "Payload Too Large", ["error": "payload_too_large"])
+            case .unsupportedFile: respond(415, "Unsupported Media Type", ["error": "unsupported_media_type"])
+            case .ioFailed: respond(500, "Internal Server Error", ["error": "io_failed"])
+            }
+        } catch {
+            respond(500, "Internal Server Error", ["error": "io_failed"])
+        }
+    }
+
+    private func scriptPayloads(_ scripts: [ScriptProject], full: Bool) -> [[String: Any]] {
+        guard !scripts.isEmpty else { return [] }
+        let byScript = Dictionary(grouping: discoverTakes(), by: \.scriptID)
+        return scripts.map { script in
+            let takes = (byScript[script.id] ?? []).sorted { a, b in
+                switch (a.scriptTakeNumber, b.scriptTakeNumber) {
+                case let (x?, y?) where x != y: return x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    if a.sortDate != b.sortDate { return a.sortDate < b.sortDate }
+                    return a.id < b.id
+                }
+            }
+            var result: [String: Any] = [
+                "id": script.id, "title": script.title, "wpm": script.effectiveWPM,
+                "isArchived": script.isArchived, "createdAt": ScriptJSON.formatDate(script.createdAt),
+                "updatedAt": ScriptJSON.formatDate(script.updatedAt), "takeCount": takes.count,
+                "circledTakeCount": takes.filter(\.flagged).count, "takes": takes.map(Self.linkedTake),
+            ]
+            result["notes"] = script.trimmedNotes
+            result["camera"] = script.camera?.rawValue
+            if full {
+                result["body"] = script.body
+                result["beats"] = script.resolvedBeats.map { beat -> [String: Any] in
+                    ["index": beat.index, "title": beat.title, "word_index": beat.wordIndex]
+                }
+            }
+            return result
+        }
+    }
+
+    private static func linkedTake(_ take: TakeSummary) -> [String: Any] {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = take.id.addingPercentEncoding(withAllowedCharacters: allowed) ?? take.id
+        let path = "/api/takes/\(encoded)"
+        var item: [String: Any] = [
+            "id": take.id, "folderName": take.id, "duration": take.durationSeconds,
+            "circled": take.flagged, "createdAt": take.dateISO, "health": take.health,
+            "sizeBytes": take.sizeBytes, "downloadPath": "\(path)/bundle.tar", "filesPath": "\(path)/files",
+        ]
+        item["takeNumber"] = take.scriptTakeNumber
+        if take.hasManifest { item["manifestPath"] = "\(path)/manifest" }
+        if take.hasScriptSnapshot { item["scriptSnapshotPath"] = "\(path)/files/\(ScriptSnapshot.relativePath)" }
+        return item
     }
 
     // MARK: - Strict Path Validation & Symlink Rejection
@@ -1093,6 +1413,12 @@ final class OffloadServer: @unchecked Sendable {
         let sortDate: Date
         let hasManifest: Bool
         let fileCount: Int
+        let durationSeconds: Double
+        let flagged: Bool
+        let scriptID: String?
+        let scriptTitle: String?
+        let scriptTakeNumber: Int?
+        let hasScriptSnapshot: Bool
     }
 
     private func findBundle(id: String) -> (url: URL?, status: Int) {
@@ -1170,6 +1496,19 @@ final class OffloadServer: @unchecked Sendable {
                     sortDate = fallbackDate
                 }
 
+                func trimmed(_ key: String) -> String? {
+                    guard let value = (meta?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !value.isEmpty else { return nil }
+                    return value
+                }
+                let seconds = (meta?["take_seconds"] as? NSNumber ?? meta?["seconds"] as? NSNumber)?.doubleValue ?? 0
+                let takeNumber: Int?
+                if let n = meta?["script_take_number"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                   let value = n as? Int, value > 0 {
+                    takeNumber = value
+                } else {
+                    takeNumber = nil
+                }
                 let stem = String(name.dropLast(".witness".count))
                 out.append(TakeSummary(
                     id: name,
@@ -1180,7 +1519,13 @@ final class OffloadServer: @unchecked Sendable {
                     dateISO: dateISO,
                     sortDate: sortDate,
                     hasManifest: hasManifest,
-                    fileCount: entries.count
+                    fileCount: entries.count,
+                    durationSeconds: seconds.isFinite && seconds >= 0 ? seconds : 0,
+                    flagged: meta?["flagged"] as? Bool ?? false,
+                    scriptID: trimmed("script_id"),
+                    scriptTitle: trimmed("script_title"),
+                    scriptTakeNumber: takeNumber,
+                    hasScriptSnapshot: entries.contains { $0.relPath == ScriptSnapshot.relativePath }
                 ))
             }
         }

@@ -92,7 +92,7 @@ struct ToolsMenuSheet: View {
     private var groups: [ToolGroup] {
         let companion = store.setupMode == .companion
         let before = ToolGroup(title: "Before the take", tools: companion ? [acam, slate, markers] : [slate, acam, markers])
-        let onSet = ToolGroup(title: "On set", tools: [guidedSet, audio, cleanPlate, chart, prompter, practicalLight])
+        let onSet = ToolGroup(title: "On set", tools: [guidedSet, audio, cleanPlate, chart, scripts, practicalLight])
         let measure = ToolGroup(title: "Measure", tools: [ruler, flicker, calibration])
         return store.setupMode == .scan ? [measure, before, onSet] : [before, onSet, measure]
     }
@@ -152,11 +152,13 @@ struct ToolsMenuSheet: View {
         ) { begin(.chart) }
     }
 
-    private var prompter: Tool {
-        Tool(
-            id: "tools.prompter", title: "Teleprompter", detail: "Scroll your script while you film",
-            symbol: "text.alignleft", value: store.setup.script.on ? "On" : nil
-        ) { router.openSheet(.prompter) }
+    private var scripts: Tool {
+        let count = store.scripts.filter { !$0.isArchived }.count
+        let saved = count == 0 ? nil : count == 1 ? "1 script" : "\(count) scripts"
+        return Tool(
+            id: "tools.scripts", title: "Scripts", detail: "Saved scripts and teleprompter",
+            symbol: "text.alignleft", value: store.setup.script.on ? "On" : saved
+        ) { router.openScripts() }
     }
 
     private var practicalLight: Tool {

@@ -163,6 +163,157 @@ struct OffloadAndMovieWriterTests {
         #expect(!server.status.isRunning)
     }
 
+    @Test("Scripts API authenticates uploads, lists linked takes and preserves their snapshots after deletion")
+    func offloadScriptProjects() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let libRoot = dir.appending(path: "library")
+        let scriptStore = ScriptStore(documentsRoot: libRoot)
+        let folder = "2026-12-28 15.12.04.witness"
+        let bundle = libRoot.appending(path: folder)
+        let infoURL = bundle.appending(path: "info.json")
+        let snapshotURL = bundle.appending(path: "slate/script.json")
+        let original = ScriptProject(id: "hologram", title: "Hologram", body: "## Hook\nOriginal reading.")
+        let snapshot = ScriptSnapshot(script: original, takeNumber: 2)
+        try BundleLibrary.writeScriptSnapshot(snapshot, in: bundle)
+        var info: [String: Any] = ["format": "witness", "version": 2, "seconds": 46, "flagged": true]
+        BundleLibrary.applyScriptLink(to: &info, snapshot: snapshot)
+        try SafeJSON.writeThrowing(info, to: infoURL)
+        let generated = await ManifestEngine.generate(for: bundle)
+        try #require(generated.state == .valid)
+
+        let server = OffloadServer(rootsProvider: { [libRoot] }, scriptStore: scriptStore)
+        let state = try await server.start(port: 0, requirePIN: true, pin: "424242", advertiseBonjour: false)
+        defer { server.stop() }
+        try #require(state.isRunning && state.port > 0)
+
+        typealias Object = [String: Any]
+        func object(_ data: Data) throws -> Object {
+            let value = try JSONSerialization.jsonObject(with: data) as? Object
+            return try #require(value)
+        }
+        @discardableResult
+        func request(
+            _ method: String, _ path: String, status: Int = 200,
+            auth: String = "X-Witness-PIN: 424242", body: String = "",
+            type: String = "application/json", length: Int? = nil, title: String? = nil
+        ) async throws -> Data {
+            var lines = ["\(method) \(path) HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
+            if !auth.isEmpty { lines.append(auth) }
+            if let title { lines.append("X-Script-Title: \(title)") }
+            if method == "POST" {
+                lines.append("Content-Type: \(type)")
+                lines.append("Content-Length: \(length ?? body.utf8.count)")
+            }
+            let raw = lines.joined(separator: "\r\n") + "\r\n\r\n" + body
+            let result = try await rawHTTP(port: state.port, request: raw)
+            try #require(result.status == status, "\(method) \(path)")
+            return result.body
+        }
+
+        let scripts = "/api/scripts"
+        let hologram = "\(scripts)/hologram"
+        try await request("GET", scripts, status: 401, auth: "")
+        try await request("POST", scripts, status: 401, auth: "", body: #"{"title":"Draft","body":"Text"}"#)
+        try await request("DELETE", hologram, status: 401, auth: "")
+        try await request("GET", scripts, status: 401, auth: "X-Witness-PIN: 123456")
+        try await request("GET", "\(scripts)?pin=424242", status: 401, auth: "")
+        #expect(scriptStore.list().isEmpty)
+
+        let single = #"{"pin":"424242","id":"hologram","title":"Hologram","body":"First draft","createdAt":"2020-01-01T00:00:00Z"}"#
+        let saved = try await object(request("POST", scripts, status: 201, auth: "", body: single))
+        #expect(saved["id"] as? String == "hologram")
+        #expect(saved["body"] as? String == "First draft")
+        #expect(saved["takeCount"] as? Int == 1)
+        #expect(saved["circledTakeCount"] as? Int == 1)
+        #expect(saved["pin"] == nil)
+        let created = try #require(saved["createdAt"] as? String)
+
+        let batch = #"""
+        [{"id":"hologram","title":"Hologram","body":"## Reveal\nTilt the glass."},
+         {"id":"lighting","title":"Lighting","body":"Dim the lamp."}]
+        """#
+        let result = try await object(request("POST", scripts, status: 201, auth: "Authorization: Bearer 424242", body: batch))
+        #expect(result["count"] as? Int == 2)
+        let updated = try #require(result["scripts"] as? [Object])
+        #expect(updated.compactMap { $0["id"] as? String }.sorted() == ["hologram", "lighting"])
+        let revision = try #require(updated.first { $0["id"] as? String == "hologram" })
+        #expect(revision["createdAt"] as? String == created)
+        #expect(revision["body"] as? String == "## Reveal\nTilt the glass.")
+
+        let markdown = "---\nid: camera\ncamera: both\n---\n## Framing\nMove closer."
+        let uploaded = try await object(request("POST", scripts, status: 201, body: markdown,
+                                                type: "text/markdown", title: "Camera angles"))
+        #expect(uploaded["id"] as? String == "camera")
+        #expect(uploaded["title"] as? String == "Camera angles")
+        #expect(uploaded["camera"] as? String == "both")
+        #expect(uploaded["body"] as? String == "## Framing\nMove closer.")
+        // Send only the headers: the server must reject this length before waiting for bytes.
+        try await request("POST", scripts, status: 413, length: 1_048_577)
+        try await request("POST", scripts, status: 400, body: #"{"id":"../evil","title":"Bad","body":"Text"}"#)
+        #expect(!FileManager.default.fileExists(atPath: libRoot.appending(path: "evil.json").path))
+        for method in ["GET", "DELETE"] {
+            let raw = "\(method) /api/scripts/..%2fsecret HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Witness-PIN: 424242\r\nConnection: close\r\n\r\n"
+            let rejected = try await rawHTTP(port: state.port, request: raw)
+            #expect(rejected.status == 400 || rejected.status == 403)
+        }
+        try await request("POST", "/api/takes", status: 405)
+
+        let listData = try await request("GET", scripts)
+        let list = try #require(try JSONSerialization.jsonObject(with: listData) as? [Object])
+        #expect(list.compactMap { $0["id"] as? String }.sorted() == ["camera", "hologram", "lighting"])
+        let takePath = "/api/takes/2026-12-28%2015.12.04.witness"
+        for item in list {
+            let expected = item["id"] as? String == "hologram" ? 1 : 0
+            #expect(item["takeCount"] as? Int == expected)
+            #expect(item["circledTakeCount"] as? Int == expected)
+            let takes = try #require(item["takes"] as? [Object])
+            #expect(takes.count == expected)
+            if let take = takes.first {
+                #expect(take["folderName"] as? String == folder)
+                #expect(take["takeNumber"] as? Int == 2)
+                #expect(take["duration"] as? Double == 46)
+                #expect(take["circled"] as? Bool == true)
+                #expect(take["downloadPath"] as? String == "\(takePath)/bundle.tar")
+            }
+        }
+        let detail = try await object(request("GET", hologram))
+        #expect(detail["body"] as? String == "## Reveal\nTilt the glass.")
+        #expect(detail["createdAt"] as? String == created)
+        let beats = try #require(detail["beats"] as? [Object])
+        #expect(beats.count == 1)
+        #expect(beats.first?["title"] as? String == "Reveal")
+        #expect(beats.first?["word_index"] as? Int == 0)
+        let linked = try #require((detail["takes"] as? [Object])?.first)
+        #expect(linked["downloadPath"] as? String == "\(takePath)/bundle.tar")
+        let path = try #require(linked["scriptSnapshotPath"] as? String)
+        #expect(path == "\(takePath)/files/slate/script.json")
+        let downloaded = try await request("GET", path)
+        let captured = try JSONDecoder().decode(ScriptSnapshot.self, from: downloaded)
+        #expect(captured == snapshot)
+
+        let archived = try await object(request("DELETE", "\(hologram)?archive=true"))
+        #expect(archived["archived"] as? Bool == true)
+        #expect(scriptStore.script(id: "hologram")?.isArchived == true)
+        let deleted = try await object(request("DELETE", hologram))
+        #expect(deleted["deleted"] as? Bool == true)
+        #expect(deleted["keptTakeCount"] as? Int == 1)
+        #expect(scriptStore.script(id: "hologram") == nil)
+        try await request("GET", hologram, status: 404)
+        #expect(FileManager.default.fileExists(atPath: bundle.path))
+        #expect(SafeJSON.readDictionary(from: infoURL)?["script_id"] as? String == "hologram")
+        let retained = try Data(contentsOf: snapshotURL)
+        #expect(retained == downloaded)
+        let verified = await ManifestEngine.verify(for: bundle)
+        #expect(verified.state == .valid)
+        let takeData = try await request("GET", "/api/takes")
+        let kept = try #require(try JSONSerialization.jsonObject(with: takeData) as? [Object])
+        #expect(kept.count == 1)
+        #expect(kept.first?["id"] as? String == folder)
+        #expect(kept.first?["script_id"] as? String == "hologram")
+        #expect(kept.first?["script_take_number"] as? Int == 2)
+    }
+
     @Test("MovieWriter writes fragmented .mov with sample cursors, 1 formatDescription, timescale 1_000_000, and patches tkhd")
     func movieWriterContract() async throws {
         let dir = try makeTempDir()

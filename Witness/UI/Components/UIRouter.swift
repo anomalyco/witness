@@ -52,10 +52,42 @@ enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
     #endif
 }
 
+/// Top-level Library segment filter.
+enum LibraryFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, scripts, takes, scans, light
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: "All"
+        case .scripts: "Scripts"
+        case .takes: "Takes"
+        case .scans: "Scans"
+        case .light: "Light"
+        }
+    }
+
+    func matches(_ bundle: RecordingBundle) -> Bool {
+        switch self {
+        case .all: true
+        case .scripts: bundle.scriptID != nil
+        case .takes: bundle.hasVideo && !bundle.isScan
+        case .scans: bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan || bundle.hasFaceScan
+        case .light: bundle.hasHDRI || bundle.hasCleanPlate
+        }
+    }
+}
+
 /// Screens pushed inside the Library sheet.
 enum LibraryRoute: Hashable, Sendable {
     case take(RecordingBundle)
     case files(RecordingBundle)
+    case script(String)
+}
+
+/// Screens pushed inside the Scripts sheet.
+enum ScriptRoute: Hashable, Sendable {
+    case detail(String)
 }
 
 /// Sheets presented on top of the Library, so Export returns to the take it came from.
@@ -92,6 +124,8 @@ enum ActiveSheet: Identifiable, Equatable {
     case flicker
     case calibration
     case prompter
+    case scripts
+    case scriptImport(PendingScriptImport)
     case library
     case export(RecordingBundle)
     case offload(RecordingBundle?)
@@ -105,6 +139,8 @@ enum ActiveSheet: Identifiable, Equatable {
         case .flicker: "flicker"
         case .calibration: "calibration"
         case .prompter: "prompter"
+        case .scripts: "scripts"
+        case .scriptImport(let pending): "script_import_\(pending.id.uuidString)"
         case .library: "library"
         case .export(let b): "export_\(b.id)"
         case .offload(let b): "offload_\(b?.id ?? "all")"
@@ -117,7 +153,7 @@ enum ActiveSheet: Identifiable, Equatable {
         switch self {
         case .library, .export, .offload, .settings:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport:
             false
         }
     }
@@ -165,8 +201,11 @@ final class WitnessRouter {
     var activeCover: ActiveCover?
     var showOnboarding: Bool = false
     var onboardingStep: OnboardingStep = .welcome
+    var libraryFilter: LibraryFilter = .all
     var libraryPath: [LibraryRoute] = []
     var librarySheet: LibrarySheet?
+    var scriptsPath: [ScriptRoute] = []
+    var showPrompterControls: Bool = false
     var inspectorTab: InspectorTab = .preview
     /// Tab asked for by `openInspector`. nil lets the take choose.
     var requestedInspectorTab: InspectorTab?
@@ -346,10 +385,47 @@ final class WitnessRouter {
         }
     }
 
-    func openLibrary() {
+    func openLibrary(filter: LibraryFilter? = nil) {
+        if let filter { libraryFilter = filter }
         requestedInspectorTab = nil
         libraryPath = []
         openSheet(.library)
+    }
+
+    func openScripts(scriptID: String? = nil) {
+        scriptsPath = scriptID.map { [.detail($0)] } ?? []
+        openSheet(.scripts)
+    }
+
+    /// Opens a script project in-place when inside Library, otherwise inside the Scripts sheet.
+    func openScriptDetail(_ scriptID: String) {
+        if activeSheet == .library {
+            librarySheet = nil
+            if libraryPath.last == .script(scriptID) { return }
+            if let idx = libraryPath.lastIndex(of: .script(scriptID)) {
+                libraryPath = Array(libraryPath.prefix(through: idx))
+            } else {
+                libraryPath.append(.script(scriptID))
+            }
+        } else {
+            openScripts(scriptID: scriptID)
+        }
+    }
+
+    /// Opens a take from a Script Project so Back returns directly to that Script Project.
+    func openScriptTake(_ bundle: RecordingBundle, fromScriptID scriptID: String) {
+        requestedInspectorTab = nil
+        if activeSheet == .library {
+            librarySheet = nil
+            libraryPath.append(.take(bundle))
+        } else {
+            libraryPath = [.script(scriptID), .take(bundle)]
+            openSheet(.library)
+        }
+    }
+
+    func openScriptImport(_ pending: PendingScriptImport) {
+        openSheet(.scriptImport(pending))
     }
 
     /// Opens a take inside the Library, so Back always leads to every recording.
@@ -382,11 +458,11 @@ final class WitnessRouter {
     }
     func openExport(_ bundle: RecordingBundle, expanded: Bool = false) {
         exportExpanded = expanded
-        if activeSheet == .library { librarySheet = .export(bundle) } else { openSheet(.export(bundle)) }
+        if activeSheet == .library || activeSheet == .scripts { librarySheet = .export(bundle) } else { openSheet(.export(bundle)) }
     }
 
     func openOffload(_ bundle: RecordingBundle? = nil) {
-        if activeSheet == .library { librarySheet = .offload(bundle) } else { openSheet(.offload(bundle)) }
+        if activeSheet == .library || activeSheet == .scripts { librarySheet = .offload(bundle) } else { openSheet(.offload(bundle)) }
     }
 
     func openSettings(_ page: SettingsPage? = nil) {

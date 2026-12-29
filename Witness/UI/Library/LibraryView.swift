@@ -8,11 +8,10 @@ import QuickLookThumbnailing
 /// its title, toolbar and search.
 struct LibraryView: View {
     let store: WitnessStore
-    let router: WitnessRouter
+    @Bindable var router: WitnessRouter
 
     @AppStorage(WitnessRouter.libraryListKey) private var showsList = false
     @State private var query = ""
-    @State private var filter: LibraryFilter = .all
     @State private var refinement: LibraryRefinement = .none
     @State private var prompt = RecordingPromptState()
     @State private var confirmsDeleteEmpty = false
@@ -30,15 +29,17 @@ struct LibraryView: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var showsScripts: Bool { router.libraryFilter == .scripts }
+
     private var emptyCount: Int {
         store.recordings.reduce(0) { $0 + (BundleLibrary.isEmptyBundle($1) ? 1 : 0) }
     }
 
     private var shownRecordings: [RecordingBundle] {
-        let tokens = trimmedQuery.split(whereSeparator: \.isWhitespace).map(String.init)
+        let tokens = searchTokens
         return store.recordings
             .filter { bundle in
-                filter.matches(bundle)
+                router.libraryFilter.matches(bundle)
                     && refinement.matches(bundle)
                     && tokens.allSatisfy { matches($0, bundle) }
             }
@@ -49,17 +50,18 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        content(shownRecordings)
+        content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaBar(edge: .top, spacing: 0) {
-                if !store.recordings.isEmpty {
+                // Any filter but All keeps its way back, even with nothing to show.
+                if !store.recordings.isEmpty || !store.scripts.isEmpty || router.libraryFilter != .all {
                     filterBar
                 }
             }
             .overlay(alignment: .top) { LibraryToast(store: store) }
             .navigationTitle("Library")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Search recordings")
+            .searchable(text: $query, prompt: Text(showsScripts ? "Search scripts" : "Search recordings"))
             .toolbar { toolbarContent }
             .modifier(RecordingPrompts(store: store, state: $prompt))
             .alert("Delete Empty Recordings?", isPresented: $confirmsDeleteEmpty) {
@@ -72,8 +74,12 @@ struct LibraryView: View {
                 store.backend?.refreshStorageTargets()
                 await store.backend?.refreshLibrary()
             }
+            .task { await store.backend?.refreshScripts() }
             .onChange(of: store.recordings) { _, recordings in
                 leaveMissingRecordings(recordings)
+            }
+            .onChange(of: store.scripts) { old, scripts in
+                leaveDeletedScripts(old, scripts)
             }
     }
 
@@ -87,6 +93,14 @@ struct LibraryView: View {
             }
             .accessibilityIdentifier("library.close")
         }
+        if showsScripts {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Manage") { router.openScripts() }
+                    .accessibilityLabel("Manage Scripts")
+                    .accessibilityIdentifier("library.scripts.manage")
+            }
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        }
         ToolbarItem(placement: .topBarTrailing) {
             moreMenu
         }
@@ -96,11 +110,13 @@ struct LibraryView: View {
         let empties = emptyCount
 
         return Menu {
-            Picker("View As", selection: $showsList.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
-                Label("Grid", systemImage: "square.grid.2x2").tag(false)
-                Label("List", systemImage: "list.bullet").tag(true)
+            if !showsScripts {
+                Picker("View As", selection: $showsList.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
+                    Label("Grid", systemImage: "square.grid.2x2").tag(false)
+                    Label("List", systemImage: "list.bullet").tag(true)
+                }
+                .pickerStyle(.inline)
             }
-            .pickerStyle(.inline)
 
             Picker("Show Only", systemImage: "line.3.horizontal.decrease", selection: $refinement) {
                 ForEach(LibraryRefinement.allCases) { item in
@@ -114,6 +130,10 @@ struct LibraryView: View {
             }
 
             Section {
+                Button("Scripts", systemImage: "text.alignleft") {
+                    router.openScripts()
+                }
+                .accessibilityIdentifier("library.open_scripts")
                 Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") {
                     router.openOffload(nil)
                 }
@@ -165,7 +185,7 @@ struct LibraryView: View {
 
     private var filterBar: some View {
         VStack(spacing: 0) {
-            Picker("Show", selection: $filter.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
+            Picker("Show", selection: $router.libraryFilter.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
                 ForEach(LibraryFilter.allCases) { item in
                     Text(item.label).tag(item)
                 }
@@ -201,7 +221,16 @@ struct LibraryView: View {
     // MARK: Content
 
     @ViewBuilder
-    private func content(_ shown: [RecordingBundle]) -> some View {
+    private var content: some View {
+        if showsScripts {
+            scriptsContent
+        } else {
+            recordingsContent(shownRecordings)
+        }
+    }
+
+    @ViewBuilder
+    private func recordingsContent(_ shown: [RecordingBundle]) -> some View {
         if store.recordings.isEmpty {
             if store.isLoadingLibrary {
                 ProgressView()
@@ -320,6 +349,223 @@ struct LibraryView: View {
             .accessibilityIdentifier("library.footer")
     }
 
+    // MARK: Scripts
+
+    private var searchTokens: [String] {
+        trimmedQuery.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Saved scripts with their takes, then takes whose script has been deleted.
+    private var scriptGroups: (saved: [ScriptGroup], removed: [ScriptGroup]) {
+        let tokens = searchTokens
+        let linked = Dictionary(grouping: store.recordings.filter { $0.scriptID != nil }) { $0.scriptID ?? "" }
+
+        func group(_ id: String, script: ScriptProject?) -> ScriptGroup? {
+            let takes = ScriptTakeHelper.takes(for: id, in: linked[id] ?? [])
+            let shown = takes.filter { refinement.matches($0) }
+            guard refinement == .none || !shown.isEmpty else { return nil }
+            let title = script?.title ?? takes.last?.scriptTitle ?? "Script"
+            var words: [String] = [title, script?.body ?? "", script?.notes ?? ""]
+            for take in takes {
+                words.append(take.displayTitle(for: store.setupMode))
+                words.append(take.notes)
+            }
+            guard tokens.allSatisfy({ token in
+                words.contains { $0.localizedCaseInsensitiveContains(token) }
+            }) else { return nil }
+            return ScriptGroup(id: id, title: title, script: script, takes: takes, shownTakes: shown)
+        }
+
+        let saved = store.scripts.filter { !$0.isArchived }.compactMap { group($0.id, script: $0) }
+        // Until scripts have loaded, every linked take would look like it lost its script.
+        guard !(store.isLoadingScripts && store.scripts.isEmpty) else { return (saved, []) }
+        let known = Set(store.scripts.map(\.id))
+        let removed = linked.keys
+            .filter { !known.contains($0) }
+            .compactMap { group($0, script: nil) }
+            .sorted { lhs, rhs in
+                let left = lhs.takes.map(\.date).max() ?? .distantPast
+                let right = rhs.takes.map(\.date).max() ?? .distantPast
+                return left == right ? lhs.id < rhs.id : left > right
+            }
+        return (saved, removed)
+    }
+
+    @ViewBuilder
+    private var scriptsContent: some View {
+        let groups = scriptGroups
+        if !groups.saved.isEmpty || !groups.removed.isEmpty {
+            scriptShelves(saved: groups.saved, removed: groups.removed)
+        } else if !trimmedQuery.isEmpty || refinement != .none {
+            noMatches
+        } else if store.isLoadingScripts {
+            ProgressView()
+                .accessibilityLabel("Loading scripts")
+        } else {
+            noScripts
+        }
+    }
+
+    private func scriptShelves(saved: [ScriptGroup], removed: [ScriptGroup]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 24) {
+                notices
+                    .padding(.horizontal, 16)
+
+                ForEach(saved) { scriptShelf($0) }
+
+                if !removed.isEmpty {
+                    Text("Removed Scripts")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(removed) { scriptShelf($0) }
+                }
+
+                scriptsFooter(saved: saved, removed: removed)
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .all)
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable {
+            await store.backend?.refreshLibrary()
+            await store.backend?.refreshScripts()
+        }
+        .accessibilityIdentifier("library.scripts")
+    }
+
+    private func scriptShelf(_ group: ScriptGroup) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let script = group.script {
+                Button {
+                    router.libraryPath.append(.script(script.id))
+                } label: {
+                    HStack(spacing: 12) {
+                        scriptHeader(group)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(group.spoken)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier("library.script.\(script.id)")
+                .padding(.horizontal, 16)
+
+                if group.takes.isEmpty {
+                    unrecordedRow(script)
+                        .padding(.horizontal, 16)
+                }
+            } else {
+                scriptHeader(group)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(group.spoken)
+                    .padding(.horizontal, 16)
+            }
+
+            if !group.shownTakes.isEmpty {
+                takeStrip(group.shownTakes)
+            }
+        }
+    }
+
+    private func scriptHeader(_ group: ScriptGroup) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(group.title)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            group.factLine
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: WT.hitMin, alignment: .leading)
+    }
+
+    private func unrecordedRow(_ script: ScriptProject) -> some View {
+        HStack(spacing: 12) {
+            Text(script.openingPreview)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                store.backend?.activateScriptForRecording(script)
+                router.dismissAll()
+            } label: {
+                Text("Record")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.quaternary, in: .capsule)
+                    .frame(minHeight: WT.hitMin)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(WitnessPressStyle())
+            .disabled(store.phase.isBusy)
+            .accessibilityLabel("Record \(script.title)")
+            .accessibilityIdentifier("library.script.record.\(script.id)")
+        }
+    }
+
+    private func takeStrip(_ takes: [RecordingBundle]) -> some View {
+        ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: 10) {
+                ForEach(takes) { bundle in
+                    Button {
+                        router.pushTake(bundle)
+                    } label: {
+                        ScriptTakeTile(store: store, bundle: bundle)
+                    }
+                    .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
+                    .contextMenu { actions(for: bundle) }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("library.script.take.\(bundle.name)")
+                }
+            }
+        }
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+        .scrollIndicators(.hidden)
+    }
+
+    private func scriptsFooter(saved: [ScriptGroup], removed: [ScriptGroup]) -> some View {
+        let takes = (saved + removed).reduce(0) { $0 + $1.shownTakes.count }
+        var parts: [String] = []
+        if !saved.isEmpty { parts.append("\(saved.count) \(saved.count == 1 ? "script" : "scripts")") }
+        if takes > 0 { parts.append("\(takes) \(takes == 1 ? "take" : "takes")") }
+        return Text(parts.joined(separator: " · "))
+            .font(.footnote)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .accessibilityIdentifier("library.scripts.footer")
+    }
+
+    private var noScripts: some View {
+        ContentUnavailableView {
+            Label("No Scripts", systemImage: "text.alignleft")
+        } description: {
+            Text("Saved scripts group every take you record for them.")
+        } actions: {
+            Button("Open Scripts") { router.openScripts() }
+                .witnessProminent()
+                .accessibilityIdentifier("library.scripts.open")
+        }
+        .accessibilityIdentifier("library.scripts.empty")
+    }
+
     // MARK: Notices
 
     /// Shown only when there is something to act on.
@@ -386,14 +632,18 @@ struct LibraryView: View {
                 systemImage: trimmedQuery.isEmpty ? "square.stack" : "magnifyingglass"
             )
         } description: {
-            Text(trimmedQuery.isEmpty
-                ? "No recordings match this filter."
-                : "Check the spelling or try another word.")
+            if !trimmedQuery.isEmpty {
+                Text("Check the spelling or try another word.")
+            } else if showsScripts {
+                Text("No scripts match this filter.")
+            } else {
+                Text("No recordings match this filter.")
+            }
         } actions: {
-            Button("Show All Recordings") {
+            Button(showsScripts ? "Show All Scripts" : "Show All Recordings") {
                 withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
                     query = ""
-                    filter = .all
+                    if !showsScripts { router.libraryFilter = .all }
                     refinement = .none
                 }
             }
@@ -420,7 +670,7 @@ struct LibraryView: View {
     }
 
     private func circleSymbol(_ bundle: RecordingBundle) -> String {
-        bundle.flagged ? "circle.slash" : "checkmark.circle"
+        bundle.flagged ? "star.slash" : "star"
     }
 
     private func toggleCircle(_ bundle: RecordingBundle) {
@@ -442,12 +692,28 @@ struct LibraryView: View {
     private func leaveMissingRecordings(_ recordings: [RecordingBundle]) {
         guard !store.isLoadingLibrary, !router.libraryPath.isEmpty else { return }
         let ids = Set(recordings.map(\.id))
-        let isGone = router.libraryPath.contains { route in
+        leaveRoutes { route in
             switch route {
             case .take(let bundle), .files(let bundle): !ids.contains(bundle.id)
+            case .script: false
             }
         }
-        if isGone { router.libraryPath = [] }
+    }
+
+    /// Steps back when an open script has been deleted.
+    private func leaveDeletedScripts(_ old: [ScriptProject], _ new: [ScriptProject]) {
+        guard !router.libraryPath.isEmpty else { return }
+        let deleted = Set(old.map(\.id)).subtracting(new.map(\.id))
+        leaveRoutes { route in
+            if case .script(let id) = route { return deleted.contains(id) }
+            return false
+        }
+    }
+
+    /// Goes back to the screen before the first one that is gone.
+    private func leaveRoutes(where isGone: (LibraryRoute) -> Bool) {
+        guard let index = router.libraryPath.firstIndex(where: isGone) else { return }
+        router.libraryPath = Array(router.libraryPath.prefix(index))
     }
 
     #if DEBUG || targetEnvironment(simulator)
@@ -465,7 +731,7 @@ struct LibraryView: View {
     private func matches(_ token: String, _ bundle: RecordingBundle) -> Bool {
         let words = [
             bundle.displayTitle(for: store.setupMode), bundle.contentsLine, bundle.slateCode ?? "",
-            bundle.notes, bundle.name, bundle.formatSummary,
+            bundle.notes, bundle.name, bundle.formatSummary, bundle.scriptTitle ?? "", bundle.scriptID ?? "",
         ]
         return words.contains { $0.localizedCaseInsensitiveContains(token) }
     }
@@ -487,29 +753,6 @@ struct LibraryView: View {
 }
 
 // MARK: - Filters
-
-private enum LibraryFilter: String, CaseIterable, Identifiable {
-    case all, takes, scans, light
-
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .all: "All"
-        case .takes: "Takes"
-        case .scans: "Scans"
-        case .light: "Light"
-        }
-    }
-
-    func matches(_ bundle: RecordingBundle) -> Bool {
-        switch self {
-        case .all: true
-        case .takes: bundle.hasVideo && !bundle.isScan
-        case .scans: bundle.hasMesh || bundle.hasObjectScan || bundle.hasRoomPlan || bundle.hasFaceScan
-        case .light: bundle.hasHDRI || bundle.hasCleanPlate
-        }
-    }
-}
 
 /// Less common filters, kept in the menu.
 private enum LibraryRefinement: String, CaseIterable, Identifiable {
@@ -551,6 +794,9 @@ private struct RecordingFacts {
         bundle.health != .clean || bundle.unfinished
     }
 
+    /// Keeps "Take 2" in view when a long script title is cut.
+    var truncation: Text.TruncationMode { bundle.scriptID == nil ? .tail : .middle }
+
     var length: String? {
         guard bundle.durationSeconds.isFinite, bundle.durationSeconds > 0 else { return nil }
         return Formatters.duration(bundle.durationSeconds)
@@ -589,6 +835,68 @@ private struct RecordingFacts {
     }
 }
 
+// MARK: - Script groups
+
+/// One script and the takes recorded for it.
+private struct ScriptGroup: Identifiable {
+    let id: String
+    let title: String
+    /// nil once the script has been deleted. Its takes stay.
+    let script: ScriptProject?
+    let takes: [RecordingBundle]
+    /// The takes left after Show Only.
+    let shownTakes: [RecordingBundle]
+
+    private var circledCount: Int {
+        takes.reduce(0) { $0 + ($1.flagged ? 1 : 0) }
+    }
+
+    private var facts: String {
+        let count = takes.isEmpty ? "Not recorded" : "\(takes.count) \(takes.count == 1 ? "take" : "takes")"
+        return [script?.estimatedReadTimeLabel, count].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// "~0:45 · 3 takes · 1 ★"
+    var factLine: Text {
+        let circled = circledCount
+        guard circled > 0 else { return Text(facts) }
+        return Text("\(facts) · \(circled) \(Image(systemName: "star.fill"))")
+    }
+
+    var spoken: String {
+        let circled = circledCount
+        return [title, facts, circled > 0 ? "\(circled) circled" : nil].compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+private struct ScriptTakeTile: View {
+    let store: WitnessStore
+    let bundle: RecordingBundle
+
+    @ScaledMetric(relativeTo: .footnote) private var width: CGFloat = 129
+
+    var body: some View {
+        let facts = RecordingFacts(bundle, setup: store.setupMode)
+
+        VStack(alignment: .leading, spacing: 6) {
+            RecordingPicture(store: store, bundle: bundle, cornerRadius: 12) {
+                PosterMarks(bundle: bundle, badge: facts.badge)
+            }
+            .aspectRatio(4.0 / 3.0, contentMode: .fit)
+
+            Text(bundle.scriptTakeNumber.map { "Take \($0)" } ?? facts.title)
+                .font(.footnote.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.horizontal, 2)
+        }
+        .frame(width: width)
+        .contentShape(.rect)
+        .contentShape(.contextMenuPreview, .rect(cornerRadius: 12, style: .continuous))
+    }
+}
+
 // MARK: - Poster
 
 private struct PosterCard: View {
@@ -609,6 +917,7 @@ private struct PosterCard: View {
                     Text(facts.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
+                        .truncationMode(facts.truncation)
                     Spacer(minLength: 0)
                     Text(facts.day)
                         .font(.caption)
@@ -641,7 +950,7 @@ private struct PosterMarks: View {
         if hasMarks {
             HStack(spacing: 6) {
                 if bundle.flagged {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: "star.fill")
                         .foregroundStyle(.white)
                 }
                 if RecordingFacts.needsAttention(bundle) {
@@ -693,8 +1002,9 @@ private struct RecordingRow: View {
                     Text(facts.title)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Color.primary)
+                        .truncationMode(facts.truncation)
                     if bundle.flagged {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: "star.fill")
                             .foregroundStyle(Color.primary)
                     }
                     if RecordingFacts.needsAttention(bundle) {

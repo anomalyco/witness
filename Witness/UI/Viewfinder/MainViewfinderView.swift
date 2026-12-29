@@ -100,8 +100,34 @@ struct MainViewfinderView: View {
     }
 
     private var showsPrompter: Bool {
-        guard store.setup.script.on, !isAudioStage, !store.survey.active, store.vfIsFilmMode else { return false }
-        return store.isFront || store.setup.beside || !store.prompter.script.isEmpty
+        store.setup.script.on && !isAudioStage && !store.survey.active && store.vfIsFilmMode
+    }
+
+    /// The teleprompter sits by the lens. With another camera it joins the bottom stack instead.
+    private var docksPrompter: Bool { showsPrompter && !store.setup.beside }
+
+    /// Script controls and the Controls panel share the same space in landscape, so only one is ever open.
+    private var prompterControls: Binding<Bool> {
+        Binding(
+            get: { router.showPrompterControls && !router.isControlsOpen },
+            set: { isShown in
+                if isShown { router.closeControls() }
+                router.showPrompterControls = isShown
+            }
+        )
+    }
+
+    /// Room the teleprompter takes beside the lens. Zero without a script, so nothing else moves.
+    private func prompterInsets(isLandscape: Bool) -> EdgeInsets {
+        guard docksPrompter, isLandscape || !router.isControlsOpen else { return EdgeInsets() }
+        if isLandscape {
+            let width = PrompterOverlay.landscapeCardWidth + 14
+            return router.isLandscapeLeft
+                ? EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: width)
+                : EdgeInsets(top: 0, leading: width, bottom: 0, trailing: 0)
+        }
+        let height = PrompterOverlay.cardHeight(textSize: store.setup.script.size, isLandscape: false)
+        return EdgeInsets(top: height + 8, leading: 0, bottom: 0, trailing: 0)
     }
 
     private var isPreviewPaused: Bool {
@@ -405,9 +431,11 @@ struct MainViewfinderView: View {
                     topBar
                     messageSlot
                         .padding(.top, 8)
-                    if showsPrompter && !store.setup.beside {
+                    if docksPrompter {
+                        // An empty message slot already leaves 8 pt under the top bar.
                         prompter(isLandscape: false, isLandscapeLeft: false)
-                            .padding(.top, 8)
+                            .padding(.top, isMessageSlotEmpty ? 0 : 8)
+                            .layoutPriority(1)
                     }
                     if isAudioStage {
                         audioStage
@@ -462,19 +490,18 @@ struct MainViewfinderView: View {
                 topBar
                 messageSlot
                     .padding(.top, 6)
-                if showsPrompter && !store.setup.beside {
-                    prompter(isLandscape: true, isLandscapeLeft: shutterOnLeft)
-                        .frame(maxWidth: 360)
-                        .frame(maxWidth: .infinity, alignment: shutterOnLeft ? .trailing : .leading)
-                        .padding(.top, 6)
-                }
-                if isAudioStage {
-                    audioStage
-                        .padding(.top, 4)
+                if docksPrompter {
+                    landscapePrompterRow(lensOnRight: shutterOnLeft)
+                        .padding(.top, isMessageSlotEmpty ? 0 : 6)
                 } else {
-                    Spacer(minLength: 6)
+                    if isAudioStage {
+                        audioStage
+                            .padding(.top, 4)
+                    } else {
+                        Spacer(minLength: 6)
+                    }
+                    bottomStack(isLandscape: true)
                 }
-                bottomStack(isLandscape: true)
             }
             .padding(.leading, shutterOnLeft ? side : panelSide)
             .padding(.trailing, shutterOnLeft ? panelSide : side)
@@ -495,6 +522,30 @@ struct MainViewfinderView: View {
                     .transition(reduceMotion ? .opacity : .move(edge: shutterOnLeft ? .trailing : .leading))
             }
         }
+    }
+
+    /// The teleprompter by the lens and the bottom stack beside it, so the two can never overlap.
+    private func landscapePrompterRow(lensOnRight: Bool) -> some View {
+        HStack(alignment: .top, spacing: Self.stackSpacing) {
+            if !lensOnRight {
+                prompter(isLandscape: true, isLandscapeLeft: false)
+                    .layoutPriority(1)
+            }
+            if router.isControlsOpen || prompterControls.wrappedValue {
+                Spacer(minLength: 0)
+            } else {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    bottomStack(isLandscape: true)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if lensOnRight {
+                prompter(isLandscape: true, isLandscapeLeft: true)
+                    .layoutPriority(1)
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private var landscapeColumn: some View {
@@ -684,6 +735,10 @@ struct MainViewfinderView: View {
         return nil
     }
 
+    private var isMessageSlotEmpty: Bool {
+        message == nil && !(isIdleChrome && (store.mode == .doItAll || store.appendTarget != nil))
+    }
+
     @ViewBuilder
     private var messageSlot: some View {
         VStack(spacing: 8) {
@@ -739,17 +794,24 @@ struct MainViewfinderView: View {
             }
 
             if let banner = store.postTakeBanner, isIdleChrome {
+                let liveRecording = store.recordings.first { $0.id == banner.recording.id } ?? banner.recording
                 PostTakeToast(
                     banner: banner,
                     title: banner.recording.displayTitle(for: store.setupMode),
+                    isKept: liveRecording.flagged,
                     onView: {
                         store.postTakeBanner = nil
-                        router.openInspector(banner.recording)
+                        router.openInspector(liveRecording)
                     },
                     onAddScan: {
                         store.postTakeBanner = nil
                         store.backend?.startPostTakeScan(for: banner.recording)
                     },
+                    onToggleKeep: {
+                        WT.hapticSelect()
+                        Task { await store.backend?.toggleFlag(liveRecording) }
+                    },
+                    onNextTake: { startNextTake(after: banner) },
                     onDismiss: {
                         if store.postTakeBanner?.id == banner.id { store.postTakeBanner = nil }
                     }
@@ -804,11 +866,29 @@ struct MainViewfinderView: View {
     private func prompter(isLandscape: Bool, isLandscapeLeft: Bool) -> some View {
         PrompterOverlay(
             store: store,
+            showControls: prompterControls,
             isOtherCameraMode: store.setup.beside,
             isLandscape: isLandscape,
             isLandscapeLeft: isLandscapeLeft,
-            onEdit: { router.openSheet(.prompter) }
+            onOpenScript: { router.openScripts(scriptID: store.activeScriptID) },
+            onClose: {
+                router.showPrompterControls = false
+                store.backend?.deactivateScript()
+            }
         )
+    }
+
+    private func startNextTake(after banner: PostTakeBanner) {
+        WT.hapticLight()
+        store.postTakeBanner = nil
+        router.showPrompterControls = false
+        // The script may have been closed since. Without this the next take would lose its link to it.
+        if let id = banner.scriptID, !store.setup.script.on || store.activeScriptID != id,
+           let script = store.scripts.first(where: { $0.id == id }) {
+            store.backend?.activateScriptForRecording(script)
+        }
+        store.backend?.prompterReset()
+        store.backend?.triggerPrimaryAction()
     }
 
     private var audioStage: some View {
@@ -890,6 +970,7 @@ struct MainViewfinderView: View {
         }
         cfg.holdLastFrame = !store.isSimulated && !isPreviewPaused && store.sessionError == nil && expectsMetalLiveFrame
         let transitioning = isPreviewTransitioning
+        let script = prompterInsets(isLandscape: isLandscape)
 
         return ZStack {
             // Sized to the picture itself, so overlays and tap to focus line up with it exactly.
@@ -980,10 +1061,10 @@ struct MainViewfinderView: View {
                         in: fitted.size,
                         isLandscape: isLandscape,
                         insets: EdgeInsets(
-                            top: insets.top + (message == nil ? 0 : WT.hitMin + 8),
-                            leading: insets.leading,
+                            top: insets.top + (message == nil ? 0 : WT.hitMin + 8) + script.top,
+                            leading: insets.leading + script.leading,
                             bottom: insets.bottom,
-                            trailing: insets.trailing
+                            trailing: insets.trailing + script.trailing
                         )
                     )
                 }
@@ -996,6 +1077,7 @@ struct MainViewfinderView: View {
                         .contentTransition(.numericText(countsDown: true))
                         .frame(width: 148, height: 148)
                         .glassEffect(WT.chromeGlass, in: .circle)
+                        .offset(x: (script.leading - script.trailing) / 2, y: script.top / 2)
                         .allowsHitTesting(false)
                         .accessibilityLabel("Countdown \(n)")
                         .accessibilityIdentifier("vf.countdown")
@@ -1330,7 +1412,7 @@ struct MainViewfinderView: View {
         case "settings", "open_settings": WT.openAppSettings()
         case "audio", "mic": router.openSheet(.audio)
         case "flicker": router.openSheet(.flicker)
-        case "script", "prompter": router.openSheet(.prompter)
+        case "script", "prompter": router.openScripts(scriptID: store.activeScriptID)
         case "calibration": router.openSheet(.calibration)
         case "storage": router.openSettings()
         case "mic_modes": store.backend?.showSystemMicModePicker()

@@ -373,6 +373,9 @@ struct PostTakeBanner: Equatable, Identifiable, Sendable {
     var offerScanAfter: Bool = false
     var offerRoomTone: Bool = false
     var expiresAt: Date = Date().addingTimeInterval(8)
+    var scriptID: String? = nil
+    var scriptTitle: String? = nil
+    var scriptTakeNumber: Int? = nil
 }
 
 struct VFXMarker: Codable, Equatable, Identifiable, Sendable {
@@ -878,8 +881,18 @@ struct PrompterState: Equatable, Sendable {
     var script: String = ""
     var words: [String] = []
     var currentWordIndex: Int = 0
+    /// Smooth fractional word index used for steady auto-scroll.
+    var wordProgress: Double = 0
     var isListening: Bool = false
     var isRunning: Bool = false
+    var isPaused: Bool = false
+    /// True when Voice-Follow automatically fell back to Auto-Scroll (unavailable, missing model, or no permission).
+    var isUsingAutoFallback: Bool = false
+    /// "voice", "auto", "voice_fallback_auto", or "tap".
+    var effectiveScrollMode: String = "voice"
+    var beats: [ScriptBeat] = []
+    var activeBeatIndex: Int? = nil
+    var speechModel: SpeechModelUIState = .unknown
     var statusNote: String?
     var pendingCue: String? // "ride", "doors"
 }
@@ -1134,6 +1147,10 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var primaryVideoURL: URL?
     var primaryColorSpace: ColorDescriptor.Space
     var hasBothCameras: Bool = false
+    /// Additive optional script-project link fields (`info.json` version 2).
+    var scriptID: String? = nil
+    var scriptTitle: String? = nil
+    var scriptTakeNumber: Int? = nil
 }
 
 struct RecordingDetail: Equatable, Sendable {
@@ -1176,6 +1193,7 @@ struct RecordingDetail: Equatable, Sendable {
     var schemaVersion: String
     var cameraMetadata: [String: [String: String]] // per camera role display key-values
     var firstHostTime: Double
+    var scriptSnapshot: ScriptSnapshot? = nil
 }
 
 struct DepthFrameData: Equatable, Sendable {
@@ -1374,6 +1392,8 @@ struct LaunchOptions: Equatable, Sendable {
     var frameGuide: Setup.Screen.Frame?
     var tallSheet = false
     var setupMode: AppSetupMode? // -setup companion|solo|scan
+    var scriptID: String? // -script <id>
+    var prompterWord: Int? // -word <n>
 
     static func current(args: [String] = ProcessInfo.processInfo.arguments) -> LaunchOptions {
         var o = LaunchOptions()
@@ -1417,6 +1437,8 @@ struct LaunchOptions: Equatable, Sendable {
         o.reelPath = val("-reel")
         o.spacePath = val("-space")
         o.gearPath = val("-gear")
+        o.scriptID = val("-script")
+        o.prompterWord = val("-word").flatMap(Int.init).map { max(0, $0) }
         #endif
         return o
     }

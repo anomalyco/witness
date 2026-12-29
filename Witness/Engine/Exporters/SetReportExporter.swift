@@ -129,6 +129,12 @@ struct SetReport: Sendable {
             add("VFX supervisor", s.vfxSup)
             add("Filter", s.filter)
         }
+        if let scriptTitle = bundle.scriptTitle, !scriptTitle.isEmpty {
+            add("Script", scriptTitle)
+        }
+        if let takeNum = bundle.scriptTakeNumber {
+            add("Script take", "Take \(takeNum)")
+        }
         add("Camera height", surveyHeight.map { "\(trimmed($0, 2)) m (\(feetInches($0)))" })
         if let sun = detail.sun {
             let clean = LocationScrubber.publicSun(sun)

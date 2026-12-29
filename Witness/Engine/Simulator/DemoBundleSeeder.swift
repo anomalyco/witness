@@ -727,6 +727,162 @@ actor DemoBundleSeeder {
         }
     }
 
+    private var inFlightScriptsTask: Task<Void, Never>?
+
+    func seedDemoScriptsIfNeeded(in root: URL, includeScriptTakes: Bool = true, force: Bool = false) async {
+        while let active = inFlightScriptsTask {
+            await active.value
+            if inFlightScriptsTask == active { inFlightScriptsTask = nil }
+        }
+        let task = Task {
+            await Self.performScriptSeed(in: root, includeScriptTakes: includeScriptTakes, force: force)
+        }
+        inFlightScriptsTask = task
+        await task.value
+        if inFlightScriptsTask == task { inFlightScriptsTask = nil }
+    }
+
+    private static func performScriptSeed(in root: URL, includeScriptTakes: Bool, force: Bool) async {
+        let store = ScriptStore(documentsRoot: root)
+        let now = Date.now
+        let created = now.addingTimeInterval(-172_800)
+        let backgrounds = ScriptProject(
+            id: "why-fake-backgrounds-look-fake", title: "Why Fake Backgrounds Look Fake",
+            body: """
+            ## Hook
+            Look at the gap under this door. That little strip of black is giving away the entire shot.
+            [Cut to raw plate]
+
+            ## Black Levels
+            We shot the actor on a stage and added the hallway later. Look at the shadows in his jacket. Even the darkest folds have a little blue in them. I’ll lift the blacks in the hallway and cool them down until they match.
+
+            ## Edge Light
+            [Hold up chrome ball]
+            See that white rectangle in the ball? That’s our softbox. It’s catching his left shoulder, so I’m putting a window on that side of the hallway.
+
+            ## Wrap
+            [Split screen: before and after]
+            Watch the door again. The door hasn’t moved an inch. But now I believe he could turn around and open it.
+            """,
+            notes: "Hold up the grey and chrome ball during the lighting beat.",
+            camera: .front, wpm: 145, createdAt: created, updatedAt: now.addingTimeInterval(-600)
+        )
+        let hologram = ScriptProject(
+            id: "forty-cent-hologram-prop", title: "The $0.40 Hologram Prop",
+            body: """
+            ## Hook
+            That little spinning planet above my hand cost forty cents. That’s what I paid for this scrap of acrylic.
+
+            ## The Trick
+            [Tilt clear acrylic sheet]
+            My phone is lying flat on the table, playing the animation against black. Tip the acrylic halfway toward the camera and the reflection stands straight up. The camera can see straight through the rest.
+
+            ## On Camera
+            [Dim desk lamp]
+            I’m cutting the light on the table so you lose the edges of the plastic. Now I can slide my hand right under the planet.
+            """,
+            notes: "Angle the clear acrylic sheet 45° away from the window.",
+            camera: .both, wpm: 140, createdAt: created, updatedAt: now.addingTimeInterval(-7_200)
+        )
+        let handheld = ScriptProject(
+            id: "matching-handheld-lens-shake", title: "Matching Handheld Lens Shake",
+            body: """
+            ## Hook
+            Watch the corner of this sign when I pick up the camera. It slips off the wall for two frames, then pops right back into place.
+
+            ## Rolling Shutter
+            [Show tracked wireframe]
+            The track is solid. But the phone reads the top of the frame before the bottom, so the doorframe leans as I pan.
+
+            ## Fix
+            I’ll skew the sign until its edge follows the doorframe. Now scrub back through the shake. It sticks.
+            """,
+            notes: "Start with the phone on the desk, then pick it up.",
+            camera: .front, wpm: 135, createdAt: created, updatedAt: now.addingTimeInterval(-86_400)
+        )
+        for script in [backgrounds, hologram, handheld] where force || store.script(id: script.id) == nil {
+            _ = try? store.save(script)
+        }
+        guard includeScriptTakes else { return }
+        let takes: [(name: String, script: ScriptProject, number: Int, seconds: Double, flagged: Bool)] = [
+            ("2026-12-28 15.10.12.witness", backgrounds, 1, 41, false),
+            ("2026-12-28 15.12.04.witness", backgrounds, 2, 46, true),
+            ("2026-12-28 15.14.29.witness", backgrounds, 3, 44, false),
+            ("2026-12-28 13.40.18.witness", hologram, 1, 34, false),
+        ]
+        for take in takes {
+            let dest = root.appending(path: take.name, directoryHint: .isDirectory)
+            // A real recording could have the same timestamp, even during a forced demo reset.
+            if FileManager.default.fileExists(atPath: dest.path) {
+                guard force || !isComplete(dest),
+                      let info = SafeJSON.readDictionary(from: dest.appending(path: "info.json")),
+                      info["is_simulated"] as? Bool == true, info["script_id"] as? String == take.script.id else { continue }
+            }
+            await buildStaged(at: dest, in: root) { dir in
+                await buildScriptTake(at: dir, script: take.script, number: take.number, seconds: take.seconds, flagged: take.flagged)
+            }
+        }
+    }
+
+    private static func buildScriptTake(at dir: URL, script: ScriptProject, number: Int, seconds: Double, flagged: Bool) async {
+        let take = dir.appending(path: "take")
+        let movie = take.appending(path: "face.mov")
+        let date = SafeJSON.parseBundleDate(from: dir.lastPathComponent) ?? .now
+        let start = 12_000.0 + Double(number) * 180
+        let fps = 30.0
+        let width = 480, height = 270
+        let tc = String(dir.lastPathComponent.dropFirst(11).prefix(8)).replacingOccurrences(of: ".", with: ":") + ":00"
+        do {
+            try FileManager.default.createDirectory(at: take, withIntermediateDirectories: true)
+            let plate = StudioSceneRenderer.makeStudioPlate(
+                width: 528, height: 297, isFrontView: true, includeProps: number != 1, encodeSpace: .appleLog2
+            )
+            let encoded = await encodeMovie(
+                url: movie, plate: plate, width: width, height: height, fps: fps, slotIndices: Array(0..<12),
+                tStart: start, colorSpace: .appleLog2, rotationDeg: 0, audioTracks: []
+            )
+            guard !encoded.writtenSlots.isEmpty, (try movie.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 0 else { return }
+            let face = camDict(
+                type: "AVCaptureDeviceTypeBuiltInTrueDepthCamera", w: width, h: height, fps: fps, codec: encoded.codec,
+                space: .appleLog2, iso: 200, exp: 1.0 / 60, fstop: 1.9, fl35: 23, rot: 0,
+                frames: encoded.writtenSlots.count, dropped: 0, tStart: start, readoutS: nil,
+                axis: "left_to_right", source: "unmeasured"
+            )
+            let takeInfo: [String: Any] = [
+                "kind": "take", "main": "phone front", "seconds": seconds, "fps": fps, "dropped": 0,
+                "main_dropped": 0, "face_frames": encoded.writtenSlots.count, "rotation_from": "gravity",
+                "clock_domain": "host_mach_absolute", "timecode_start": tc, "cameras": ["face": face],
+            ]
+            try SafeJSON.writeThrowing(takeInfo, to: take.appending(path: "info.json"))
+
+            let doc = script.parsed
+            let timestamps = doc.beats.map { beat in
+                let offset = seconds * Double(beat.wordIndex) / Double(max(1, doc.displayWords.count))
+                return ScriptBeatTimestamp(index: beat.index, title: beat.title, wordIndex: beat.wordIndex,
+                                           tHost: start + offset, elapsedSeconds: offset)
+            }
+            let snapshot = ScriptSnapshot(script: script, takeNumber: number, scrollMode: "voice",
+                                          beatTimestamps: timestamps, capturedAt: date)
+            try BundleLibrary.writeScriptSnapshot(snapshot, in: dir)
+            var info: [String: Any] = [
+                "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+                "bundle_id": UUID().uuidString, "date": SafeJSON.isoString(date), "mode": "Take",
+                "main": "phone front", "main_video": "take/face.mov", "parts": ["take"],
+                "seconds": seconds, "take_seconds": seconds, "health": "CLEAN",
+                "health_summary": "Good take. No problems found.", "health_issues": [[String: Any]](),
+                "dropped": 0, "drops_by_stream": [String: Int](), "unfinished": false, "recovered": false,
+                "flagged": flagged, "notes": flagged ? "Best pacing on the black-levels beat." : "",
+                "storage_kind": "internal", "is_simulated": true,
+            ]
+            BundleLibrary.applyScriptLink(to: &info, snapshot: snapshot)
+            try SafeJSON.writeThrowing(info, to: dir.appending(path: "info.json"))
+            writeClockSync(to: dir, tStart: start, duration: seconds, date: date, tcStart: tc)
+            _ = await ManifestEngine.generate(for: dir)
+        } catch {
+            AppLogger.warn("seeder", "Could not prepare a sample script take.")
+        }
+    }
+
     private static func isComplete(_ u: URL) -> Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: u.appending(path: "info.json").path) &&

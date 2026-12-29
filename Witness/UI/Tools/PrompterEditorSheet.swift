@@ -5,6 +5,8 @@ struct PrompterEditorSheet: View {
     let store: WitnessStore
     let onClose: () -> Void
 
+    private static let paceRange = Double(ScriptProject.minWPM)...Double(ScriptProject.maxWPM)
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var text: String
@@ -63,9 +65,11 @@ struct PrompterEditorSheet: View {
         .tint(WT.ink)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.setup.script.move)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.permissions.speech)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.prompter.speechModel)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: actionFeedbackCount)
         .onChange(of: text) { _, _ in scheduleCommit() }
         .onDisappear { commit() }
+        .task { await store.backend?.refreshSpeechModelStatus() }
     }
 
     // MARK: - Script
@@ -125,21 +129,33 @@ struct PrompterEditorSheet: View {
     private var scrollingSection: some View {
         let script = store.setup.script
         return Section("Scrolling") {
-            Picker("Scroll With", selection: moveBinding) {
-                ForEach(Setup.Script.Move.allCases, id: \.self) { Text(Self.moveTitle($0)).tag($0) }
+            LabeledContent("Scroll With") {
+                Picker("Scroll With", selection: moveBinding) {
+                    Text("Voice").tag(Setup.Script.Move.voice)
+                    Text("Auto").tag(Setup.Script.Move.speed)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityIdentifier("prompter.move")
             }
-            .tint(.secondary)
-            .accessibilityIdentifier("prompter.move")
 
-            if script.move == .voice, store.permissions.speech != .granted { speechPermissionRow }
-
-            if script.move == .speed {
-                sliderRow("Pace", value: "\(Int(script.pace.rounded())) words a minute", binding: paceBinding, range: 80...220, id: "prompter.pace")
+            if script.move == .voice {
+                if store.permissions.speech != .granted {
+                    speechPermissionRow
+                } else {
+                    speechDownloadRow
+                }
+            } else {
+                sliderRow("Pace", value: "\(Int(paceBinding.wrappedValue)) WPM", binding: paceBinding, range: Self.paceRange, id: "prompter.pace")
             }
             sliderRow("Text Size", value: "\(Int(script.size.rounded())) pt", binding: sizeBinding, range: 18...56, id: "prompter.size")
             Toggle("Mirror Text", isOn: mirroredBinding)
                 .witnessSwitch()
                 .accessibilityIdentifier("prompter.mirror")
+            Toggle("3-Second Countdown", isOn: countdownBinding)
+                .witnessSwitch()
+                .accessibilityIdentifier("prompter.countdown")
         }
     }
 
@@ -175,8 +191,53 @@ struct PrompterEditorSheet: View {
         }
     }
 
+    /// Shown only until voice scrolling is ready.
+    @ViewBuilder
+    private var speechDownloadRow: some View {
+        switch store.prompter.speechModel {
+        case .unknown, .installed:
+            EmptyView()
+        case .unavailable:
+            speechNote("Voice isn’t available on this iPhone, so the script scrolls on its own")
+        case .unsupported:
+            speechNote("Voice isn’t available in your language, so the script scrolls on its own")
+        case .notInstalled:
+            speechDownload("Voice needs a one-time download", button: "Download")
+        case .failed(let message):
+            speechDownload(message, button: "Try Again")
+        case .downloading(_, let fraction):
+            LabeledContent("Downloading") {
+                if let fraction {
+                    Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("prompter.speech.downloading")
+        }
+    }
+
+    private func speechNote(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("prompter.speech.note")
+    }
+
+    private func speechDownload(_ text: String, button: String) -> some View {
+        LabeledContent(text) {
+            Button(button) {
+                Task { await store.backend?.installSpeechModel() }
+            }
+            .fontWeight(.medium)
+            .accessibilityIdentifier("prompter.speech.download")
+        }
+    }
+
     private var scriptLength: String {
-        let count = Self.countSpokenWords(in: text)
+        let count = ScriptDocumentParser.parse(text).displayWords.count
         let unit = count == 1 ? "word" : "words"
         return count == 0 ? "" : "\(count) \(unit), about \(estimatedDuration(for: count))"
     }
@@ -209,7 +270,8 @@ struct PrompterEditorSheet: View {
 
     private var moveBinding: Binding<Setup.Script.Move> {
         Binding(
-            get: { store.setup.script.move },
+            // Tap is no longer offered, so older setups read as Auto.
+            get: { store.setup.script.move == .voice ? .voice : .speed },
             set: { newValue in
                 guard store.setup.script.move != newValue else { return }
                 updateScript { $0.move = newValue }
@@ -230,9 +292,9 @@ struct PrompterEditorSheet: View {
 
     private var paceBinding: Binding<Double> {
         Binding(
-            get: { min(max(Double(store.setup.script.pace), 80), 220) },
+            get: { min(max(store.setup.script.pace.rounded(), Self.paceRange.lowerBound), Self.paceRange.upperBound) },
             set: { newValue in
-                let clamped = min(max((newValue / 5).rounded() * 5, 80), 220)
+                let clamped = min(max((newValue / 5).rounded() * 5, Self.paceRange.lowerBound), Self.paceRange.upperBound)
                 guard Double(store.setup.script.pace) != clamped else { return }
                 updateScript { $0.pace = clamped }
             }
@@ -245,6 +307,16 @@ struct PrompterEditorSheet: View {
             set: { newValue in
                 guard store.setup.script.mirrored != newValue else { return }
                 updateScript { $0.mirrored = newValue }
+            }
+        )
+    }
+
+    private var countdownBinding: Binding<Bool> {
+        Binding(
+            get: { store.setup.script.countdown },
+            set: { newValue in
+                guard store.setup.script.countdown != newValue else { return }
+                updateScript { $0.countdown = newValue }
             }
         )
     }
@@ -343,38 +415,5 @@ struct PrompterEditorSheet: View {
             return text.endIndex..<text.endIndex
         }
         return lower..<upper
-    }
-
-    nonisolated private static func moveTitle(_ move: Setup.Script.Move) -> String {
-        switch move {
-        case .voice:
-            return "Your voice"
-        case .speed:
-            return "Steady speed"
-        case .tap:
-            return "Tap"
-        }
-    }
-
-    nonisolated private static func countSpokenWords(in script: String) -> Int {
-        var count = 0
-        for line in script.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !isCueLine(trimmed) else { continue }
-            count += trimmed.split(whereSeparator: \.isWhitespace).count
-        }
-        return count
-    }
-
-    nonisolated private static func isCueLine(_ trimmedLine: String) -> Bool {
-        guard trimmedLine.count > 2,
-              trimmedLine.hasPrefix("["),
-              trimmedLine.hasSuffix("]") else {
-            return false
-        }
-        let inner = trimmedLine.dropFirst().dropLast()
-        return !inner.isEmpty && inner.allSatisfy {
-            $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-"
-        }
     }
 }

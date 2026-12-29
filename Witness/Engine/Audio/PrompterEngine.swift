@@ -35,6 +35,18 @@ final class PrompterEngine: @unchecked Sendable {
         var displayToPlain: [Int]
         /// Ordered cues encountered in the script.
         var cues: [Cue]
+        var beats: [ScriptBeat] = []
+    }
+
+    struct RunSummary: Equatable, Sendable {
+        var scrollMode: String?
+        var beatTimestamps: [ScriptBeatTimestamp] = []
+    }
+
+    private var stoppedSummary = RunSummary()
+
+    func lastRunSummary() -> RunSummary {
+        lock.withLock { stoppedSummary }
     }
 
     /// Matches Witness v1 `UserDefaults` key so existing scripts carry forward.
@@ -71,7 +83,7 @@ final class PrompterEngine: @unchecked Sendable {
     private var audioConverterVoiceID: UInt64 = 0
     private var workTask: Task<Void, Never>?
     private var paceTimer: DispatchSourceTimer?
-    private var wpmBaseWord: Int = 0
+    private var wpmBaseProgress: Double = 0
     private var wpmAnchorTHost: Double = 0
     private var lastBufferEnd: CMTime = .zero
 
@@ -91,6 +103,31 @@ final class PrompterEngine: @unchecked Sendable {
         private var localeID: String?
         private var firstAudioTHost: Double?
         private var didWrite: Bool = false
+
+        private var beatTimestamps: [ScriptBeatTimestamp] = []
+        private var effectiveScrollMode = "tap"
+
+        func setScrollMode(_ mode: String) {
+            lock.withLock { effectiveScrollMode = mode }
+        }
+
+        func recordBeats(_ beats: [ScriptBeat], through displayIndex: Int, at tHost: Double) {
+            lock.withLock {
+                // Beats are ordered. Rewinding never resets a beat's first crossing.
+                while beatTimestamps.count < beats.count {
+                    let beat = beats[beatTimestamps.count]
+                    guard beat.wordIndex <= displayIndex else { break }
+                    beatTimestamps.append(ScriptBeatTimestamp(
+                        index: beat.index, title: beat.title, wordIndex: beat.wordIndex,
+                        tHost: tHost, elapsedSeconds: max(0, tHost - startedTHost)
+                    ))
+                }
+            }
+        }
+
+        func summary() -> RunSummary {
+            lock.withLock { RunSummary(scrollMode: effectiveScrollMode, beatTimestamps: beatTimestamps) }
+        }
 
         init(generation: UInt64, script: String, startedTHost: Double, configOn: Bool) {
             self.generation = generation
@@ -159,6 +196,8 @@ final class PrompterEngine: @unchecked Sendable {
             statusNote: nil,
             pendingCue: nil
         )
+        _state.beats = parsed.beats
+        updateActiveBeatLocked()
     }
 
     deinit {
@@ -207,7 +246,7 @@ final class PrompterEngine: @unchecked Sendable {
 
     /// Starts (or resets) the prompter for a take.
     /// Does not write `said.json` or start speech/WPM when `config.on == false`.
-    func start(script: String, config: Setup.Script, saveDirectory: URL?) {
+    func start(script: String, config: Setup.Script, saveDirectory: URL?, startAtWordIndex: Int = 0) {
         let now = ClockSync.hostTimeNow()
         let micGranted = AVAudioApplication.shared.recordPermission == .granted
 
@@ -225,7 +264,6 @@ final class PrompterEngine: @unchecked Sendable {
             epoch: UInt64,
             initialCues: [String],
             shouldStartVoice: Bool,
-            shouldStartWPM: Bool,
             snap: PrompterState,
             seq: UInt64
         ) in
@@ -256,9 +294,19 @@ final class PrompterEngine: @unchecked Sendable {
             }
 
             activeConfig = config
-            currentPlainIndex = 0
-            firedCueIndices.removeAll(keepingCapacity: true)
-            _state.currentWordIndex = 0
+            let startIndex = saveDirectory == nil && parsed.displayWords.indices.contains(startAtWordIndex)
+                ? startAtWordIndex : 0
+            currentPlainIndex = parsed.displayToPlain[startIndex]
+            firedCueIndices = Set(parsed.cues.indices.filter { parsed.cues[$0].wordIndex < startIndex })
+            _state.currentWordIndex = startIndex
+            _state.wordProgress = Double(startIndex)
+            wpmBaseProgress = _state.wordProgress
+            wpmAnchorTHost = now
+            _state.beats = parsed.beats
+            updateActiveBeatLocked()
+            _state.isPaused = false
+            _state.isUsingAutoFallback = false
+            _state.effectiveScrollMode = Self.modeName(config.move)
             _state.pendingCue = nil
             _state.isListening = false
             _state.statusNote = nil
@@ -267,7 +315,7 @@ final class PrompterEngine: @unchecked Sendable {
                 _state.isRunning = false
                 let (snap, seq) = consumeSnapshotLocked()
                 return (prevTimer, prevFeed, prevTask, prevAnalyzer, prevRun, prevFile, prevGen,
-                        nil, runGen, voiceID, epoch, [], false, false, snap, seq)
+                        nil, runGen, voiceID, epoch, [], false, snap, seq)
             }
 
             let file = saveDirectory?.appending(path: "said.json")
@@ -284,23 +332,19 @@ final class PrompterEngine: @unchecked Sendable {
             activeRun = run
             _state.isRunning = true
 
-            // Fire any leading cues positioned at word index 0.
-            let leading = collectCuesLocked(upTo: 0, at: now)
+            run.setScrollMode(_state.effectiveScrollMode)
+            run.recordBeats(parsed.beats, through: startIndex, at: now)
+            let leading = collectCuesLocked(upTo: startIndex, at: now)
 
             var startVoice = false
-            var startWPM = false
             switch config.move {
             case .tap:
                 break
             case .speed:
-                if !parsed.displayWords.isEmpty {
-                    wpmBaseWord = 0
-                    wpmAnchorTHost = now
-                    startWPM = true
-                }
+                startWPMTimerLocked(at: now)
             case .voice:
                 if let reason = voiceStartBlockReasonLocked(micGranted: micGranted) {
-                    _state.statusNote = reason
+                    activateAutoFallbackLocked(note: reason)
                 } else {
                     startVoice = true
                 }
@@ -308,7 +352,7 @@ final class PrompterEngine: @unchecked Sendable {
 
             let (snap, seq) = consumeSnapshotLocked()
             return (prevTimer, prevFeed, prevTask, prevAnalyzer, prevRun, prevFile, prevGen,
-                    run, runGen, voiceID, epoch, leading, startVoice, startWPM, snap, seq)
+                    run, runGen, voiceID, epoch, leading, startVoice, snap, seq)
         }
 
         // Tear down any superseded run outside the lock.
@@ -332,9 +376,7 @@ final class PrompterEngine: @unchecked Sendable {
             cueToken: (prep.runGen, prep.epoch)
         )
 
-        if prep.shouldStartWPM {
-            startWPMTimer(generation: prep.runGen, paceWPM: config.pace)
-        } else if prep.shouldStartVoice, let run = prep.run {
+        if prep.shouldStartVoice, let run = prep.run {
             launchVoiceSession(run: run, voiceID: prep.voiceID)
         }
     }
@@ -343,7 +385,7 @@ final class PrompterEngine: @unchecked Sendable {
     /// `SpeechAnalyzer` (with a bounded timeout), and writes `said.json` iff `config.on == true`
     /// and this generation still owns the captured path.
     func stop() async {
-        let captured = takeStopSnapshot()
+        let captured = lock.withLock { takeStopSnapshotLocked() }
         captured.timer?.cancel()
         deliver(state: captured.snap, seq: captured.seq, cues: [])
         captured.feed?.finish()
@@ -537,14 +579,16 @@ final class PrompterEngine: @unchecked Sendable {
             parsed = Self.parseScript(script)
             _state.script = script
             _state.words = parsed.displayWords
+            _state.beats = parsed.beats
             _state.currentWordIndex = 0
             _state.pendingCue = nil
             currentPlainIndex = 0
             firedCueIndices.removeAll(keepingCapacity: true)
             cueEpoch &+= 1
             seekCutoffRelS = currentAudioCutoffLocked(at: now)
-            wpmBaseWord = 0
-            wpmAnchorTHost = now
+            _state.wordProgress = 0
+            updateActiveBeatLocked()
+            startWPMTimerLocked(at: now)
             return consumeSnapshotLocked()
         }
         if let (snap, seq) = update {
@@ -556,21 +600,59 @@ final class PrompterEngine: @unchecked Sendable {
     /// Works in all modes (including as a fallback when voice recognition is unavailable).
     func step(delta: Int) {
         guard delta != 0 else { return }
-        let now = ClockSync.hostTimeNow()
+        navigate { current in current + min(delta, Int.max - current) }
+    }
+
+    func seek(toWordIndex index: Int) {
+        navigate { _ in index }
+    }
+
+    private func navigate(_ destination: (Int) -> Int) {
         let result = lock.withLock { () -> (snap: PrompterState, seq: UInt64, cues: [String], gen: UInt64, epoch: UInt64) in
-            let maxIdx = parsed.displayWords.count
-            let next = max(0, min(maxIdx, _state.currentWordIndex + delta))
-            if delta < 0 || next < _state.currentWordIndex {
-                cueEpoch &+= 1
-                seekCutoffRelS = currentAudioCutoffLocked(at: now)
-            }
+            let now = ClockSync.hostTimeNow()
+            let next = max(0, min(parsed.displayWords.count, destination(_state.currentWordIndex)))
+            if next < _state.currentWordIndex { cueEpoch &+= 1 }
+            seekCutoffRelS = currentAudioCutoffLocked(at: now)
             let cues = moveLocked(toDisplayIndex: next, at: now, allowBackward: true)
-            wpmBaseWord = next
+            _state.wordProgress = Double(next)
+            wpmBaseProgress = _state.wordProgress
             wpmAnchorTHost = now
             let (snap, seq) = consumeSnapshotLocked()
             return (snap, seq, cues, generation, cueEpoch)
         }
         deliver(state: result.snap, seq: result.seq, cues: result.cues, cueToken: (result.gen, result.epoch))
+    }
+
+    func setPaused(_ paused: Bool) {
+        let update: (PrompterState, UInt64)? = lock.withLock {
+            guard _state.isRunning, _state.isPaused != paused else { return nil }
+            _state.isPaused = paused
+            if paused {
+                paceTimer?.cancel()
+                paceTimer = nil
+                wpmBaseProgress = _state.wordProgress
+            } else {
+                let now = ClockSync.hostTimeNow()
+                if _state.isListening { seekCutoffRelS = currentAudioCutoffLocked(at: now) }
+                startWPMTimerLocked(at: now)
+            }
+            return consumeSnapshotLocked()
+        }
+        if let (snap, seq) = update { deliver(state: snap, seq: seq, cues: []) }
+    }
+
+    func togglePlayPause(config: Setup.Script) {
+        let current = state
+        if !current.isRunning {
+            start(script: current.script, config: config, saveDirectory: nil, startAtWordIndex: current.currentWordIndex)
+        } else if current.isPaused {
+            if !current.words.isEmpty, current.currentWordIndex >= current.words.count {
+                seek(toWordIndex: 0)
+            }
+            setPaused(false)
+        } else {
+            setPaused(true)
+        }
     }
 
     /// Rewinds to the start of the script and clears fired cues.
@@ -583,7 +665,9 @@ final class PrompterEngine: @unchecked Sendable {
             firedCueIndices.removeAll(keepingCapacity: true)
             cueEpoch &+= 1
             seekCutoffRelS = currentAudioCutoffLocked(at: now)
-            wpmBaseWord = 0
+            _state.wordProgress = 0
+            updateActiveBeatLocked()
+            wpmBaseProgress = 0
             wpmAnchorTHost = now
             return consumeSnapshotLocked()
         }
@@ -610,93 +694,62 @@ final class PrompterEngine: @unchecked Sendable {
     /// Allows switching between `.tap`, `.speed` (WPM), and `.voice`, toggling `on`,
     /// or adjusting WPM pace mid-take.
     func updateConfig(_ config: Setup.Script) {
-        let now = ClockSync.hostTimeNow()
         let micGranted = AVAudioApplication.shared.recordPermission == .granted
         let action = lock.withLock { () -> (
-            oldTimer: DispatchSourceTimer?,
-            oldFeed: AsyncStream<AnalyzerInput>.Continuation?,
-            oldTask: Task<Void, Never>?,
-            oldAnalyzer: SpeechAnalyzer?,
-            startWPM: Bool,
-            startVoiceRun: RunSession?,
-            voiceID: UInt64,
-            gen: UInt64,
+            feed: AsyncStream<AnalyzerInput>.Continuation?, task: Task<Void, Never>?,
+            analyzer: SpeechAnalyzer?, voiceRun: RunSession?, voiceID: UInt64,
             update: (PrompterState, UInt64)?
         ) in
-            let prev = activeConfig
+            let previous = activeConfig
             activeConfig = config
-            let oldTimer = paceTimer
+            guard previous.on != config.on || previous.move != config.move else {
+                if previous.pace != config.pace, activeConfig.move == .speed || _state.isUsingAutoFallback {
+                    startWPMTimerLocked(at: ClockSync.hostTimeNow())
+                }
+                return (nil, nil, nil, nil, voiceSessionID, nil)
+            }
+
+            voiceSessionID &+= 1
+            let oldFeed = feed; feed = nil
+            let oldTask = workTask; workTask = nil
+            let oldAnalyzer = analyzer; analyzer = nil
+            targetFormat = nil
+            lastBufferEnd = .zero
+            paceTimer?.cancel()
             paceTimer = nil
-
-            var oldFeed: AsyncStream<AnalyzerInput>.Continuation?
-            var oldTask: Task<Void, Never>?
-            var oldAnalyzer: SpeechAnalyzer?
-            var startWPM = false
-            var startVoiceRun: RunSession?
-            var stateChanged = false
-
-            let wantsVoice = _state.isRunning && config.on && config.move == .voice
-            let hasVoice = (workTask != nil || feed != nil || analyzer != nil || _state.isListening)
-
-            if !wantsVoice {
-                if hasVoice {
-                    oldFeed = feed; feed = nil
-                    oldTask = workTask; workTask = nil
-                    oldAnalyzer = analyzer; analyzer = nil
-                    targetFormat = nil
-                    lastBufferEnd = .zero
-                    voiceSessionID &+= 1
-                    if _state.isListening {
-                        _state.isListening = false
-                        stateChanged = true
+            _state.isListening = false
+            _state.statusNote = nil
+            _state.isUsingAutoFallback = false
+            _state.effectiveScrollMode = Self.modeName(config.move)
+            var voiceRun: RunSession?
+            if _state.isRunning, config.on {
+                activeRun?.setScrollMode(_state.effectiveScrollMode)
+                if config.move == .voice {
+                    if let reason = voiceStartBlockReasonLocked(micGranted: micGranted) {
+                        activateAutoFallbackLocked(note: reason)
+                    } else {
+                        voiceRun = activeRun
                     }
-                    if _state.statusNote != nil {
-                        _state.statusNote = nil
-                        stateChanged = true
-                    }
-                } else if prev.move == .voice, _state.statusNote != nil {
-                    _state.statusNote = nil
-                    stateChanged = true
-                }
-            } else if !hasVoice, !(prev.on && prev.move == .voice) {
-                if let reason = voiceStartBlockReasonLocked(micGranted: micGranted) {
-                    if _state.statusNote != reason || _state.isListening {
-                        _state.statusNote = reason
-                        _state.isListening = false
-                        stateChanged = true
-                    }
-                } else if let run = activeRun {
-                    voiceSessionID &+= 1
-                    if _state.statusNote != nil {
-                        _state.statusNote = nil
-                        stateChanged = true
-                    }
-                    startVoiceRun = run
+                } else if config.move == .speed {
+                    startWPMTimerLocked(at: ClockSync.hostTimeNow())
                 }
             }
-
-            if _state.isRunning, config.on, config.move == .speed, !parsed.displayWords.isEmpty {
-                wpmBaseWord = _state.currentWordIndex
-                wpmAnchorTHost = now
-                startWPM = true
-            }
-
-            let update = stateChanged ? consumeSnapshotLocked() : nil
-            return (oldTimer, oldFeed, oldTask, oldAnalyzer, startWPM, startVoiceRun, voiceSessionID, generation, update)
+            return (oldFeed, oldTask, oldAnalyzer, voiceRun, voiceSessionID, consumeSnapshotLocked())
         }
-        action.oldTimer?.cancel()
-        action.oldFeed?.finish()
-        action.oldTask?.cancel()
-        if let oldAnalyzer = action.oldAnalyzer {
+        action.feed?.finish()
+        action.task?.cancel()
+        if let oldAnalyzer = action.analyzer {
             Task { await oldAnalyzer.cancelAndFinishNow() }
         }
-        if let (snap, seq) = action.update {
-            deliver(state: snap, seq: seq, cues: [])
-        }
-        if action.startWPM {
-            startWPMTimer(generation: action.gen, paceWPM: config.pace)
-        } else if let run = action.startVoiceRun {
-            launchVoiceSession(run: run, voiceID: action.voiceID)
+        if let (snap, seq) = action.update { deliver(state: snap, seq: seq, cues: []) }
+        if let run = action.voiceRun { launchVoiceSession(run: run, voiceID: action.voiceID) }
+    }
+
+    private static func modeName(_ move: Setup.Script.Move) -> String {
+        switch move {
+        case .voice: return "voice"
+        case .speed: return "auto"
+        case .tap: return "tap"
         }
     }
 
@@ -732,6 +785,24 @@ final class PrompterEngine: @unchecked Sendable {
         case notInstalled(localeID: String)
         case downloading(localeID: String)
         case unsupported(localeID: String)
+    }
+
+    static func uiState(from status: SpeechModelStatus) -> SpeechModelUIState {
+        switch status {
+        case .unavailable: return .unavailable
+        case .installed(let id): return .installed(localeID: id)
+        case .notInstalled(let id): return .notInstalled(localeID: id)
+        case .downloading(let id): return .downloading(localeID: id, fraction: nil)
+        case .unsupported(let id): return .unsupported(localeID: id)
+        }
+    }
+
+    func setSpeechModelState(_ modelState: SpeechModelUIState) {
+        let (snap, seq) = lock.withLock {
+            _state.speechModel = modelState
+            return consumeSnapshotLocked()
+        }
+        deliver(state: snap, seq: seq, cues: [])
     }
 
     private static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
@@ -804,60 +875,25 @@ final class PrompterEngine: @unchecked Sendable {
     /// Parses a script into spoken display words, normalized tokens, and `[cue]` markers
     /// (both standalone-line cues like `[ride]` / `[doors]` and inline `[cue]` markers).
     static func parseScript(_ script: String) -> ParsedScript {
-        var displayWords: [String] = []
+        let doc = ScriptDocumentParser.parse(script)
         var plainWords: [String] = []
         var plainToDisplay: [Int] = []
         var displayToPlain: [Int] = []
-        var cues: [Cue] = []
-
-        func appendSpokenChunk(_ text: String) {
-            for token in text.split(whereSeparator: \.isWhitespace) {
-                let word = String(token)
-                let dIdx = displayWords.count
-                displayToPlain.append(plainWords.count)
-                displayWords.append(word)
-                for p in normalizeWords(word) {
-                    plainWords.append(p)
-                    plainToDisplay.append(dIdx)
-                }
+        for (index, word) in doc.displayWords.enumerated() {
+            displayToPlain.append(plainWords.count)
+            for token in normalizeWords(word) {
+                plainWords.append(token)
+                plainToDisplay.append(index)
             }
         }
-
-        var cursor = script.startIndex
-        while cursor < script.endIndex {
-            guard let open = script[cursor...].firstIndex(of: "[") else {
-                appendSpokenChunk(String(script[cursor...]))
-                break
-            }
-            if open > cursor {
-                appendSpokenChunk(String(script[cursor..<open]))
-            }
-            let afterOpen = script.index(after: open)
-            if let close = script[afterOpen...].firstIndex(of: "]") {
-                let inside = script[afterOpen..<close]
-                // Treat single-line non-nested `[...]` as a cue marker.
-                if !inside.contains("["), !inside.contains("\n"), !inside.contains("\r") {
-                    let name = inside.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !name.isEmpty {
-                        cues.append(Cue(wordIndex: displayWords.count, name: name))
-                    }
-                    cursor = script.index(after: close)
-                    continue
-                }
-            }
-            // Unclosed or multi-line bracket: treat literal `[` as part of text and continue.
-            let nextSpace = script[open...].firstIndex(where: \.isWhitespace) ?? script.endIndex
-            appendSpokenChunk(String(script[open..<nextSpace]))
-            cursor = nextSpace
-        }
-
         displayToPlain.append(plainWords.count)
         return ParsedScript(
-            displayWords: displayWords,
+            displayWords: doc.displayWords,
             plainWords: plainWords,
             plainToDisplay: plainToDisplay,
             displayToPlain: displayToPlain,
-            cues: cues
+            cues: doc.cues.map { Cue(wordIndex: $0.wordIndex, name: $0.normalized) },
+            beats: doc.beats
         )
     }
 
@@ -906,8 +942,25 @@ final class PrompterEngine: @unchecked Sendable {
             }
         }
 
-        guard bestMatches > 0, bestPos >= currentIndex else { return nil }
-        return bestPos + 1
+        if bestMatches > 0, bestPos >= currentIndex { return bestPos + 1 }
+
+        // A longer jump requires a consecutive phrase. Keep the nearest tie.
+        guard tail.count >= 3, hi < words.count else { return nil }
+        bestMatches = 2
+        bestPos = -1
+        for p in hi..<min(words.count, currentIndex + 48) where words[p] == last {
+            var matched = 1
+            while matched < tail.count, p >= matched,
+                  words[p - matched] == tail[tail.count - 1 - matched] {
+                matched += 1
+            }
+            if matched > bestMatches {
+                bestMatches = matched
+                bestPos = p
+                if matched == tail.count { break }
+            }
+        }
+        return bestPos < 0 ? nil : bestPos + 1
     }
 
     /// Picks the best already-installed locale matching `preferred`, falling back to `en-US` (then any `en`).
@@ -957,11 +1010,10 @@ final class PrompterEngine: @unchecked Sendable {
         if parsed.displayWords.isEmpty {
             return "Add script text to follow your voice"
         }
-        if !micGranted {
-            return "Microphone access required — use tap or WPM"
-        }
+        if Self.speechPermissionState() == .denied { return "Auto-scrolling · Speech access off" }
+        if !micGranted { return "Auto-scrolling · Mic access off" }
         if !SpeechTranscriber.isAvailable {
-            return "On-device speech unavailable — use tap or WPM"
+            return "Auto-scrolling · Voice unavailable"
         }
         return nil
     }
@@ -1004,10 +1056,7 @@ final class PrompterEngine: @unchecked Sendable {
             let probe = Self.makeTranscriber(locale: probeLocale)
             let status = await AssetInventory.status(forModules: [probe])
             guard isCurrentVoice(gen, voiceID: voiceID), !Task.isCancelled else { return }
-            let msg = (status == .installed)
-                ? "Speech model (\(probeLocale.identifier(.bcp47))) not ready — use tap or WPM"
-                : Self.note(for: status, locale: probeLocale)
-            setStatusNote(msg, listening: false, generation: gen, voiceID: voiceID)
+            activateAutoFallback(note: Self.note(for: status), generation: gen, voiceID: voiceID)
             return
         }
 
@@ -1016,12 +1065,12 @@ final class PrompterEngine: @unchecked Sendable {
         let assetStatus = await AssetInventory.status(forModules: [transcriber])
         guard isCurrentVoice(gen, voiceID: voiceID), !Task.isCancelled else { return }
         guard assetStatus == .installed else {
-            setStatusNote(Self.note(for: assetStatus, locale: chosenLocale), listening: false, generation: gen, voiceID: voiceID)
+            activateAutoFallback(note: Self.note(for: assetStatus), generation: gen, voiceID: voiceID)
             return
         }
 
         guard let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
-            setStatusNote("No compatible speech audio format — use tap or WPM", listening: false, generation: gen, voiceID: voiceID)
+            activateAutoFallback(note: "Auto-scrolling · Voice unavailable", generation: gen, voiceID: voiceID)
             return
         }
         guard isCurrentVoice(gen, voiceID: voiceID), !Task.isCancelled else { return }
@@ -1042,15 +1091,10 @@ final class PrompterEngine: @unchecked Sendable {
         // Start the analyzer BEFORE publishing it so stop() can never finalize an unstarted instance.
         do {
             try await analyzer.start(inputSequence: stream)
-        } catch is CancellationError {
-            continuation.finish()
-            await analyzer.cancelAndFinishNow()
-            return
         } catch {
             continuation.finish()
+            activateAutoFallback(note: "Auto-scrolling · Voice unavailable", generation: gen, voiceID: voiceID)
             await analyzer.cancelAndFinishNow()
-            AppLogger.warn("prompter", "speech analyzer failed to start: \(error.localizedDescription)")
-            setStatusNote("Voice follow paused — use tap or WPM", listening: false, generation: gen, voiceID: voiceID)
             return
         }
 
@@ -1067,6 +1111,9 @@ final class PrompterEngine: @unchecked Sendable {
             self.analyzer = analyzer
             self.lastBufferEnd = .zero
             self._state.isListening = true
+            self._state.isUsingAutoFallback = false
+            self._state.effectiveScrollMode = "voice"
+            run.setScrollMode("voice")
             self._state.statusNote = fallbackNote
             return self.consumeSnapshotLocked()
         }
@@ -1077,7 +1124,6 @@ final class PrompterEngine: @unchecked Sendable {
         }
         deliver(state: snap, seq: seq, cues: [])
 
-        var failureNote: String?
         do {
             for try await result in transcriber.results {
                 if Task.isCancelled { break }
@@ -1143,91 +1189,61 @@ final class PrompterEngine: @unchecked Sendable {
             // Expected on stop/restart/mode switch.
         } catch {
             AppLogger.warn("prompter", "speech analyzer stopped: \(error.localizedDescription)")
-            failureNote = "Voice follow paused — use tap or WPM"
         }
 
-        let teardown: (didDetach: Bool, update: (PrompterState, UInt64)?) = lock.withLock {
-            guard generation == gen, voiceSessionID == voiceID else {
-                return (false, nil)
-            }
-            let hadResources = (feed != nil || targetFormat != nil || self.analyzer != nil)
-            feed = nil
-            targetFormat = nil
-            self.analyzer = nil
-            workTask = nil
-            lastBufferEnd = .zero
-            var changed = false
-            if _state.isListening {
-                _state.isListening = false
-                changed = true
-            }
-            if let failureNote, _state.statusNote != failureNote {
-                _state.statusNote = failureNote
-                changed = true
-            }
-            return (hadResources, changed ? consumeSnapshotLocked() : nil)
-        }
-        if let (endSnap, endSeq) = teardown.update {
-            deliver(state: endSnap, seq: endSeq, cues: [])
-        }
-        if teardown.didDetach {
+        // An unexpected end is also a loss of tracking. A normal stop owns its own teardown.
+        if activateAutoFallback(note: "Auto-scrolling · Voice unavailable", generation: gen, voiceID: voiceID) {
             continuation.finish()
             await analyzer.cancelAndFinishNow()
         }
     }
 
-    private static func note(for status: AssetInventory.Status, locale: Locale) -> String {
-        let tag = locale.identifier(.bcp47)
+    private static func note(for status: AssetInventory.Status) -> String {
         switch status {
-        case .installed:
-            return "Ready (\(tag))"
-        case .downloading:
-            return "Speech model (\(tag)) downloading — use tap or WPM"
-        case .supported:
-            return "Speech model (\(tag)) not installed — use tap or WPM"
-        case .unsupported:
-            return "Speech model (\(tag)) unsupported — use tap or WPM"
-        @unknown default:
-            return "Speech model unavailable — use tap or WPM"
+        case .downloading: return "Auto-scrolling · Downloading voice"
+        case .supported: return "Auto-scrolling · Download voice in Aa"
+        default: return "Auto-scrolling · Voice unavailable"
         }
     }
 
     // MARK: - WPM Timer & Position Tracking
 
-    private func startWPMTimer(generation gen: UInt64, paceWPM: Double) {
-        let safePace = paceWPM.isFinite ? max(20.0, min(400.0, paceWPM)) : 140.0
-        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
-        timer.schedule(deadline: .now() + 0.08, repeating: 0.08, leeway: .milliseconds(15))
-        timer.setEventHandler { [weak self] in
-            self?.tickWPM(generation: gen, paceWPM: safePace)
-        }
-        timer.resume()
+    private func startWPMTimerLocked(at now: Double) {
+        paceTimer?.cancel()
+        paceTimer = nil
+        wpmBaseProgress = _state.wordProgress
+        wpmAnchorTHost = now
+        guard _state.isRunning, !_state.isPaused, activeConfig.on,
+              activeConfig.move == .speed || _state.isUsingAutoFallback,
+              !parsed.displayWords.isEmpty else { return }
 
-        let accepted = lock.withLock { () -> Bool in
-            guard generation == gen,
-                  _state.isRunning,
-                  activeConfig.on,
-                  activeConfig.move == .speed else { return false }
-            paceTimer?.cancel()
-            paceTimer = timer
-            return true
-        }
-        if !accepted {
-            timer.cancel()
-        }
+        let gen = generation
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
+        timer.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33), leeway: .milliseconds(8))
+        timer.setEventHandler { [weak self] in self?.tickWPM(generation: gen) }
+        paceTimer = timer
+        timer.resume()
     }
 
-    private func tickWPM(generation gen: UInt64, paceWPM: Double) {
-        let now = ClockSync.hostTimeNow()
+    private func tickWPM(generation gen: UInt64) {
         let update: (PrompterState, UInt64, [String], UInt64)? = lock.withLock {
-            guard generation == gen,
-                  _state.isRunning,
-                  activeConfig.on,
-                  activeConfig.move == .speed else { return nil }
-            let elapsed = max(0.0, now - wpmAnchorTHost)
-            let target = min(parsed.displayWords.count, wpmBaseWord + Int(elapsed * paceWPM / 60.0))
-            guard target > _state.currentWordIndex else { return nil }
-            let cues = moveLocked(toDisplayIndex: target, at: now, allowBackward: false)
+            guard generation == gen, paceTimer != nil, _state.isRunning, !_state.isPaused,
+                  activeConfig.on, activeConfig.move == .speed || _state.isUsingAutoFallback else { return nil }
+            let now = ClockSync.hostTimeNow()
+            let elapsed = max(0, now - wpmAnchorTHost)
+            let pace = activeConfig.pace
+            let paceWPM = pace.isFinite ? max(20, min(400, pace)) : 140
+            let end = Double(parsed.displayWords.count)
+            let progress = min(end, wpmBaseProgress + elapsed * paceWPM / 60)
+            let cues = Int(progress) > _state.currentWordIndex
+                ? moveLocked(toDisplayIndex: Int(progress), at: now, allowBackward: false) : []
+            _state.wordProgress = progress
+            if progress >= end {
+                paceTimer?.cancel()
+                paceTimer = nil
+                _state.isPaused = true
+                wpmBaseProgress = progress
+            }
             let (snap, seq) = consumeSnapshotLocked()
             return (snap, seq, cues, cueEpoch)
         }
@@ -1243,7 +1259,7 @@ final class PrompterEngine: @unchecked Sendable {
                   voiceSessionID == voiceID,
                   _state.isRunning,
                   activeConfig.on,
-                  activeConfig.move == .voice else { return nil }
+                  activeConfig.move == .voice, !_state.isPaused, !_state.isUsingAutoFallback else { return nil }
             if seekCutoffRelS > 0, let resultEndS, resultEndS <= seekCutoffRelS {
                 return nil
             }
@@ -1275,22 +1291,24 @@ final class PrompterEngine: @unchecked Sendable {
         }
     }
 
+    private func updateActiveBeatLocked() {
+        _state.activeBeatIndex = parsed.beats.last { $0.wordIndex <= _state.currentWordIndex }?.index
+    }
+
     private func moveLocked(toDisplayIndex target: Int, at tHost: Double, allowBackward: Bool) -> [String] {
         let clamped = max(0, min(parsed.displayWords.count, target))
-        if clamped < _state.currentWordIndex {
-            guard allowBackward else { return [] }
-            _state.currentWordIndex = clamped
-            currentPlainIndex = parsed.displayToPlain[clamped]
-            // Allow cues ahead of the rewound position to fire again on the next pass.
-            firedCueIndices = firedCueIndices.filter { idx in
-                parsed.cues.indices.contains(idx) && parsed.cues[idx].wordIndex <= clamped
-            }
+        let previous = _state.currentWordIndex
+        guard clamped != previous, allowBackward || clamped > previous else { return [] }
+        _state.currentWordIndex = clamped
+        _state.wordProgress = Double(clamped)
+        currentPlainIndex = parsed.displayToPlain[clamped]
+        updateActiveBeatLocked()
+        if clamped < previous {
+            firedCueIndices = firedCueIndices.filter { parsed.cues[$0].wordIndex <= clamped }
             _state.pendingCue = nil
             return []
         }
-        guard clamped > _state.currentWordIndex else { return [] }
-        _state.currentWordIndex = clamped
-        currentPlainIndex = parsed.displayToPlain[clamped]
+        activeRun?.recordBeats(parsed.beats, through: clamped, at: tHost)
         return collectCuesLocked(upTo: clamped, at: tHost)
     }
 
@@ -1321,46 +1339,62 @@ final class PrompterEngine: @unchecked Sendable {
         let seq: UInt64
     }
 
-    private func takeStopSnapshot() -> StopSnapshot {
-        lock.withLock {
-            let gen = generation
-            let run = activeRun
-            let file = targetFile
-            let a = analyzer
-            let f = feed
-            let w = workTask
-            let t = paceTimer
-
-            // Clear immediately before bumping generation so no late callback can touch this take.
-            activeRun = nil
-            targetFile = nil
-            analyzer = nil
-            feed = nil
-            targetFormat = nil
-            workTask = nil
-            paceTimer = nil
-            lastBufferEnd = .zero
-            seekCutoffRelS = 0
-            generation &+= 1
-            voiceSessionID &+= 1
-            cueEpoch &+= 1
-
-            _state.isRunning = false
-            _state.isListening = false
-            _state.pendingCue = nil
-            let (snap, seq) = consumeSnapshotLocked()
-            return StopSnapshot(
-                generation: gen,
-                run: run,
-                file: file,
-                analyzer: a,
-                feed: f,
-                work: w,
-                timer: t,
-                snap: snap,
-                seq: seq
-            )
+    /// Detach a rehearsal synchronously so a delayed stop cannot cancel the next take.
+    func stopRehearsal() {
+        let captured: StopSnapshot? = lock.withLock {
+            guard _state.isRunning, targetFile == nil else { return nil }
+            return takeStopSnapshotLocked()
         }
+        guard let captured else { return }
+        captured.timer?.cancel()
+        captured.feed?.finish()
+        captured.work?.cancel()
+        if let analyzer = captured.analyzer { Task { await analyzer.cancelAndFinishNow() } }
+        deliver(state: captured.snap, seq: captured.seq, cues: [])
+    }
+
+    private func takeStopSnapshotLocked() -> StopSnapshot {
+        let gen = generation
+        let run = activeRun
+        stoppedSummary = run?.summary() ?? RunSummary()
+        let file = targetFile
+        let a = analyzer
+        let f = feed
+        let w = workTask
+        let t = paceTimer
+
+        // Clear immediately before bumping generation so no late callback can touch this take.
+        activeRun = nil
+        targetFile = nil
+        analyzer = nil
+        feed = nil
+        targetFormat = nil
+        workTask = nil
+        paceTimer = nil
+        lastBufferEnd = .zero
+        seekCutoffRelS = 0
+        generation &+= 1
+        voiceSessionID &+= 1
+        cueEpoch &+= 1
+
+        _state.isRunning = false
+        _state.isPaused = false
+        _state.isUsingAutoFallback = false
+        _state.statusNote = nil
+        _state.isListening = false
+        _state.pendingCue = nil
+        let (snap, seq) = consumeSnapshotLocked()
+        return StopSnapshot(
+            generation: gen,
+            run: run,
+            file: file,
+            analyzer: a,
+            feed: f,
+            work: w,
+            timer: t,
+            snap: snap,
+            seq: seq
+        )
     }
 
     /// Captures `_state` with a bumped `stateSequence`. When `onState` is attached, `pendingCue`
@@ -1393,20 +1427,32 @@ final class PrompterEngine: @unchecked Sendable {
         }
     }
 
-    private func setStatusNote(_ note: String?, listening: Bool, generation gen: UInt64, voiceID: UInt64? = nil) {
+    private func activateAutoFallbackLocked(note: String) {
+        _state.isListening = false
+        _state.isUsingAutoFallback = true
+        _state.effectiveScrollMode = "voice_fallback_auto"
+        activeRun?.setScrollMode(_state.effectiveScrollMode)
+        _state.statusNote = note
+        startWPMTimerLocked(at: ClockSync.hostTimeNow())
+    }
+
+    @discardableResult
+    private func activateAutoFallback(note: String, generation gen: UInt64, voiceID: UInt64?) -> Bool {
         let update: (PrompterState, UInt64)? = lock.withLock {
-            guard generation == gen else { return nil }
-            if let voiceID, voiceSessionID != voiceID { return nil }
-            if let voiceID, voiceSessionID == voiceID, !listening {
-                workTask = nil
-            }
-            _state.statusNote = note
-            _state.isListening = listening
+            guard generation == gen, _state.isRunning, activeConfig.on, activeConfig.move == .voice,
+                  voiceID == nil || voiceSessionID == voiceID else { return nil }
+            voiceSessionID &+= 1
+            workTask = nil
+            feed = nil
+            targetFormat = nil
+            analyzer = nil
+            lastBufferEnd = .zero
+            activateAutoFallbackLocked(note: note)
             return consumeSnapshotLocked()
         }
-        if let (snap, seq) = update {
-            deliver(state: snap, seq: seq, cues: [])
-        }
+        guard let (snap, seq) = update else { return false }
+        deliver(state: snap, seq: seq, cues: [])
+        return true
     }
 
     private func deliver(

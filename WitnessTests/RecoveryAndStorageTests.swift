@@ -165,6 +165,397 @@ struct RecoveryAndStorageTests {
         #expect(vr.state == .valid)
     }
 
+    @Test("Markdown frontmatter, beats and cues share spoken word positions with the prompter")
+    func scriptMarkdownAlignment() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let body = """
+        ## Hook
+        Watch the light.
+        [Hold up chrome ball]
+        ## Reveal
+        Now [Cut to raw plate] look here [unfinished
+        """
+        let markdown = """
+        ---
+        id: light-test
+        title: "Light: before and after"
+        notes: |
+          Raise the ball.
+          Hold for two seconds.
+        camera: both
+        wpm: 155
+        beats:
+          - Hook
+          - 'Reveal'
+        ---
+        \(body)
+        """
+        let source = "\u{FEFF}" + markdown.replacingOccurrences(of: "\n", with: "\r\n")
+        let draft = ScriptDocumentParser.parseMarkdown(source)
+        #expect(draft.scriptID == "light-test")
+        #expect(draft.title == "Light: before and after")
+        #expect(draft.notes == "Raise the ball.\nHold for two seconds.")
+        #expect(draft.camera == .both)
+        #expect(draft.wpm == 155)
+        #expect(draft.beats == ["Hook", "Reveal"])
+        #expect(draft.body == body)
+
+        let promoted = ScriptDocumentParser.parseMarkdown("""
+        ---
+        notes: 'Lighting: warm'
+        beats: [Hook, Reveal]
+        ---
+        # Light test
+
+        \(body)
+        """)
+        #expect(promoted.title == "Light test")
+        #expect(promoted.notes == "Lighting: warm")
+        #expect(promoted.beats == ["Hook", "Reveal"])
+        #expect(promoted.body == body)
+
+        let doc = ScriptDocumentParser.parse(draft.body)
+        let prompter = PrompterEngine.parseScript(draft.body)
+        #expect(doc.displayWords == ["Watch", "the", "light.", "Now", "look", "here", "[unfinished"])
+        #expect(doc.beats == [
+            ScriptBeat(index: 0, title: "Hook", wordIndex: 0),
+            ScriptBeat(index: 1, title: "Reveal", wordIndex: 3),
+        ])
+        #expect(doc.cues == [
+            ScriptCue(wordIndex: 3, text: "Hold up chrome ball", normalized: "hold up chrome ball"),
+            ScriptCue(wordIndex: 4, text: "Cut to raw plate", normalized: "cut to raw plate"),
+        ])
+        #expect(prompter.displayWords == doc.displayWords)
+        #expect(prompter.plainWords == ["watch", "the", "light", "now", "look", "here", "unfinished"])
+        #expect(prompter.beats == doc.beats)
+        #expect(prompter.cues.map(\.name) == doc.cues.map(\.normalized))
+        #expect(prompter.cues.map(\.wordIndex) == doc.cues.map(\.wordIndex))
+
+        let words = prompter.plainWords + Array(repeating: "pause", count: 40) + ["roll", "the", "credits"]
+        let near = try #require(PrompterEngine.matchPosition(heard: "Watch the light!", words: words, currentIndex: 0))
+        #expect(near == 3)
+        #expect(PrompterEngine.matchPosition(heard: "another coffee please", words: words, currentIndex: near) == nil)
+        #expect(PrompterEngine.matchPosition(heard: "the credits", words: words, currentIndex: near) == nil)
+        #expect(PrompterEngine.matchPosition(heard: "roll the credits", words: words, currentIndex: near) == 50)
+    }
+
+    @Test("Script JSON accepts objects, arrays and wrapped batches and clamps extreme finite speeds")
+    func scriptJSONFormats() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let single = #"{"id":"first","title":"First","body":"Opening","wpm":1e300}"#
+        let array = #"[\#(single),{"title":"Second","body":"Closing"}]"#
+        let one = try ScriptDocumentParser.parseJSON(Data(single.utf8))
+        #expect(one.count == 1)
+        #expect(one.first?.scriptID == "first")
+        #expect(one.first?.wpm == 220)
+        for input in [array, #"{"scripts":\#(array)}"#] {
+            let drafts = try ScriptDocumentParser.parseJSON(Data(input.utf8))
+            #expect(drafts.map(\.title) == ["First", "Second"])
+            #expect(drafts.map(\.body) == ["Opening", "Closing"])
+            #expect(drafts.first?.wpm == 220)
+        }
+    }
+
+    @Test("Refreshing Scripts consumes Markdown, text and JSON drops and preserves creation dates on replacement")
+    func scriptFileImports() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(documentsRoot: dir)
+        let scripts = dir.appending(path: "Scripts")
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        let drops = [
+            "draft.md": "---\nid: intro\ntitle: Opening\ncamera: both\n---\nFirst line",
+            "room-tone.txt": "Listen closely",
+            "Light Notes.json": #"{"title":"Lighting","body":"Raise the lamp"}"#,
+            "batch.json": #"[{"title":"Wide Shot","body":"Step back"},{"title":"Close Up","body":"Step in"}]"#,
+        ]
+        for (name, text) in drops {
+            try Data(text.utf8).write(to: scripts.appending(path: name))
+        }
+        let imported = store.refresh()
+        let ids = ["close-up", "intro", "light-notes", "room-tone", "wide-shot"]
+        #expect(imported.map(\.id).sorted() == ids)
+        let files = try FileManager.default.contentsOfDirectory(atPath: scripts.path)
+        #expect(files.sorted() == ids.map { "\($0).json" })
+        for id in ids {
+            let file = scripts.appending(path: "\(id).json")
+            let json = try #require(SafeJSON.readDictionary(from: file))
+            #expect(json["id"] as? String == id)
+        }
+        #expect(store.script(id: "room-tone")?.title == "Room tone")
+        #expect(store.script(id: "light-notes")?.body == "Raise the lamp")
+        #expect(store.script(id: "wide-shot")?.body == "Step back")
+        #expect(store.script(id: "close-up")?.body == "Step in")
+        var original = try #require(store.script(id: "intro"))
+        #expect(original.title == "Opening")
+        #expect(original.body == "First line")
+        #expect(original.camera == .both)
+        // Make a reset detectable even if both imports land in the same millisecond.
+        original.createdAt = Date(timeIntervalSince1970: 1_600_000_000)
+        try store.save(original)
+        try Data("---\nid: intro\ntitle: Revised\n---\nNew line".utf8).write(to: scripts.appending(path: "draft.md"))
+        let refreshed = store.refresh()
+        #expect(refreshed.map(\.id).sorted() == ids)
+        let revised = try #require(store.script(id: "intro"))
+        #expect(revised.title == "Revised")
+        #expect(revised.body == "New line")
+        #expect(revised.createdAt == original.createdAt)
+        #expect(!FileManager.default.fileExists(atPath: scripts.appending(path: "draft.md").path))
+    }
+
+    @Test("Duplicate script titles get distinct IDs; archiving and deletion preserve other scripts and recordings")
+    func scriptStoreLifecycle() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(documentsRoot: dir)
+        let first = try store.upsert(ScriptDraft(title: "Wide Shot", body: "First"))
+        let second = try store.upsert(ScriptDraft(title: "Wide Shot", body: "Second"))
+        #expect(first.id == "wide-shot")
+        #expect(second.id == "wide-shot-2")
+        #expect(store.script(id: first.id)?.body == "First")
+        let bundle = dir.appending(path: "wide-shot.witness")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let info = bundle.appending(path: "info.json")
+        let metadata = Data(#"{"format":"witness","version":2,"script_id":"wide-shot"}"#.utf8)
+        try metadata.write(to: info)
+        try store.setArchived(id: first.id, archived: true)
+        #expect(store.script(id: first.id)?.isArchived == true)
+        try store.setArchived(id: first.id, archived: false)
+        #expect(store.script(id: first.id)?.isArchived == false)
+        // A drop awaiting refresh can have the same filename stem but a different script ID.
+        let pending = store.rootURL.appending(path: "wide-shot.md")
+        let drop = Data("---\nid: pickup\n---\nNew reading".utf8)
+        try drop.write(to: pending)
+        try store.delete(id: first.id)
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "Scripts/wide-shot.json").path))
+        #expect(store.script(id: second.id)?.body == "Second")
+        let retained = try Data(contentsOf: info)
+        #expect(retained == metadata)
+        let pendingData = try? Data(contentsOf: pending)
+        #expect(pendingData == drop, "Deleting a script must preserve a pending import for another ID")
+    }
+
+    @Test("Unsafe script IDs fail before any batch write and invalid Markdown stays unimported")
+    func scriptStoreInvalidIDs() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(documentsRoot: dir)
+        for id in ["../evil", "a/b", "a\\b", ".hidden", "foo..bar", "trailing.", ""] {
+            #expect(throws: ScriptError.invalidID(id)) {
+                try store.save(ScriptProject(id: id, title: "Test", body: "Text"))
+            }
+            #expect(throws: ScriptError.invalidID(id)) {
+                try store.upsert(ScriptDraft(scriptID: id, title: "Test", body: "Text"))
+            }
+            #expect(throws: ScriptError.invalidID(id)) { try store.delete(id: id) }
+            #expect(store.script(id: id) == nil)
+        }
+        #expect(throws: ScriptError.invalidID("../evil")) {
+            try store.upsertBatch([
+                ScriptDraft(scriptID: "first", title: "First", body: "Valid"),
+                ScriptDraft(scriptID: "../evil", title: "Second", body: "Invalid"),
+            ])
+        }
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "evil.json").path))
+        #expect(!FileManager.default.fileExists(atPath: store.rootURL.appending(path: "first.json").path))
+        let drop = store.rootURL.appending(path: "invalid.md")
+        try Data("---\nid: ../escaped\n---\nInvalid".utf8).write(to: drop)
+        #expect(store.refresh().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: drop.path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "escaped.json").path))
+    }
+
+    @Test("Script imports and mutations leave symbolic links and their external targets intact")
+    func scriptStoreSymlinks() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(documentsRoot: dir)
+        let fm = FileManager.default
+        try fm.createDirectory(at: store.rootURL, withIntermediateDirectories: true)
+        let sources = [
+            "outside.md": "---\nid: external\n---\nOutside",
+            "linked.json": #"{"id":"linked","title":"Linked","body":"Outside"}"#,
+        ]
+        for (name, text) in sources {
+            let target = dir.appending(path: name)
+            try Data(text.utf8).write(to: target)
+            try fm.createSymbolicLink(at: store.rootURL.appending(path: name), withDestinationURL: target)
+        }
+        #expect(store.refresh().isEmpty)
+        #expect(store.script(id: "linked") == nil)
+        #expect(throws: ScriptError.invalidID("linked")) {
+            try store.upsert(ScriptDraft(scriptID: "linked", title: "Replace", body: "Changed"))
+        }
+        #expect(throws: ScriptError.notFound("linked")) { try store.delete(id: "linked") }
+        for (name, text) in sources {
+            let link = store.rootURL.appending(path: name)
+            let destination = try fm.destinationOfSymbolicLink(atPath: link.path)
+            let contents = try Data(contentsOf: dir.appending(path: name))
+            #expect(destination == dir.appending(path: name).path)
+            #expect(contents == Data(text.utf8))
+        }
+    }
+
+    @Test("Script links decode query fields and unpadded base64url and enforce the 64 KB decoded limit")
+    func scriptDeepLinks() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func parse(_ link: String) throws -> PendingScriptImport {
+            let url = try #require(URL(string: link))
+            return try ScriptDeepLink.parse(url)
+        }
+        func encoded(_ json: String) -> String {
+            Data(json.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let query = try parse("witness://script?title=Quick%20Shot&body=Look%20up&notes=Use%20daylight&camera=front&wpm=150&id=quick-shot")
+        let draft = try #require(query.drafts.first)
+        #expect(draft.scriptID == "quick-shot")
+        #expect(draft.title == "Quick Shot")
+        #expect(draft.body == "Look up")
+        #expect(draft.notes == "Use daylight")
+        #expect(draft.camera == .front)
+        #expect(draft.wpm == 150)
+
+        let single = #"{"title":"A","body":"~~~???"}"#
+        let batch = #"{"scripts":[\#(single),{"title":"B","body":"Second"}]}"#
+        for json in [single, batch] {
+            let data = encoded(json)
+            #expect(data.contains("-") && data.contains("_") && !data.contains("="))
+            let pending = try parse("witness://script?data=\(data)")
+            let expected = json == single ? ["~~~???"] : ["~~~???", "Second"]
+            #expect(pending.drafts.map(\.body) == expected)
+        }
+        let limit = 64 * 1024
+        let atLimit = String(repeating: "x", count: limit - #"{"body":""}"#.utf8.count)
+        let accepted = encoded(#"{"body":"\#(atLimit)"}"#)
+        let decoded = try parse("witness://script?data=\(accepted)")
+        #expect(decoded.drafts.first?.body == atLimit)
+        let oversized = String(repeating: "x", count: limit + 1)
+        let payload = encoded(#"{"body":"\#(oversized)"}"#)
+        for query in ["body=\(oversized)", "data=\(payload)"] {
+            #expect(throws: ScriptError.payloadTooLarge(maxBytes: limit)) { try parse("witness://script?\(query)") }
+        }
+        #expect(throws: ScriptError.emptyScript) { try parse("witness://script?body=") }
+        #expect(throws: ScriptError.invalidID("../evil")) { try parse("witness://script?id=../evil&body=Text") }
+        for link in ["witness://other?body=Text", "witness://script/edit?body=Text", "https://script?body=Text"] {
+            #expect(throws: ScriptError.self) { try parse(link) }
+        }
+    }
+
+    @Test("Linked v2 takes keep independent snapshots, monotonic numbers and valid manifests through unassignment")
+    func scriptTakeSnapshots() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(documentsRoot: dir)
+        let body = "## Hook\nLook here.\n## Reveal\n[Cut to raw plate] Watch the shadow."
+        let script = try store.upsert(ScriptDraft(scriptID: "shadow", title: "Shadow", body: body))
+        let beats = [
+            ScriptBeat(index: 0, title: "Hook", wordIndex: 0),
+            ScriptBeat(index: 1, title: "Reveal", wordIndex: 2),
+        ]
+        var takes: [RecordingBundle] = []
+        for number in 1...3 {
+            let url = dir.appending(path: "2026-12-28 12.00.0\(number).witness")
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            let infoURL = url.appending(path: "info.json")
+            try SafeJSON.writeThrowing(["format": "witness", "version": 2], to: infoURL)
+            let generated = await ManifestEngine.generate(for: url)
+            try #require(generated.state == .valid)
+            let bundle = try #require(BundleLibrary.readBundleSync(at: url))
+            let next = ScriptTakeHelper.nextTakeNumber(for: script.id, in: takes)
+            #expect(next == number)
+            let assigned = await BundleLibrary.assignScript(bundle, script: script, takeNumber: next)
+            try #require(assigned)
+            let linked = try #require(BundleLibrary.readBundleSync(at: url))
+            takes.append(linked)
+            #expect(linked.scriptID == script.id)
+            #expect(linked.scriptTitle == script.title)
+            #expect(linked.scriptTakeNumber == number)
+            #expect(linked.title == "Shadow · Take \(number)")
+            let info = try #require(SafeJSON.readDictionary(from: infoURL))
+            #expect(info["version"] as? Int == 2)
+            #expect(info["script_id"] as? String == script.id)
+            #expect(info["script_title"] as? String == script.title)
+            #expect(info["script_take_number"] as? Int == number)
+            let snapshotURL = url.appending(path: "slate/script.json")
+            let snapshot = try #require(SafeJSON.readDecodable(ScriptSnapshot.self, from: snapshotURL))
+            #expect(snapshot.body == body)
+            #expect(snapshot.beats == beats)
+            #expect(snapshot.takeNumber == number)
+            let detail = await BundleLibrary.loadDetail(for: linked)
+            #expect(detail?.scriptSnapshot == snapshot)
+            let manifestURL = url.appending(path: "manifest.sha256.json")
+            let manifest = try #require(SafeJSON.readDecodable(ManifestEngine.Document.self, from: manifestURL))
+            #expect(manifest.files.map(\.path).contains("slate/script.json"))
+            let verified = await ManifestEngine.verify(for: url)
+            #expect(verified.state == .valid)
+        }
+
+        await BundleLibrary.delete(takes[1])
+        let remaining = await BundleLibrary.scan(roots: [(dir, false)])
+        #expect(remaining.compactMap(\.scriptTakeNumber).sorted() == [1, 3])
+        #expect(ScriptTakeHelper.nextTakeNumber(for: script.id, in: remaining) == 4)
+        try store.upsert(ScriptDraft(scriptID: script.id, title: "Revision", body: "A new reading."))
+        #expect(store.script(id: script.id)?.body == "A new reading.")
+        let firstURL = takes[0].url.appending(path: "slate/script.json")
+        let original = try #require(SafeJSON.readDictionary(from: firstURL))
+        #expect(original["body"] as? String == body)
+        #expect(original["take_number"] as? Int == 1)
+
+        let renamed = await BundleLibrary.rename(takes[2], to: "Final cut")
+        try #require(renamed)
+        for take in [takes[0], takes[2]] {
+            let removed = await BundleLibrary.assignScript(take, script: nil, takeNumber: nil)
+            try #require(removed)
+            let info = try #require(SafeJSON.readDictionary(from: take.url.appending(path: "info.json")))
+            #expect(info["version"] as? Int == 2)
+            for key in ["script_id", "script_title", "script_take_number"] {
+                #expect(info[key] == nil)
+            }
+            if take.scriptTakeNumber == 1 {
+                #expect(info["title"] == nil)
+            } else {
+                #expect(info["title"] as? String == "Final cut")
+            }
+            #expect(!FileManager.default.fileExists(atPath: take.url.appending(path: "slate/script.json").path))
+            let verified = await ManifestEngine.verify(for: take.url)
+            #expect(verified.state == .valid)
+        }
+    }
+
+    #if DEBUG || targetEnvironment(simulator)
+    @Test("Demo scripts seed in reading order with four verified v2 takes and one circled take")
+    func demoScriptTakes() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await DemoBundleSeeder().seedDemoScriptsIfNeeded(in: dir, includeScriptTakes: true, force: true)
+        let scripts = ScriptStore(documentsRoot: dir).refresh()
+        let backgrounds = "why-fake-backgrounds-look-fake"
+        let hologram = "forty-cent-hologram-prop"
+        #expect(scripts.map(\.id) == [backgrounds, hologram, "matching-handheld-lens-shake"])
+        let bundles = await BundleLibrary.scan(roots: [(dir, false)])
+        #expect(bundles.count == 4)
+        let group = ScriptTakeHelper.takes(for: backgrounds, in: bundles)
+        #expect(group.compactMap(\.scriptTakeNumber) == [1, 2, 3])
+        #expect(group.map(\.flagged) == [false, true, false])
+        let prop = ScriptTakeHelper.takes(for: hologram, in: bundles)
+        #expect(prop.compactMap(\.scriptTakeNumber) == [1])
+        #expect(prop.first?.flagged == false)
+        for bundle in bundles {
+            let info = try #require(SafeJSON.readDictionary(from: bundle.url.appending(path: "info.json")))
+            #expect(info["format"] as? String == "witness")
+            #expect(info["version"] as? Int == 2)
+            let verified = await ManifestEngine.verify(for: bundle.url)
+            #expect(verified.state == .valid)
+        }
+    }
+    #endif
+
     @Test("AppLogger preserves prior log on start and rotates to log.prev.txt when over maxBytes")
     func appLoggerRotation() async throws {
         let dir = try makeTempDir()

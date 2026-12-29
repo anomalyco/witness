@@ -177,12 +177,14 @@ struct RootView: View {
                 showStopAudioCloseConfirm = false
             }
             syncModalCameraPause()
+            presentPendingScriptImport()
         }
         .onChange(of: isObjectOrRoomPlanActive) { _, _ in
             syncModalCameraPause()
         }
         .onChange(of: store.phase.isBusy) { _, _ in
             syncModalCameraPause()
+            presentPendingScriptImport()
         }
         .onChange(of: router.showOnboarding, initial: true) { _, showing in
             if showing { setupBeforeOnboarding = store.setupMode }
@@ -268,6 +270,16 @@ struct RootView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+        case .scripts:
+            scriptsStack
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        case .scriptImport(let pending):
+            ScriptImportSheet(store: store, router: router, pending: pending) {
+                router.activeSheet = nil
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         case .library:
             libraryStack
                 .presentationDetents([.large])
@@ -333,12 +345,55 @@ struct RootView: View {
                 router: router,
                 bundle: latest(bundle),
                 initialTab: router.requestedInspectorTab,
-                onClose: { router.popLibrary() }
+                onClose: { leaveTake(bundle) }
             )
             .navigationTransition(.zoom(sourceID: bundle.id, in: libraryZoom))
         case .files(let bundle):
             BrowseFilesView(store: store, bundle: latest(bundle))
+        case .script(let id):
+            ScriptProjectDetailView(store: store, router: router, scriptID: id)
+                .overlay(alignment: .top) { LibraryToast(store: store) }
         }
+    }
+
+    /// Leaves a take that is gone. The Library may have left it already, so this never pops the script
+    /// underneath.
+    private func leaveTake(_ bundle: RecordingBundle) {
+        let index = router.libraryPath.lastIndex { route in
+            if case .take(let shown) = route { return shown.id == bundle.id }
+            return false
+        }
+        if let index { router.libraryPath = Array(router.libraryPath.prefix(index)) }
+    }
+
+    // MARK: - Scripts Stack
+
+    /// `ScriptsListView` and `ScriptProjectDetailView` add titles and toolbars, never another `NavigationStack`.
+    private var scriptsStack: some View {
+        NavigationStack(path: $router.scriptsPath) {
+            ScriptsListView(store: store, router: router) {
+                router.activeSheet = nil
+            }
+            .navigationDestination(for: ScriptRoute.self) { route in
+                switch route {
+                case .detail(let id):
+                    ScriptProjectDetailView(store: store, router: router, scriptID: id)
+                }
+            }
+        }
+        .sheet(item: $router.librarySheet) { sheet in
+            librarySheetContent(sheet)
+                .preferredColorScheme(.dark)
+                .tint(WT.ink)
+        }
+    }
+
+    /// Shows a script that arrived during a recording, once the recording is over.
+    private func presentPendingScriptImport() {
+        guard !store.phase.isBusy, !isAudioOnlyCaptureActive,
+              let pending = store.pendingScriptImport else { return }
+        store.pendingScriptImport = nil
+        router.openScriptImport(pending)
     }
 
     @ViewBuilder
@@ -399,6 +454,9 @@ struct RootView: View {
         switch old {
         case .library:
             router.librarySheet = nil
+        case .scripts:
+            router.scriptsPath = []
+            if next != .library { router.librarySheet = nil }
         case .settings:
             router.settingsPath = []
         case .audio:
@@ -412,7 +470,8 @@ struct RootView: View {
         switch sheet {
         case .library, .export:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .offload, .settings:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .offload,
+             .settings:
             false
         }
     }

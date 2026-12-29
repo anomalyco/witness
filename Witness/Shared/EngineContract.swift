@@ -118,9 +118,31 @@ protocol WitnessBackend: AnyObject {
     // Prompter & Practical Light (Ride)
     func updatePrompterScript(_ script: String)
     func prompterStep(delta: Int)
+    func prompterSeek(wordIndex: Int)
     func prompterReset()
+    func prompterTogglePlayPause()
+    func prompterSetPaused(_ paused: Bool)
+    func refreshSpeechModelStatus() async
+    func installSpeechModel() async
     func logRideFrame(tHost: Double, travelM: Double, speedMps: Double, doors: Double, level: Double, headroom: Double)
     func setPracticalLightActive(_ active: Bool, preset: String)
+
+    // Saved Scripts & Script Projects
+    func refreshScripts() async
+    @discardableResult func saveScript(_ script: ScriptProject) async throws -> ScriptProject
+    @discardableResult func importScriptDrafts(_ drafts: [ScriptDraft]) async throws -> [ScriptProject]
+    func parseScriptFile(from url: URL) async throws -> [ScriptDraft]
+    func setScriptArchived(id: String, archived: Bool) async
+    /// Deletes only the saved script file; never deletes recorded `.witness` takes.
+    func deleteScript(id: String) async
+    /// Switches to Capture, applies optional camera hint & WPM, loads the script, and shows the teleprompter.
+    func activateScriptForRecording(_ script: ScriptProject)
+    /// Detaches the active script and hides the teleprompter.
+    func deactivateScript()
+    /// Assigns (or unassigns when `nil`) an existing recording to a script project and refreshes manifest entries.
+    @discardableResult func assignRecording(_ bundle: RecordingBundle, to script: ScriptProject?) async -> RecordingBundle?
+    /// Packages multiple script takes into a temporary shareable ZIP archive (for Export Best / Export All).
+    func exportScriptTakes(_ bundles: [RecordingBundle], scriptTitle: String, label: String) async throws -> URL
 
     // LUT library
     func refreshLUTs()
@@ -274,6 +296,11 @@ final class WitnessStore {
     var acam = ACamMetadata()
     var trackingMarkers = TrackingMarkerConfig()
     var prompter = PrompterState()
+    var scripts: [ScriptProject] = []
+    var isLoadingScripts: Bool = false
+    var activeScriptID: String?
+    /// Queued script import waiting for an active recording to finish before presenting confirmation.
+    var pendingScriptImport: PendingScriptImport?
     var isRideActive: Bool = false
     var rideDoorsOpen: Bool = false
     var luts: [LUTItem] = []
@@ -322,6 +349,24 @@ final class WitnessStore {
     }
 
     var lastRecording: RecordingBundle? { recordings.first }
+
+    var activeScript: ScriptProject? {
+        guard let activeScriptID else { return nil }
+        return scripts.first { $0.id == activeScriptID }
+    }
+
+    var activeScriptNextTakeNumber: Int {
+        guard let activeScriptID else { return 1 }
+        return ScriptTakeHelper.nextTakeNumber(for: activeScriptID, in: recordings)
+    }
+
+    func takes(for scriptID: String) -> [RecordingBundle] {
+        ScriptTakeHelper.takes(for: scriptID, in: recordings)
+    }
+
+    func nextTakeNumber(for scriptID: String) -> Int {
+        ScriptTakeHelper.nextTakeNumber(for: scriptID, in: recordings)
+    }
 
     func updateSetup(_ mutate: (inout Setup) -> Void) {
         var copy = setup

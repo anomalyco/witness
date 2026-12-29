@@ -57,9 +57,11 @@ Accelerometer, gyroscope, magnetometer, attitude, air pressure and altitude read
 
 Location is optional and used only while you are using the app, to work out the sun’s position and compass heading. If you allow it, your recordings include latitude, longitude and altitude. Exports from the Export sheet leave out coordinates (and round sun angles) unless you turn on Include Location; Send to Mac, Copy to Drive and the original recording on your device keep them.
 
-### Speech
+### Speech and scripts
 
-If you use the voice-following teleprompter, Apple’s speech recognition runs on your iPhone to match your words to the script. The recognized words are saved in the recording. Audio and transcripts are not sent to Anomaly or Apple for recognition.
+Saved scripts stay on your iPhone in Witness’s `Scripts` folder in the Files app, and a copy of the script you read is saved inside each linked `.witness` recording (`slate/script.json`).
+
+If you use the voice-following teleprompter, Apple’s speech recognition runs on your iPhone to match your words to the script. The recognized words are saved in the recording. Audio and transcripts are not sent to Anomaly or Apple for recognition. If the on-device speech language is not installed yet and you tap Download, iOS downloads that language asset from Apple; no audio or script text is sent.
 
 ### Photos
 
@@ -69,15 +71,15 @@ Witness can add an exported video to your photo library when you ask it to, or a
 
 ### Wi-Fi offload
 
-You can start a local web server in Send to Mac to copy recordings to a computer on the same network. It stays off until you tap Start, stops when you close Send to Mac, and pauses while Witness is in the background. While it runs, the iPhone announces itself on the local network with Bonjour.
+You can start a local web server in Send to Mac to copy recordings to, and list, add or remove saved scripts from, a computer on the same network. It stays off until you tap Start, stops when you close Send to Mac, and pauses while Witness is in the background. While it runs, the iPhone announces itself on the local network with Bonjour.
 
-The server uses HTTP, which is not encrypted. A 6-digit PIN is required by default (you can change this in Settings, under Advanced); without a PIN, anyone on the network can download your recordings. Use a network you trust and stop the server when you finish.
+The server uses HTTP, which is not encrypted. A 6-digit PIN is required by default (you can change this in Settings, under Advanced); without a PIN, anyone on the network can download your recordings or change your saved scripts. Use a network you trust and stop the server when you finish.
 
 ### Clock check
 
 When you start a recording, Witness asks Apple’s time server, `time.apple.com`, for the current time so that timecode is accurate. The request contains a timestamp and no recordings or identifiers. As with any connection, the server sees your IP address. To stop these requests, open Settings, choose Advanced and switch off Use Internet Time.
 
-Witness makes no other internet connections.
+Witness makes no other internet connections (aside from iOS downloading an on-device speech language from Apple if you tap Download in the teleprompter).
 
 ## Backups, logs and TestFlight
 

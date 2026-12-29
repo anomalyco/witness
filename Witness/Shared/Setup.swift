@@ -142,10 +142,12 @@ struct Setup: Codable, Equatable, Sendable {
     struct Script: Codable, Equatable, Sendable {
         enum Move: String, Codable, CaseIterable, Sendable { case voice, speed, tap }
         var on = false
-        var size = 32.0
+        var size = 26.0
         var move = Move.voice
         var pace = 140.0
         var mirrored = false
+        /// Optional 3-2-1 countdown before starting a take while the teleprompter is active.
+        var countdown = false
     }
 
     struct Elevator: Codable, Equatable, Sendable {

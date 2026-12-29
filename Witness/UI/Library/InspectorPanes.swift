@@ -1283,6 +1283,8 @@ struct InspectorInfoPane: View {
     @Bindable var notes: InspectorNotes
     let onToggleCircle: () -> Void
     let onJumpToTime: (Double) -> Void
+    var onOpenScript: ((String) -> Void)? = nil
+    var onAssignScript: ((ScriptProject?) -> Void)? = nil
 
     @State private var fileCount: Int?
     @FocusState private var isEditingNotes: Bool
@@ -1290,6 +1292,7 @@ struct InspectorInfoPane: View {
     var body: some View {
         Form {
             noteSection
+            scriptSection
             resultSection
             detailSections
             filesSection
@@ -1303,6 +1306,7 @@ struct InspectorInfoPane: View {
         }
         .onDisappear { notes.flush() }
         .task(id: bundle.id) {
+            if store.scripts.isEmpty { await store.backend?.refreshScripts() }
             let groups = await store.backend?.bundleFiles(for: bundle) ?? []
             let count = groups.reduce(0) { $0 + $1.items.count }
             fileCount = count > 0 ? count : nil
@@ -1319,7 +1323,106 @@ struct InspectorInfoPane: View {
                 .lineLimit(1...8)
                 .focused($isEditingNotes)
                 .accessibilityIdentifier("inspector.notes.field")
+            if bundle.scriptID == nil, !assignableScripts.isEmpty {
+                assignMenu("Script", value: "None")
+            }
         }
+    }
+
+    // MARK: Script
+
+    private var linkedScript: ScriptProject? {
+        store.scripts.first { $0.id == bundle.scriptID }
+    }
+
+    private var assignableScripts: [ScriptProject] {
+        store.scripts.filter { !$0.isArchived }
+    }
+
+    @ViewBuilder
+    private var scriptSection: some View {
+        if let scriptID = bundle.scriptID {
+            Section("Script") {
+                if linkedScript != nil {
+                    Button {
+                        onOpenScript?(scriptID)
+                    } label: {
+                        HStack(spacing: 8) {
+                            linkedScriptLabel
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                    .accessibilityIdentifier("inspector.script.link")
+                } else {
+                    // The script was deleted. The take still carries its own copy of the title.
+                    linkedScriptLabel
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("inspector.script.snapshot")
+                }
+
+                assignMenu("Change Script", value: nil)
+            }
+        }
+    }
+
+    private var linkedScriptLabel: some View {
+        let title = linkedScript?.title ?? bundle.scriptTitle ?? detail?.scriptSnapshot?.scriptTitle ?? "Script"
+        let take = (bundle.scriptTakeNumber ?? detail?.scriptSnapshot?.takeNumber).map { "Take \($0)" }
+        let facts = [take, linkedScript == nil ? "Snapshot" : nil].compactMap { $0 }.joined(separator: " · ")
+
+        return HStack(spacing: 8) {
+            Label {
+                Text(title)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            } icon: {
+                Image(systemName: "text.alignleft")
+            }
+            .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+            Text(facts)
+                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+        }
+    }
+
+    private func assignMenu(_ title: String, value: String?) -> some View {
+        Menu {
+            ForEach(assignableScripts) { script in
+                let isCurrent = script.id == bundle.scriptID
+                Button {
+                    guard !isCurrent else { return }
+                    onAssignScript?(script)
+                } label: {
+                    if isCurrent { Image(systemName: "checkmark") }
+                    Text(script.title)
+                }
+            }
+            if bundle.scriptID != nil {
+                Section {
+                    Button("Remove from Script", systemImage: "minus.circle", role: .destructive) {
+                        onAssignScript?(nil)
+                    }
+                }
+            }
+        } label: {
+            LabeledContent(title) {
+                HStack(spacing: 4) {
+                    if let value { Text(value) }
+                    Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .contentShape(.rect)
+        }
+        .foregroundStyle(.primary)
+        .accessibilityIdentifier("inspector.script.assign")
     }
 
     // MARK: Result

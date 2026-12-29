@@ -390,6 +390,8 @@ struct WitnessApp: App {
             backend.setInterfaceOrientation(router.interfaceOrientation)
         }
 
+        connectScriptIntents()
+
         ScreenBrightnessGuard.recoverIfNeeded()
         UIApplication.shared.isIdleTimerDisabled = shouldDisableIdleTimer
 
@@ -430,6 +432,11 @@ struct WitnessApp: App {
     @MainActor
     private func handleOpenURL(_ url: URL) {
         bootstrapIfNeeded()
+        // Links carry their script inside them, so there is no file to unlock.
+        if url.scheme?.lowercased() == "witness" {
+            handleWitnessLink(url)
+            return
+        }
         let ext = url.pathExtension.lowercased()
         let accessing = url.startAccessingSecurityScopedResource()
         if ext == "cube" {
@@ -463,8 +470,77 @@ struct WitnessApp: App {
                     store.showToast("Couldn't open .witness bundle")
                 }
             }
+        } else if ["md", "markdown", "txt"].contains(ext) {
+            Task { @MainActor in
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    if let drafts = try await store.backend?.parseScriptFile(from: url) {
+                        presentOrQueueScriptImport(
+                            PendingScriptImport(drafts: drafts, sourceLabel: url.lastPathComponent)
+                        )
+                    }
+                } catch {
+                    WT.hapticNotify(.error)
+                    store.showToast(error.localizedDescription)
+                }
+            }
         } else if accessing {
             url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    // MARK: - Scripts
+
+    /// Shortcuts can add or open scripts while the app is running.
+    @MainActor
+    private func connectScriptIntents() {
+        ScriptIntentBridge.onScriptsChanged = { [weak store] in
+            Task { @MainActor in await store?.backend?.refreshScripts() }
+        }
+        ScriptIntentBridge.onOpenScript = { id in
+            Task { @MainActor in await openScript(id: id) }
+        }
+        if let pendingID = ScriptIntentBridge.pendingOpenScriptID {
+            ScriptIntentBridge.pendingOpenScriptID = nil
+            ScriptIntentBridge.onOpenScript?(pendingID)
+        }
+    }
+
+    @MainActor
+    private func openScript(id: String) async {
+        await store.backend?.refreshScripts()
+        guard !store.phase.isBusy, !isAudioOnlyCaptureActive else { return }
+        if store.permissions.camera == .granted {
+            router.showOnboarding = false
+        }
+        router.openScriptDetail(id)
+    }
+
+    /// Scripts from outside are never saved without the person's review, and never interrupt a recording.
+    @MainActor
+    private func presentOrQueueScriptImport(_ pending: PendingScriptImport) {
+        if store.phase.isBusy || isAudioOnlyCaptureActive {
+            store.pendingScriptImport = pending
+            store.showToast("Script ready to review after recording")
+        } else {
+            if store.permissions.camera == .granted {
+                router.showOnboarding = false
+            }
+            router.openScriptImport(pending)
+        }
+    }
+
+    @MainActor
+    private func handleWitnessLink(_ url: URL) {
+        guard ScriptDeepLink.isScriptURL(url) else {
+            store.showToast("Unsupported Witness link")
+            return
+        }
+        do {
+            presentOrQueueScriptImport(try ScriptDeepLink.parse(url))
+        } catch {
+            WT.hapticNotify(.error)
+            store.showToast(error.localizedDescription)
         }
     }
 
@@ -573,20 +649,32 @@ struct WitnessApp: App {
 
         // Seed demo bundles / refresh library before opening library, inspector, or export.
         let screen = launch.screen?.lowercased()
+        let scriptScreens: Set<String> = ["scripts", "script-detail", "script", "prompter", "script-import"]
+        let waitsForScripts = (screen.map { scriptScreens.contains($0) } ?? false)
+            || (screen == "library" && launch.tab == "scripts")
         let waitsForLibrary = screen == "library" || screen == "recordings"
             || screen == "inspector" || screen == "detail" || screen == "result"
-            || screen == "export" || screen == "files"
+            || screen == "export" || screen == "files" || waitsForScripts
         let needsLibrary = launch.seedDemo || waitsForLibrary || screen == "offload" || screen == "wifi"
         if launch.seedDemo {
             await backend.seedDemoBundlesIfNeeded(force: false)
         }
         if needsLibrary {
             await backend.refreshLibrary()
+            await backend.refreshScripts()
             if waitsForLibrary {
                 for _ in 0..<40 where store.isLoadingLibrary || (launch.seedDemo && store.recordings.isEmpty) {
                     try? await Task.sleep(for: .milliseconds(150))
                     if !store.isLoadingLibrary && launch.seedDemo && store.recordings.isEmpty {
                         await backend.refreshLibrary()
+                    }
+                }
+            }
+            if waitsForScripts {
+                for _ in 0..<20 where store.isLoadingScripts || (launch.seedDemo && store.scripts.isEmpty) {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if !store.isLoadingScripts && launch.seedDemo && store.scripts.isEmpty {
+                        await backend.refreshScripts()
                     }
                 }
             }
@@ -598,7 +686,15 @@ struct WitnessApp: App {
         }
 
         if let screen {
+            let targetScript: ScriptProject? = {
+                if let id = launch.scriptID { return store.scripts.first { $0.id == id } }
+                return store.scripts.first { !$0.isArchived } ?? store.scripts.first
+            }()
             let targetBundle: RecordingBundle? = {
+                if let id = launch.scriptID {
+                    let takes = store.takes(for: id)
+                    if let take = takes.first(where: \.flagged) ?? takes.first { return take }
+                }
                 guard !store.recordings.isEmpty else { return nil }
                 let idx = min(max(0, launch.inspectorIndex), store.recordings.count - 1)
                 return store.recordings[idx]
@@ -606,6 +702,7 @@ struct WitnessApp: App {
 
             switch screen {
             case "main", "viewfinder", "camera":
+                if launch.tab == "clean" { backend.deactivateScript() }
                 router.dismissAll()
             case "onboarding", "welcome":
                 router.onboardingStep = OnboardingStep(launchArg: launch.tab)
@@ -639,18 +736,58 @@ struct WitnessApp: App {
                 router.openSheet(.acam)
             case "calibration", "cal", "lenses":
                 router.openSheet(.calibration)
+            case "scripts":
+                router.openScripts(scriptID: launch.tab == "detail" ? targetScript?.id : nil)
+            case "script-detail":
+                router.openScripts(scriptID: targetScript?.id)
             case "prompter", "script":
-                if launch.tab == "overlay" {
-                    store.updateSetup { $0.script.on = true }
+                switch launch.tab {
+                case "overlay", "controls":
+                    router.showPrompterControls = false
+                    if let targetScript {
+                        backend.activateScriptForRecording(targetScript)
+                    } else {
+                        store.updateSetup { $0.script.on = true }
+                    }
+                    if let word = launch.prompterWord { backend.prompterSeek(wordIndex: word) }
+                    if launch.tab == "controls" { router.showPrompterControls = true }
+                case "posttake":
+                    router.showPrompterControls = false
+                    if let targetScript {
+                        showPostTake(for: targetScript, fallback: targetBundle, backend: backend)
+                    }
+                case "detail":
+                    router.openScripts(scriptID: targetScript?.id)
+                default:
+                    router.openScripts()
+                }
+            case "script-import":
+                if let targetScript {
+                    router.openScriptImport(PendingScriptImport(
+                        drafts: [ScriptDraft(
+                            scriptID: targetScript.id,
+                            title: targetScript.title,
+                            body: targetScript.body,
+                            notes: targetScript.notes,
+                            camera: targetScript.camera,
+                            wpm: targetScript.wpm,
+                            beats: targetScript.beats
+                        )],
+                        sourceLabel: "Link"
+                    ))
                 } else {
-                    router.openSheet(.prompter)
+                    router.openScripts()
                 }
             case "doitall":
                 backend.selectMode(.doItAll)
                 backend.startDoItAll()
             case "library", "recordings":
-                UserDefaults.standard.set(launch.tab == "list", forKey: WitnessRouter.libraryListKey)
-                router.openLibrary()
+                if launch.tab == "scripts" {
+                    router.openLibrary(filter: .scripts)
+                } else {
+                    UserDefaults.standard.set(launch.tab == "list", forKey: WitnessRouter.libraryListKey)
+                    router.openLibrary(filter: .all)
+                }
             case "inspector", "detail", "result":
                 if let b = targetBundle {
                     router.openInspector(b, tab: InspectorTab(launchArg: launch.tab))
@@ -685,6 +822,27 @@ struct WitnessApp: App {
             try? await Task.sleep(for: .milliseconds(250))
             backend.triggerPrimaryAction()
         }
+    }
+
+    /// The bar shown right after a take. Activating the script clears any bar, so this sets it last.
+    @MainActor
+    private func showPostTake(for script: ScriptProject, fallback: RecordingBundle?, backend: any WitnessBackend) {
+        backend.activateScriptForRecording(script)
+        let takes = store.takes(for: script.id)
+        // The newest take nobody has circled yet, so the bar still offers Keep.
+        let uncircled = takes.last(where: { !$0.flagged }) ?? takes.last ?? fallback
+        let second = takes.first(where: { $0.scriptTakeNumber == 2 })
+        guard let take = store.launch.inspectorIndex == 2 ? (second ?? uncircled) : uncircled else { return }
+        store.postTakeBanner = PostTakeBanner(
+            recording: take,
+            health: TakeHealth(grade: take.health, summary: take.healthSummary, issues: []),
+            offerScanAfter: false,
+            offerRoomTone: false,
+            expiresAt: Date().addingTimeInterval(30),
+            scriptID: script.id,
+            scriptTitle: script.title,
+            scriptTakeNumber: take.scriptTakeNumber ?? max(1, takes.count)
+        )
     }
 
     @MainActor

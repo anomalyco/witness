@@ -138,13 +138,25 @@ struct InspectorView: View {
                 }
             }
             .overlay(alignment: .top) { LibraryToast(store: store) }
-            .navigationTitle(currentBundle.displayTitle(for: store.setupMode))
+            .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
             .modifier(RecordingPrompts(store: store, state: $prompt, willDelete: {
                 notes.discard()
                 pauseAll()
             }))
+    }
+
+    /// Shows "Take 2" instead of truncating "Long Script Title · Take 2" when the default title is unchanged.
+    private var navigationTitleText: String {
+        if let n = currentBundle.scriptTakeNumber,
+           let scriptTitle = currentBundle.scriptTitle {
+            let defaultTitle = ScriptTakeHelper.defaultTitle(scriptTitle: scriptTitle, takeNumber: n)
+            if currentBundle.title == nil || currentBundle.title == defaultTitle {
+                return "Take \(n)"
+            }
+        }
+        return currentBundle.displayTitle(for: store.setupMode)
     }
 
     @ViewBuilder
@@ -224,7 +236,7 @@ struct InspectorView: View {
         Menu {
             Button(
                 currentBundle.flagged ? "Remove Circle" : "Circle Take",
-                systemImage: currentBundle.flagged ? "circle.slash" : "checkmark.circle",
+                systemImage: currentBundle.flagged ? "star.slash" : "star",
                 action: toggleCircle
             )
             Button("Rename", systemImage: "pencil") {
@@ -261,6 +273,22 @@ struct InspectorView: View {
             if let updated = store.recordings.first(where: { $0.id == target.id }) {
                 currentBundle = updated
             }
+        }
+    }
+
+    /// Moves this take to another script, or takes it out of its script when nil.
+    private func assignScript(_ script: ScriptProject?) {
+        WT.hapticSelect()
+        let target = currentBundle
+        Task {
+            guard let updated = await store.backend?.assignRecording(target, to: script) else {
+                WT.hapticNotify(.error)
+                store.showToast("Couldn’t update this take")
+                return
+            }
+            currentBundle = updated
+            if let fresh = await store.backend?.loadDetail(for: updated) { detail = fresh }
+            store.showToast(script.map { "Assigned to \($0.title)" } ?? "Removed from script")
         }
     }
 
@@ -874,7 +902,9 @@ struct InspectorView: View {
             ),
             notes: notes,
             onToggleCircle: toggleCircle,
-            onJumpToTime: jump
+            onJumpToTime: jump,
+            onOpenScript: { router.openScriptDetail($0) },
+            onAssignScript: assignScript
         )
     }
 

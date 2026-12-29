@@ -68,9 +68,11 @@ A recording holds only the parts you captured:
 
 All streams use one clock, so frames, depth and poses line up by timestamp. See [docs/FORMAT.md](docs/FORMAT.md) for every file and column.
 
+To load saved teleprompter scripts locally (file drop, Send to Mac HTTP API, `witness://script` links, or Shortcuts) and read linked multi-take bundles, see [docs/SCRIPTS.md](docs/SCRIPTS.md).
+
 ## Privacy
 
-Witness has no accounts, analytics or third-party SDKs, and recordings stay on your device or a drive you choose until you share them. Its only internet connection is an optional clock check with `time.apple.com`. Recordings can contain faces, rooms and location, so check them before attaching one to an issue. Read [PRIVACY.md](PRIVACY.md).
+Witness has no accounts, analytics or third-party SDKs, and recordings stay on your device or a drive you choose until you share them. Its only internet connection is an optional clock check with `time.apple.com` (plus an optional iOS download of Apple's on-device speech language if you tap Download in the teleprompter). Recordings can contain faces, rooms and location, so check them before attaching one to an issue. Read [PRIVACY.md](PRIVACY.md).
 
 ## Support
 

@@ -259,7 +259,10 @@ enum BundleLibrary {
             primaryColorSpace: primaryColor,
             hasBothCameras: fm.fileExists(atPath: url.appending(path: "take/face.mov").path)
                 && (fm.fileExists(atPath: url.appending(path: "take/room.mov").path)
-                    || fm.fileExists(atPath: url.appending(path: "take/back.mov").path))
+                    || fm.fileExists(atPath: url.appending(path: "take/back.mov").path)),
+            scriptID: scriptText(info["script_id"]),
+            scriptTitle: scriptText(info["script_title"]),
+            scriptTakeNumber: scriptTakeNumber(info["script_take_number"])
         )
     }
 
@@ -516,6 +519,7 @@ enum BundleLibrary {
             cameraMetadata[role] = kv
         }
 
+        let scriptSnapshot = SafeJSON.readDecodable(ScriptSnapshot.self, from: url.appending(path: ScriptSnapshot.relativePath))
         return RecordingDetail(
             bundle: fresh,
             health: health,
@@ -555,7 +559,8 @@ enum BundleLibrary {
             osVersion: osVer,
             schemaVersion: schemaVersion,
             cameraMetadata: cameraMetadata,
-            firstHostTime: firstHostTime
+            firstHostTime: firstHostTime,
+            scriptSnapshot: scriptSnapshot
         )
     }
 
@@ -712,6 +717,84 @@ enum BundleLibrary {
             guard SafeJSON.write(info, to: infoURL) else { return false }
             refreshManifestEntries(in: bundle.url, relPaths: ["info.json"])
             return true
+        }
+    }
+
+    private static func scriptText(_ value: Any?) -> String? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
+    private static func scriptTakeNumber(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let take = number as? Int, take > 0 else { return nil }
+        return take
+    }
+
+    static func applyScriptLink(to info: inout [String: Any], snapshot: ScriptSnapshot) {
+        info["script_id"] = snapshot.scriptID
+        info["script_title"] = snapshot.scriptTitle
+        info["script_take_number"] = snapshot.takeNumber
+        if scriptText(info["title"]) == nil {
+            info["title"] = ScriptTakeHelper.defaultTitle(
+                scriptTitle: snapshot.scriptTitle, takeNumber: snapshot.takeNumber, maxLength: maxTitleLength
+            )
+        }
+    }
+
+    static func writeScriptSnapshot(_ snapshot: ScriptSnapshot, in bundleURL: URL) throws {
+        let url = bundleURL.appending(path: ScriptSnapshot.relativePath)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try SafeJSON.writeEncodable(snapshot, to: url)
+    }
+
+    static func assignScript(_ bundle: RecordingBundle, script: ScriptProject?, takeNumber: Int?) async -> Bool {
+        await ManifestEngine.withSerializedAccess(for: bundle.url) {
+            let infoURL = bundle.url.appending(path: "info.json")
+            let snapshotURL = bundle.url.appending(path: ScriptSnapshot.relativePath)
+            var info: [String: Any]
+            switch SafeJSON.readDictionaryResult(from: infoURL) {
+            case .value(let dict): info = dict
+            case .missing: info = ["format": "witness", "version": 2]
+            case .readError, .parseError: return false
+            }
+
+            if let oldTitle = scriptText(info["script_title"]),
+               let oldNumber = scriptTakeNumber(info["script_take_number"]),
+               info["title"] as? String == ScriptTakeHelper.defaultTitle(
+                   scriptTitle: oldTitle, takeNumber: oldNumber, maxLength: maxTitleLength
+               ) {
+                info.removeValue(forKey: "title")
+            }
+
+            let fm = FileManager.default
+            do {
+                let previous = fm.fileExists(atPath: snapshotURL.path) ? try Data(contentsOf: snapshotURL) : nil
+                if let script {
+                    let snapshot = ScriptSnapshot(script: script, takeNumber: max(1, takeNumber ?? 1))
+                    applyScriptLink(to: &info, snapshot: snapshot)
+                    try writeScriptSnapshot(snapshot, in: bundle.url)
+                } else {
+                    info.removeValue(forKey: "script_id")
+                    info.removeValue(forKey: "script_title")
+                    info.removeValue(forKey: "script_take_number")
+                    if previous != nil { try fm.removeItem(at: snapshotURL) }
+                }
+                guard SafeJSON.write(info, to: infoURL) else {
+                    // Keep the old snapshot and manifest valid if metadata could not be committed.
+                    if let previous {
+                        try previous.write(to: snapshotURL, options: .atomic)
+                    } else if script != nil {
+                        try fm.removeItem(at: snapshotURL)
+                    }
+                    return false
+                }
+                refreshManifestEntries(in: bundle.url, relPaths: ["info.json", ScriptSnapshot.relativePath])
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -1739,6 +1822,7 @@ extension BundleLibrary {
     // MARK: Plain file names
 
     private static let plainNames: [String: String] = [
+        "slate/script.json": "Script snapshot",
         "take/face.mov": "Front camera",
         "take/back.mov": "Back camera",
         "take/room.mov": "Room camera",

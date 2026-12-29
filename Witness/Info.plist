@@ -35,6 +35,19 @@
 				<string>anomaly.witness.cube-lut</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Script</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>net.daringfireball.markdown</string>
+				<string>public.plain-text</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -48,6 +61,19 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>anomaly.witness.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>witness</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -62,7 +88,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>To film your shot, scan rooms, objects, and faces in 3D, and capture lighting probes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>To offload recordings directly to your computer over local Wi-Fi.</string>
+	<string>To offload recordings and load scripts directly with your computer over local Wi-Fi.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>To put the sun where it really stood and record compass heading.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -157,6 +183,24 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>cube</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Markdown document</string>
+			<key>UTTypeIdentifier</key>
+			<string>net.daringfireball.markdown</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>md</string>
+					<string>markdown</string>
 				</array>
 			</dict>
 		</dict>

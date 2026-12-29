@@ -51,7 +51,7 @@ targets:
         NSLocationWhenInUseUsageDescription: To put the sun where it really stood and record compass heading.
         NSSpeechRecognitionUsageDescription: To follow your voice through your script on-device.
         NSPhotoLibraryAddUsageDescription: To save exported videos and plates to Photos.
-        NSLocalNetworkUsageDescription: To offload recordings directly to your computer over local Wi-Fi.
+        NSLocalNetworkUsageDescription: To offload recordings and load scripts directly with your computer over local Wi-Fi.
         NSBonjourServices:
           - _witness._tcp
           - _http._tcp
@@ -80,6 +80,11 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension:
                 - witness
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: anomaly.witness.url
+            CFBundleURLSchemes:
+              - witness
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: dev.vogel.witness.recording
             UTTypeDescription: Witness recording
@@ -96,6 +101,14 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension:
                 - cube
+          - UTTypeIdentifier: net.daringfireball.markdown
+            UTTypeDescription: Markdown document
+            UTTypeConformsTo:
+              - public.plain-text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - md
+                - markdown
         CFBundleDocumentTypes:
           - CFBundleTypeName: Witness recording
             LSItemContentTypes:
@@ -106,6 +119,12 @@ targets:
           - CFBundleTypeName: Cube LUT
             LSItemContentTypes:
               - anomaly.witness.cube-lut
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+          - CFBundleTypeName: Script
+            LSItemContentTypes:
+              - net.daringfireball.markdown
+              - public.plain-text
             LSHandlerRank: Alternate
             CFBundleTypeRole: Viewer
   WitnessTests:

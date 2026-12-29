@@ -559,8 +559,11 @@ struct GuidedStepsView: View {
 struct PostTakeToast: View {
     let banner: PostTakeBanner
     let title: String
+    var isKept: Bool = false
     let onView: () -> Void
     let onAddScan: () -> Void
+    var onToggleKeep: (() -> Void)? = nil
+    var onNextTake: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @State private var dragX: CGFloat = 0
@@ -575,22 +578,26 @@ struct PostTakeToast: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) {
-                    titleText.fixedSize()
-                    Spacer(minLength: 4)
-                    if banner.offerScanAfter { addScanButton }
-                    viewButton
-                    closeButton
-                }
-                VStack(alignment: .leading, spacing: 0) {
+            if banner.scriptID != nil {
+                scriptTakeContent
+            } else {
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 14) {
-                        titleText
+                        titleText.fixedSize()
                         Spacer(minLength: 4)
+                        if banner.offerScanAfter { addScanButton }
                         viewButton
                         closeButton
                     }
-                    if banner.offerScanAfter { addScanButton }
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 14) {
+                            titleText
+                            Spacer(minLength: 4)
+                            viewButton
+                            closeButton
+                        }
+                        if banner.offerScanAfter { addScanButton }
+                    }
                 }
             }
             if let problem {
@@ -627,12 +634,112 @@ struct PostTakeToast: View {
             dragX = 0
             // Someone using VoiceOver needs time to reach it, so it waits for them.
             guard !UIAccessibility.isVoiceOverRunning else { return }
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(max(2, banner.expiresAt.timeIntervalSinceNow)))
             if !Task.isCancelled { onDismiss() }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape, onDismiss)
         .accessibilityIdentifier("posttake.card")
+    }
+
+    // MARK: Script Takes
+
+    private var scriptTakeLabel: String {
+        guard let number = banner.scriptTakeNumber ?? banner.recording.scriptTakeNumber else { return "Take saved" }
+        return "Take \(number) saved"
+    }
+
+    /// One row on most iPhones. The close button goes first when space is short, because a swipe also closes it.
+    private var scriptTakeContent: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                scriptTakeTitle
+                Spacer(minLength: 2)
+                scriptTakeActions
+                closeButton
+                    .padding(.leading, 6)
+            }
+            HStack(spacing: 6) {
+                scriptTakeTitle
+                Spacer(minLength: 2)
+                scriptTakeActions
+            }
+            .padding(.trailing, 9)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    scriptTakeTitle
+                    Spacer(minLength: 2)
+                    scriptPill("View", id: "posttake.inspect", action: onView)
+                }
+                HStack(spacing: 6) {
+                    keepButton
+                    if let onNextTake {
+                        scriptPill("Next Take", id: "posttake.next_take", action: onNextTake)
+                    }
+                }
+                .padding(.bottom, 3)
+            }
+            .padding(.trailing, 9)
+        }
+    }
+
+    private var scriptTakeTitle: some View {
+        Text(scriptTakeLabel)
+            .font(.subheadline.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var scriptTakeActions: some View {
+        keepButton
+        if let onNextTake {
+            scriptPill("Next Take", id: "posttake.next_take", action: onNextTake)
+        }
+        scriptPill("View", id: "posttake.inspect", action: onView)
+    }
+
+    @ViewBuilder
+    private var keepButton: some View {
+        if let onToggleKeep {
+            scriptPill(
+                isKept ? "Kept" : "Keep",
+                symbol: isKept ? "star.fill" : "star",
+                isOn: isKept,
+                id: "posttake.keep",
+                action: onToggleKeep
+            )
+            .accessibilityLabel("Keep take")
+            .accessibilityAddTraits(isKept ? .isSelected : [])
+        }
+    }
+
+    private func scriptPill(
+        _ title: String,
+        symbol: String? = nil,
+        isOn: Bool = false,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let symbol { Image(systemName: symbol) }
+                Text(title)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(isOn ? Color.black : Color.primary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
+            .background(isOn ? Color.white : Color.white.opacity(0.18), in: .capsule)
+            .frame(minHeight: WT.hitMin)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     private var titleText: some View {

@@ -66,6 +66,7 @@ final class LiveWitnessBackend: WitnessBackend {
         var practicalLightEndHost: Double?
         var lastMeasuredBytes: Int64 = 0
         var lastMeasuredTime: Double = 0
+        var scriptSnapshot: ScriptSnapshot? = nil
         var existingInfo: [String: Any]
         var wasDaylight: Bool = false
         var mainStream: String?
@@ -130,6 +131,9 @@ final class LiveWitnessBackend: WitnessBackend {
     private let sensors: SensorEngine
     private let audioTools: AudioToolsEngine
     private let prompter = PrompterEngine()
+    private let scriptStore: ScriptStore
+    private var isInstallingSpeechModel = false
+    private var scriptRefreshGeneration: UInt64 = 0
     private let avCapture: AVCaptureEngine
     private let arScan: ARScanEngine
     private let faceScan: FaceScanEngine
@@ -250,6 +254,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private let activeCaptureToken = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var nextCaptureToken: UInt64 = 0
     private let activeBundleURLBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
+    private let offloadScriptsChangedBox = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
     private let offloadStatusHandlerBox = OSAllocatedUnfairLock<(@Sendable (OffloadStatus) -> Void)?>(initialState: nil)
     private var lastAudioOpenConfig: AudioOpenConfig?
 
@@ -477,6 +482,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private static let completedTakesKey = "witness.completedTakes.v2"
     private static let acamDefaultsKey = "witness.acam.v2"
+    private static let activeScriptDefaultsKey = "witness.activeScriptID.v1"
     private static let slateDefaultsKey = "witness.slate.v2"
     private static let storageFloorBytes: Int64 = 500_000_000 // 500 MB
     private static let storageFloorSeconds: Double = 20.0
@@ -508,6 +514,8 @@ final class LiveWitnessBackend: WitnessBackend {
         let sm = self.storage
         let activeURLBox = self.activeBundleURLBox
         let offloadBox = self.offloadStatusHandlerBox
+        let scriptsBox = self.offloadScriptsChangedBox
+        self.scriptStore = ScriptStore(documentsRoot: self.storage.internalRoot)
         self.offloadServer = OffloadServer(
             rootsProvider: {
                 sm.connectedRoots().map(\.url)
@@ -515,6 +523,8 @@ final class LiveWitnessBackend: WitnessBackend {
             activeBundleProvider: {
                 activeURLBox.withLock { $0 }
             },
+            scriptStore: self.scriptStore,
+            onScriptsChanged: { scriptsBox.withLock { $0 }?() },
             onStatus: { status in
                 offloadBox.withLock { $0 }?(status)
             }
@@ -544,6 +554,8 @@ final class LiveWitnessBackend: WitnessBackend {
             UserDefaults.standard.removeObject(forKey: Self.completedTakesKey)
             UserDefaults.standard.removeObject(forKey: Self.acamDefaultsKey)
             UserDefaults.standard.removeObject(forKey: Self.slateDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: Self.activeScriptDefaultsKey)
+            store.activeScriptID = nil
             completedTakeCount = 0
         } else {
             restorePersistedMetadata()
@@ -559,6 +571,9 @@ final class LiveWitnessBackend: WitnessBackend {
         store.doItAll.steps = store.setup.doItAllSteps.compactMap(DoItAllStep.init(rawValue:))
         if store.doItAll.steps.isEmpty { store.doItAll.steps = DoItAllStep.allCases }
 
+        if !launch.fresh, store.setup.script.on {
+            store.activeScriptID = UserDefaults.standard.string(forKey: Self.activeScriptDefaultsKey)
+        }
         store.prompter = prompter.state
         refreshLUTs()
         if !store.setup.screen.customLUT.isEmpty {
@@ -615,11 +630,16 @@ final class LiveWitnessBackend: WitnessBackend {
             #if targetEnvironment(simulator)
             if launch.seedDemo {
                 await DemoBundleSeeder.shared.seedIfNeeded(in: self.storage.internalRoot, force: false, onlyWhenEmpty: false)
+                await DemoBundleSeeder.shared.seedDemoScriptsIfNeeded(
+                    in: self.storage.internalRoot, includeScriptTakes: true, force: false
+                )
             } else if !launch.fresh {
                 await DemoBundleSeeder.shared.seedIfNeeded(in: self.storage.internalRoot, force: false, onlyWhenEmpty: true)
             }
             #endif
 
+            await self.refreshScripts()
+            Task { @MainActor [weak self] in await self?.refreshSpeechModelStatus() }
             await self.refreshLibrary()
             self.refreshAudioRoute()
             if !self.isBackgrounded && !self.isModalPaused && self.canAutoReconcile
@@ -802,6 +822,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func enterForeground() {
+        Task { @MainActor [weak self] in await self?.refreshScripts() }
         AppForegroundGate.setBackgrounded(false)
         isBackgrounded = false
         AppLogger.info("app", "enterForeground owner=\(store.sessionOwner.label) mode=\(store.mode.rawValue)")
@@ -1388,6 +1409,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         refreshPermissions()
         #endif
+        if case .speech = kind { await refreshSpeechModelStatus() }
     }
 
     func refreshPermissions() {
@@ -3728,7 +3750,8 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private func startTakeWithOptionalCountdown() {
         guard preflightCanRecord() else { return }
-        let secs = store.setup.screen.countdown
+        let baseSecs = store.setup.screen.countdown
+        let secs = baseSecs > 0 ? baseSecs : ((store.setup.script.on && store.setup.script.countdown && store.vfIsFilmMode) ? 3 : 0)
         guard secs > 0 else {
             startTakeNow()
             return
@@ -3769,6 +3792,7 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         pauseAutoSaveForRecording()
+        prompter.stopRehearsal()
         let pressed = ClockSync.hostTimeNow()
         let modeLabel = store.doItAll.active ? "Do It All" : (store.mode == .dual ? "Dual" : store.ways.now.name)
         let diaGen = doItAllGeneration
@@ -3799,6 +3823,7 @@ final class LiveWitnessBackend: WitnessBackend {
             var startedSensors = false
             #endif
             var prevTakeStartHost: Double?
+            var prevScriptSnapshot: ScriptSnapshot?
             var prevMainKind = ""
             var prevMainStream: String?
             var prevScanPosition = "none"
@@ -3873,6 +3898,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     preexistingFiles = Self.snapshotPartSidecarFiles(in: bundle.url)
                 }
                 prevTakeStartHost = bundle.takeStartHost
+                prevScriptSnapshot = bundle.scriptSnapshot
                 prevMainKind = bundle.mainKind
                 prevMainStream = bundle.mainStream
                 prevScanPosition = bundle.scanPosition
@@ -3913,6 +3939,18 @@ final class LiveWitnessBackend: WitnessBackend {
 
                 // Write unfinished info.json + WAL immediately for ALL modes (including other camera!).
                 bundle.journal?.record(.partStart, tHost: pressed, fields: ["part": "take", "main": bundle.mainKind])
+                if (!bundle.isAppend || bundle.existingInfo["script_id"] == nil), let script = self.store.activeScript {
+                    let otherRecordings = self.store.recordings.filter {
+                        $0.url.standardizedFileURL.path != bundle.url.standardizedFileURL.path
+                    }
+                    let number = ScriptTakeHelper.nextTakeNumber(for: script.id, in: otherRecordings)
+                    let initialMode: String? = eff.script.on
+                        ? (eff.script.move == .voice ? "voice" : (eff.script.move == .speed ? "auto" : "tap"))
+                        : nil
+                    bundle.scriptSnapshot = ScriptSnapshot(
+                        script: script, takeNumber: number, scrollMode: initialMode, capturedAt: bundle.startedAt
+                    )
+                }
                 self.writeBundleInfo(bundle, unfinished: true)
                 self.writeMetadataSidecars(into: bundle)
 
@@ -3982,6 +4020,14 @@ final class LiveWitnessBackend: WitnessBackend {
                     preexistingFiles: preexistingFiles
                 ) { b in
                     b.takeStartHost = prevTakeStartHost
+                    if b.scriptSnapshot != nil, hadExistingBundle || self.store.doItAll.active {
+                        if let previous = prevScriptSnapshot {
+                            try? BundleLibrary.writeScriptSnapshot(previous, in: b.url)
+                        } else if !preexistingFiles.contains(ScriptSnapshot.relativePath) {
+                            try? FileManager.default.removeItem(at: b.url.appending(path: ScriptSnapshot.relativePath))
+                        }
+                    }
+                    b.scriptSnapshot = prevScriptSnapshot
                     b.mainKind = prevMainKind
                     b.mainStream = prevMainStream
                     b.scanPosition = prevScanPosition
@@ -4244,6 +4290,7 @@ final class LiveWitnessBackend: WitnessBackend {
         "attitude.csv",
         "height.csv",
         "slate/slate.json",
+        ScriptSnapshot.relativePath,
         "slate/events.csv",
         "metadata/acam.json",
         "metadata/sun.json",
@@ -4541,6 +4588,18 @@ final class LiveWitnessBackend: WitnessBackend {
 
         if part == "take_av" || part == "take_ar" || part == "take_sim" {
             await prompter.stop()
+            let summary = prompter.lastRunSummary()
+            if bundle?.scriptSnapshot != nil {
+                if let mode = summary.scrollMode { bundle?.scriptSnapshot?.scrollMode = mode }
+                if !summary.beatTimestamps.isEmpty {
+                    bundle?.scriptSnapshot?.beatTimestamps = summary.beatTimestamps
+                }
+                prompter.reset()
+                // A Files or offload edit during the take must only affect the next read.
+                if store.activeScript?.body != prompter.script {
+                    await refreshScripts()
+                }
+            }
         }
         if let rw = bundle?.rideWriter {
             bundle?.rideWriter = nil
@@ -4910,6 +4969,9 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func writeMetadataSidecars(into b: ActiveBundle) {
+        if let snapshot = b.scriptSnapshot {
+            try? BundleLibrary.writeScriptSnapshot(snapshot, in: b.url)
+        }
         let fm = FileManager.default
         let slateDir = b.url.appending(path: "slate")
         let metaDir = b.url.appending(path: "metadata")
@@ -5118,6 +5180,9 @@ final class LiveWitnessBackend: WitnessBackend {
         info["has_face_scan"] = b.hasFaceScan
         info["flagged"] = info["flagged"] as? Bool ?? false
         info["notes"] = info["notes"] as? String ?? store.slate.notes
+        if let snapshot = b.scriptSnapshot {
+            BundleLibrary.applyScriptLink(to: &info, snapshot: snapshot)
+        }
         #if targetEnvironment(simulator)
         info["is_simulated"] = true
         #endif
@@ -5241,8 +5306,12 @@ final class LiveWitnessBackend: WitnessBackend {
                     recording: saved,
                     health: health,
                     verdict: b.verdict,
-                    offerScanAfter: finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true),
-                    offerRoomTone: finishedTake && !saved.hasRoomTone
+                    offerScanAfter: b.scriptSnapshot == nil && finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true),
+                    offerRoomTone: finishedTake && !saved.hasRoomTone,
+                    expiresAt: Date().addingTimeInterval(saved.scriptID != nil ? 10 : 8),
+                    scriptID: saved.scriptID ?? b.scriptSnapshot?.scriptID,
+                    scriptTitle: saved.scriptTitle ?? b.scriptSnapshot?.scriptTitle,
+                    scriptTakeNumber: saved.scriptTakeNumber ?? b.scriptSnapshot?.takeNumber
                 )
             }
             if finishedTake && store.setup.files.photos && saved.hasVideo {
@@ -6950,6 +7019,192 @@ final class LiveWitnessBackend: WitnessBackend {
         prompter.reset()
     }
 
+    func prompterSeek(wordIndex: Int) {
+        prompter.seek(toWordIndex: wordIndex)
+    }
+
+    func prompterTogglePlayPause() {
+        prompter.togglePlayPause(config: store.setup.script)
+    }
+
+    func prompterSetPaused(_ paused: Bool) {
+        prompter.setPaused(paused)
+    }
+
+    func refreshSpeechModelStatus() async {
+        guard !isInstallingSpeechModel else { return }
+        let status = await PrompterEngine.speechModelStatus()
+        guard !isInstallingSpeechModel else { return }
+        prompter.setSpeechModelState(PrompterEngine.uiState(from: status))
+    }
+
+    func installSpeechModel() async {
+        guard !store.phase.isActivelyRecording, !isInstallingSpeechModel else { return }
+        if case .downloading = prompter.state.speechModel { return }
+        isInstallingSpeechModel = true
+        let localeID = Locale.current.identifier(.bcp47)
+        prompter.setSpeechModelState(.downloading(localeID: localeID, fraction: 0))
+        let progressBox = OSAllocatedUnfairLock<Progress?>(initialState: nil)
+        let poll = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if let progress = progressBox.withLock({ $0 }) {
+                    let fraction = progress.fractionCompleted
+                    if fraction.isFinite {
+                        self.prompter.setSpeechModelState(.downloading(localeID: localeID, fraction: min(1, max(0, fraction))))
+                    }
+                }
+            }
+        }
+        defer {
+            poll.cancel()
+            isInstallingSpeechModel = false
+        }
+        do {
+            let status = try await PrompterEngine.installSpeechModel { progress in
+                progressBox.withLock { $0 = progress }
+            }
+            prompter.setSpeechModelState(PrompterEngine.uiState(from: status))
+        } catch {
+            prompter.setSpeechModelState(.failed(message: "Download failed. Try again."))
+        }
+    }
+
+    // MARK: - Script projects
+
+    func refreshScripts() async {
+        scriptRefreshGeneration &+= 1
+        let generation = scriptRefreshGeneration
+        store.isLoadingScripts = true
+        let scripts = await Task.detached(priority: .userInitiated) { [scriptStore] in
+            scriptStore.refresh()
+        }.value
+        guard generation == scriptRefreshGeneration else { return }
+        let previousBody = store.activeScript?.body
+        store.scripts = scripts
+        store.isLoadingScripts = false
+        guard store.activeScriptID != nil, !store.phase.isActivelyRecording else { return }
+        guard let active = store.activeScript else {
+            store.activeScriptID = nil
+            UserDefaults.standard.removeObject(forKey: Self.activeScriptDefaultsKey)
+            return
+        }
+        let current = prompter.state
+        if current.script != active.body, !current.isRunning || current.script == previousBody {
+            prompter.updateScript(active.body)
+        }
+    }
+
+    @discardableResult
+    func saveScript(_ script: ScriptProject) async throws -> ScriptProject {
+        let saved = try await Task.detached(priority: .userInitiated) { [scriptStore] in
+            try scriptStore.save(script)
+        }.value
+        await refreshScripts()
+        if store.activeScriptID == saved.id, !store.phase.isActivelyRecording, prompter.script != saved.body {
+            prompter.updateScript(saved.body)
+        }
+        return saved
+    }
+
+    @discardableResult
+    func importScriptDrafts(_ drafts: [ScriptDraft]) async throws -> [ScriptProject] {
+        let saved = try await Task.detached(priority: .userInitiated) { [scriptStore] in
+            try scriptStore.upsertBatch(drafts)
+        }.value
+        await refreshScripts()
+        return saved
+    }
+
+    func parseScriptFile(from url: URL) async throws -> [ScriptDraft] {
+        try await Task.detached(priority: .userInitiated) {
+            try ScriptStore.parseFile(at: url)
+        }.value
+    }
+
+    func setScriptArchived(id: String, archived: Bool) async {
+        _ = await Task.detached(priority: .userInitiated) { [scriptStore] in
+            try? scriptStore.setArchived(id: id, archived: archived)
+        }.value
+        await refreshScripts()
+    }
+
+    func deleteScript(id: String) async {
+        let deleted = await Task.detached(priority: .userInitiated) { [scriptStore] in
+            (try? scriptStore.delete(id: id)) != nil
+        }.value
+        if deleted, store.activeScriptID == id, !store.phase.isActivelyRecording { deactivateScript() }
+        await refreshScripts()
+    }
+
+    func activateScriptForRecording(_ script: ScriptProject) {
+        guard !store.phase.isActivelyRecording else { return }
+        prompter.stopRehearsal()
+        if store.toolCapture != nil { endToolCapture() }
+        if store.viewfinderMode != .capture { selectViewfinderMode(.capture) }
+        if let hint = script.camera, store.cameraChoices.contains(hint.captureChoice) {
+            setCaptureCameras(hint.captureChoice)
+        }
+        store.activeScriptID = script.id
+        UserDefaults.standard.set(script.id, forKey: Self.activeScriptDefaultsKey)
+        store.postTakeBanner = nil
+        store.updateSetup { setup in
+            setup.script.on = true
+            if let wpm = script.wpm { setup.script.pace = Double(ScriptProject.clampWPM(wpm)) }
+            if setup.script.move == .tap { setup.script.move = .speed }
+        }
+        prompter.updateScript(script.body)
+        prompter.reset()
+        Task { @MainActor [weak self] in await self?.refreshSpeechModelStatus() }
+    }
+
+    func deactivateScript() {
+        guard !store.phase.isActivelyRecording else { return }
+        store.activeScriptID = nil
+        UserDefaults.standard.removeObject(forKey: Self.activeScriptDefaultsKey)
+        store.updateSetup { $0.script.on = false }
+        prompter.stopRehearsal()
+        prompter.reset()
+    }
+
+    @discardableResult
+    func assignRecording(_ bundle: RecordingBundle, to script: ScriptProject?) async -> RecordingBundle? {
+        let takeNumber = script.map { project in
+            if bundle.scriptID == project.id { return bundle.scriptTakeNumber ?? 1 }
+            return ScriptTakeHelper.nextTakeNumber(for: project.id, in: store.recordings.filter { $0.id != bundle.id })
+        }
+        guard await BundleLibrary.assignScript(bundle, script: script, takeNumber: takeNumber) else { return nil }
+        await refreshLibrary()
+        return await BundleLibrary.readBundle(at: bundle.url, isExternal: bundle.isExternal)
+    }
+
+    func exportScriptTakes(_ bundles: [RecordingBundle], scriptTitle: String, label: String) async throws -> URL {
+        guard !bundles.isEmpty else { throw ZipArchiveError.nothingToExport }
+        let entries = try await Task.detached(priority: .userInitiated) {
+            var entries: [ZipArchiveWriter.Entry] = []
+            var folders = Set<String>()
+            for bundle in bundles {
+                // Internal and external drives can have recordings with identical timestamps.
+                let name = bundle.url.lastPathComponent
+                var folder = name
+                var suffix = 2
+                while !folders.insert(folder).inserted {
+                    folder = "\(bundle.url.deletingPathExtension().lastPathComponent) \(suffix).witness"
+                    suffix += 1
+                }
+                entries += try AppPackExporter.rawEntries(bundleURL: bundle.url, folder: folder, includeLocation: false)
+            }
+            return entries
+        }.value
+        let filename = "\(ScriptDocumentParser.slugify(scriptTitle))-\(ScriptDocumentParser.slugify(label)).zip"
+        let outURL = FileManager.default.temporaryDirectory.appending(path: filename)
+        if FileManager.default.fileExists(atPath: outURL.path) { try FileManager.default.removeItem(at: outURL) }
+        return try await ZipArchiveWriter.write(entries, to: outURL) { _ in }
+    }
+
+    // MARK: - Practical light
+
     func logRideFrame(tHost: Double, travelM: Double, speedMps: Double, doors: Double, level: Double, headroom: Double) {
         guard let b = activeBundle else { return }
         switch store.phase {
@@ -7236,7 +7491,10 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func toggleFlag(_ bundle: RecordingBundle) async {
-        _ = await BundleLibrary.toggleFlag(bundle)
+        let next = await BundleLibrary.toggleFlag(bundle)
+        if store.postTakeBanner?.recording.id == bundle.id {
+            store.postTakeBanner?.recording.flagged = next
+        }
         await refreshLibrary()
     }
 
@@ -7832,6 +8090,8 @@ final class LiveWitnessBackend: WitnessBackend {
     #if DEBUG || targetEnvironment(simulator)
     func seedDemoBundlesIfNeeded(force: Bool) async {
         await DemoBundleSeeder.shared.seedIfNeeded(in: storage.internalRoot, force: force, onlyWhenEmpty: false)
+        await DemoBundleSeeder.shared.seedDemoScriptsIfNeeded(in: storage.internalRoot, includeScriptTakes: true, force: force)
+        await refreshScripts()
         await refreshLibrary()
     }
     #endif
@@ -8404,6 +8664,11 @@ final class LiveWitnessBackend: WitnessBackend {
             self.didInstallCoordinatorHandler = true
         }
 
+        offloadScriptsChangedBox.withLock { box in
+            box = { [weak self] in
+                Task { @MainActor [weak self] in await self?.refreshScripts() }
+            }
+        }
         offloadStatusHandlerBox.withLock { box in
             box = { [weak self] status in
                 Task { @MainActor [weak self] in
@@ -8827,11 +9092,17 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
 
-        prompter.onState = { [weak self] st in self?.store.prompter = st }
+        prompter.onState = { [weak self] st in
+            guard let self else { return }
+            self.store.prompter = st
+            #if !targetEnvironment(simulator)
+            self.avCapture.isPrompterListening = st.isListening && !st.isPaused
+            #endif
+        }
         prompter.onCue = { [weak self] cue in
             guard let self else { return }
             let now = ClockSync.hostTimeNow()
-            self.activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(now), "cue", cue, ""])
+            self.activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(now), "cue", Formatters.csvSafe(cue), ""])
             if cue == "ride" { self.setPracticalLightActive(true, preset: self.store.setup.elevator.preset) }
             else if cue == "doors" { self.store.rideDoorsOpen = true }
         }
