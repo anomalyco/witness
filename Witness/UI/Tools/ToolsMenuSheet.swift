@@ -32,6 +32,7 @@ struct ToolsMenuSheet: View {
                 }
                 Section {
                     row(settings)
+                    row(feedback)
                 }
             }
             .witnessSheetForm()
@@ -204,7 +205,7 @@ struct ToolsMenuSheet: View {
         ) { router.openSheet(.calibration) }
     }
 
-    // MARK: - Settings
+    // MARK: - Settings & Feedback
 
     private var settings: Tool {
         let target = store.activeStorageTarget
@@ -212,6 +213,12 @@ struct ToolsMenuSheet: View {
             id: "tools.settings", title: "Settings", detail: "", symbol: "gearshape",
             value: target.flatMap { $0.kind == .internalDisk ? nil : $0.name }
         ) { router.openSettings() }
+    }
+
+    private var feedback: Tool {
+        Tool(
+            id: "tools.feedback", title: "Send Feedback", detail: "", symbol: "exclamationmark.bubble"
+        ) { router.openFeedback() }
     }
 
     private func begin(_ tool: ToolCapture) {

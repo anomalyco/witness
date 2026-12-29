@@ -130,6 +130,7 @@ enum ActiveSheet: Identifiable, Equatable {
     case export(RecordingBundle)
     case offload(RecordingBundle?)
     case settings
+    case feedback
 
     var id: String {
         switch self {
@@ -145,13 +146,14 @@ enum ActiveSheet: Identifiable, Equatable {
         case .export(let b): "export_\(b.id)"
         case .offload(let b): "offload_\(b?.id ?? "all")"
         case .settings: "settings"
+        case .feedback: "feedback"
         }
     }
 
     /// Sheets that should pause the live camera session while presented.
     var pausesCamera: Bool {
         switch self {
-        case .library, .export, .offload, .settings:
+        case .library, .export, .offload, .settings, .feedback:
             true
         case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport:
             false
@@ -468,6 +470,10 @@ final class WitnessRouter {
     func openSettings(_ page: SettingsPage? = nil) {
         settingsPath = page.map { [$0] } ?? []
         openSheet(.settings)
+    }
+
+    func openFeedback() {
+        openSheet(.feedback)
     }
 
     func openMarkers(checkerboard: Bool = false) {

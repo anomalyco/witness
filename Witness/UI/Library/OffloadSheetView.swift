@@ -14,7 +14,9 @@ struct OffloadSheetView: View {
     /// Changed in Settings › Advanced.
     @AppStorage("witness.offload.requirePIN") private var requirePIN = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    @State private var detent: PresentationDetent?
     @State private var isStarting = false
     @State private var copied: CopiedItem?
     @State private var confirmsClose = false
@@ -33,6 +35,11 @@ struct OffloadSheetView: View {
     private var showsPIN: Bool { status.requirePIN && !status.pin.isEmpty }
     private var isSending: Bool {
         status.isRunning && (status.activeConnections > 0 || status.speedMBps > 0)
+    }
+
+    private var selectedDetent: Binding<PresentationDetent> {
+        let initial: PresentationDetent = dynamicTypeSize.isAccessibilitySize || status.isRunning ? .large : .medium
+        return Binding(get: { detent ?? initial }, set: { detent = $0 })
     }
 
     var body: some View {
@@ -64,8 +71,13 @@ struct OffloadSheetView: View {
                 }
             }
         }
+        .presentationDetents([.medium, .large], selection: selectedDetent)
         .interactiveDismissDisabled(isSending)
-        .onChange(of: status) { _, new in
+        .onChange(of: dynamicTypeSize.isAccessibilitySize) { _, isAccessibilitySize in
+            if isAccessibilitySize { detent = .large }
+        }
+        .onChange(of: status) { old, new in
+            if !old.isRunning && new.isRunning { detent = .large }
             if new.isRunning || new.errorMessage != nil { isStarting = false }
         }
         .task(id: isStarting) {
@@ -123,7 +135,8 @@ struct OffloadSheetView: View {
         }
         .defaultScrollAnchor(.center, for: .alignment)
         .scrollBounceBehavior(.basedOnSize)
-        .safeAreaInset(edge: .bottom) {
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             Button(action: start) {
                 Text(isStarting ? "Starting…" : "Start")
                     .frame(maxWidth: .infinity)
@@ -182,7 +195,7 @@ struct OffloadSheetView: View {
         }
         .witnessSheetForm()
         .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isSending)
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             Button(role: .destructive) {
                 WT.hapticLight()
                 stop()

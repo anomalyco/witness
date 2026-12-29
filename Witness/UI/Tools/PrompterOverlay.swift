@@ -88,6 +88,7 @@ struct PrompterOverlay: View {
             layout {
                 if showControls && controlsFirst { controls }
                 card
+                    .layoutPriority(isLandscape ? 1 : 0)
                 if showControls && !controlsFirst { controls }
             }
         }
@@ -121,8 +122,11 @@ struct PrompterOverlay: View {
 
     private var controls: some View {
         PrompterControls(store: store, isLandscape: isLandscape, scrollsWhenTight: !isOtherCameraMode)
-            .frame(width: isLandscape ? Self.landscapeControlsWidth : nil)
-            .frame(maxWidth: isLandscape ? nil : cardMaxWidth)
+            .frame(
+                minWidth: isLandscape ? 244 : nil,
+                idealWidth: isLandscape ? Self.landscapeControlsWidth : nil,
+                maxWidth: isLandscape ? Self.landscapeControlsWidth : cardMaxWidth
+            )
             .modifier(PrompterSurface(isOtherCameraMode: isOtherCameraMode))
             .transition(.opacity)
             .accessibilityElement(children: .contain)
@@ -196,15 +200,26 @@ struct PrompterOverlay: View {
         let prompter = store.prompter
         let isPlaying = prompter.isRunning && !prompter.isPaused
         return HStack(spacing: 0) {
-            PrompterStatus(store: store)
-
             if prompter.beats.count >= 2 {
-                PrompterBeatMenu(beats: prompter.beats, activeIndex: prompter.activeBeatIndex) { beat in
+                let menu = PrompterBeatMenu(beats: prompter.beats, activeIndex: prompter.activeBeatIndex) { beat in
                     resume.cancel()
                     WT.hapticSelect()
                     store.backend?.prompterSeek(wordIndex: beat.wordIndex)
                 }
                 .equatable()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        PrompterStatus(store: store)
+                        menu.fixedSize(horizontal: true, vertical: false)
+                    }
+                    HStack(spacing: 0) {
+                        PrompterStatus(store: store, compact: true)
+                        menu
+                    }
+                }
+                .layoutPriority(1)
+            } else {
+                PrompterStatus(store: store)
             }
 
             Spacer(minLength: 4)
@@ -910,13 +925,14 @@ private final class PrompterLayoutCache {
 
 private struct PrompterStatus: View {
     let store: WitnessStore
+    var compact = false
 
     var body: some View {
         HStack(spacing: 7) {
             Circle()
                 .fill(dot)
                 .frame(width: 6, height: 6)
-            Text(label)
+            Text(label(compact: compact))
                 .font(.caption.weight(.medium))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.70))
@@ -924,7 +940,7 @@ private struct PrompterStatus: View {
                 .fixedSize()
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        .accessibilityLabel(label(compact: false))
         .accessibilityIdentifier("prompter.status")
     }
 
@@ -935,11 +951,14 @@ private struct PrompterStatus: View {
         return prompter.isRunning ? WT.ink : .white.opacity(0.35)
     }
 
-    private var label: String {
+    private func label(compact: Bool) -> String {
         let prompter = store.prompter
         if prompter.isRunning && prompter.isPaused { return "Paused" }
         if prompter.isListening { return "Listening" }
-        if scrollsByPace { return "Auto · \(Int(store.setup.script.pace.rounded())) WPM" }
+        if scrollsByPace {
+            let pace = "\(Int(store.setup.script.pace.rounded())) WPM"
+            return compact ? pace : "Auto · \(pace)"
+        }
         return "Voice"
     }
 
@@ -1012,6 +1031,9 @@ private struct PrompterControls: View {
     /// Off when the panel sits in the bottom stack, which always has room for it.
     let scrollsWhenTight: Bool
 
+    @ScaledMetric(relativeTo: .footnote) private var labelWidth: CGFloat = 60
+    @ScaledMetric(relativeTo: .footnote) private var valueWidth: CGFloat = 58
+
     private var script: Setup.Script { store.setup.script }
     private var rowHeight: CGFloat { isLandscape ? 36 : WT.hitMin }
 
@@ -1059,9 +1081,10 @@ private struct PrompterControls: View {
             ) { next in store.updateSetup { $0.script.size = next } }
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 24) {
-                    countdownToggle
-                    mirrorToggle
+                HStack(spacing: 0) {
+                    countdownToggle.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 16)
+                    mirrorToggle.fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(spacing: 0) {
                     countdownToggle
@@ -1198,11 +1221,12 @@ private struct PrompterControls: View {
                 if next != value { onChange(next) }
             }
         )
-        return HStack(spacing: 10) {
+        // Keep at least 60 pt of track in the narrowest landscape panel.
+        return HStack(spacing: isLandscape ? 6 : 10) {
             Text(title)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .frame(width: 60, alignment: .leading)
+                .frame(width: min(labelWidth, isLandscape ? 70 : 86), alignment: .leading)
                 .accessibilityHidden(true)
             Slider(value: binding, in: range) { Text(title) }
                 .labelsHidden()
@@ -1214,7 +1238,7 @@ private struct PrompterControls: View {
                 .foregroundStyle(.white.opacity(0.70))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .frame(width: 58, alignment: .trailing)
+                .frame(width: min(valueWidth, isLandscape ? 70 : 82), alignment: .trailing)
                 .accessibilityHidden(true)
         }
         .frame(height: rowHeight)
@@ -1242,6 +1266,7 @@ private struct PrompterControls: View {
             Text(title).lineLimit(1)
         }
         .witnessSwitch()
+        .padding(.trailing, 2)
         .frame(minHeight: rowHeight)
         .accessibilityIdentifier(id)
     }

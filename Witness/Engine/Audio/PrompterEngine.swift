@@ -755,27 +755,11 @@ final class PrompterEngine: @unchecked Sendable {
 
     // MARK: - Permissions Helper
 
-    static func speechPermissionState() -> PermissionState {
-        switch SFSpeechRecognizer.authorizationStatus() {
-        case .authorized: return .granted
-        case .denied, .restricted: return .denied
-        case .notDetermined: return .undetermined
-        @unknown default: return .undetermined
-        }
-    }
+    /// On-device `SpeechAnalyzer`/`SpeechTranscriber` needs only microphone access, not
+    /// `SFSpeechRecognizer`'s server-based Speech Recognition authorization.
+    static func speechPermissionState() -> PermissionState { .granted }
 
-    static func requestSpeechPermission() async -> PermissionState {
-        await withCheckedContinuation { cont in
-            SFSpeechRecognizer.requestAuthorization { status in
-                switch status {
-                case .authorized: cont.resume(returning: .granted)
-                case .denied, .restricted: cont.resume(returning: .denied)
-                case .notDetermined: cont.resume(returning: .undetermined)
-                @unknown default: cont.resume(returning: .undetermined)
-                }
-            }
-        }
-    }
+    static func requestSpeechPermission() async -> PermissionState { .granted }
 
     // MARK: - Speech Model Status & Pre-Take Installation
 

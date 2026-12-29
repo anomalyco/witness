@@ -190,6 +190,7 @@ struct RideOverlayView: View {
                         .lineLimit(1)
                         .accessibilityIdentifier("ride.preset_title")
                 }
+                .background(Color.black.opacity(0.42), in: .capsule)
 
                 Spacer(minLength: 12)
 
@@ -205,6 +206,7 @@ struct RideOverlayView: View {
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 16)
                             .frame(minHeight: WT.hitMin)
+                            .background(Color.black.opacity(0.42), in: .capsule)
                             .glassEffect(WT.interactiveGlass, in: .capsule)
                     }
                     .buttonStyle(.plain)
@@ -223,6 +225,7 @@ struct RideOverlayView: View {
                     WT.hapticLight()
                     dismissOverlay()
                 }
+                .background(Color.black.opacity(0.42), in: .circle)
             }
         }
     }
@@ -333,7 +336,7 @@ struct RideOverlayView: View {
         HStack(spacing: 10) {
             Image(systemName: "sun.max.fill")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(WT.inkSecondary)
+                .foregroundStyle(.primary)
                 .accessibilityHidden(true)
 
             Slider(
@@ -364,6 +367,7 @@ struct RideOverlayView: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: WT.hitMin)
+        .background(Color.black.opacity(0.42), in: .capsule)
         .glassEffect(WT.strongGlass, in: .capsule)
         .onDisappear {
             finishBrightnessAdjustmentIfNeeded()
@@ -405,6 +409,7 @@ struct RideOverlayView: View {
             }
             .frame(maxWidth: resolvedMax)
             .frame(height: WT.hitMin)
+            .background(Color.black.opacity(0.42))
             .clipShape(Capsule())
             .glassEffect(WT.strongGlass, in: .capsule)
             .onAppear {

@@ -103,6 +103,7 @@
 		AED7249BFB967AD8E5006F83 /* AudioSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5278708D3064CEAA0E53F851 /* AudioSheetView.swift */; };
 		B540BADDBDD16B61C021B2BF /* FlickerAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A501F23C7A59DB06D23D6D1 /* FlickerAnalyzer.swift */; };
 		B75C5815842E31CF438E317F /* ColorPipeline.metal in Sources */ = {isa = PBXBuildFile; fileRef = D7334260BF01DE364C2F0D06 /* ColorPipeline.metal */; };
+		BD2FFDD209C1004D415A73C2 /* FeedbackSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E5EA250C631E4D56877032B /* FeedbackSheetView.swift */; };
 		BDA390765083CEF09A055013 /* FaceStillnessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 966BF33C7F6F5E75643BDDB6 /* FaceStillnessMonitor.swift */; };
 		CAC3131218F6B386C4D5544E /* PrompterEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55A3C2670E2F33728FCE8344 /* PrompterEngine.swift */; };
 		CCE60CC89EB9AE8FC1850647 /* MainViewfinderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42B929443937366B9C4179E6 /* MainViewfinderView.swift */; };
@@ -141,6 +142,7 @@
 		098F776A4AE8CFF583EAD2B3 /* SettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSheetView.swift; sourceTree = "<group>"; };
 		0A501F23C7A59DB06D23D6D1 /* FlickerAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlickerAnalyzer.swift; sourceTree = "<group>"; };
 		0DB02DBE9966D86A9ADFDB42 /* HDRIStitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HDRIStitcher.swift; sourceTree = "<group>"; };
+		0E5EA250C631E4D56877032B /* FeedbackSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackSheetView.swift; sourceTree = "<group>"; };
 		0E7F44B24D67E6093141226E /* WitnessTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = WitnessTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		11D66828F6BABE6F246E876E /* FaceScanEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceScanEngine.swift; sourceTree = "<group>"; };
 		15E5A2AD9E3677128CFFF99F /* ScriptModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptModels.swift; sourceTree = "<group>"; };
@@ -297,6 +299,7 @@
 				DE1CDDFCC660B4E26F0F26B4 /* ACamSheetView.swift */,
 				5278708D3064CEAA0E53F851 /* AudioSheetView.swift */,
 				40807A7A08D5A627E575E2DD /* CalibrationSheetView.swift */,
+				0E5EA250C631E4D56877032B /* FeedbackSheetView.swift */,
 				802761EE7CB9B7FA445DB522 /* FlickerSheetView.swift */,
 				5CF915F8BAE0C0D0E0BA6026 /* PrompterEditorSheet.swift */,
 				2B5D1A201E4E31254951305B /* PrompterOverlay.swift */,
@@ -726,6 +729,7 @@
 				678504BB35DB2006C427382B /* ExposureController.swift in Sources */,
 				41A9CCE70517E5D06E99F25E /* FaceScanEngine.swift in Sources */,
 				BDA390765083CEF09A055013 /* FaceStillnessMonitor.swift in Sources */,
+				BD2FFDD209C1004D415A73C2 /* FeedbackSheetView.swift in Sources */,
 				B540BADDBDD16B61C021B2BF /* FlickerAnalyzer.swift in Sources */,
 				69344ED27C6F541E24CBDCA4 /* FlickerSheetView.swift in Sources */,
 				508CF53C151BC0AD785F93CB /* FloorPlanExporter.swift in Sources */,

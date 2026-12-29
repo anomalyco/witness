@@ -247,6 +247,7 @@ struct ScriptsListView: View {
             .buttonStyle(.glass)
             .controlSize(.large)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scripts.empty")
     }
 
@@ -310,8 +311,16 @@ struct ScriptsListView: View {
     }
 
     private func pasteScript() {
-        guard let text = UIPasteboard.general.string,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let pasteboard = UIPasteboard.general
+        guard pasteboard.hasStrings else {
+            store.showToast("Clipboard is empty")
+            return
+        }
+        guard let text = pasteboard.string else {
+            store.showToast("Paste wasn’t allowed")
+            return
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             store.showToast("Clipboard is empty")
             return
         }
@@ -814,9 +823,11 @@ struct ScriptEditorSheet: View {
                 .disabled(isBlank || !hasChanges || isSaving)
                 .accessibilityIdentifier("script.editor.save")
         }
-        ToolbarItemGroup(placement: .keyboard) {
-            if focus == .script { insertMenu }
-            Spacer()
+        if focus == .script {
+            ToolbarItem(placement: .keyboard) { insertMenu }
+        }
+        ToolbarSpacer(.flexible, placement: .keyboard)
+        ToolbarItem(placement: .keyboard) {
             Button("Done") { focus = nil }
                 .fontWeight(.semibold)
                 .accessibilityIdentifier("script.editor.done")

@@ -142,7 +142,7 @@ final class SimulatorEngine {
     }
 
     func updateSecondaryFeedFlag() {
-        let s = store.setup
+        let s = store.effectiveSetup()
         let wantDual = store.mode == .dual
             || (store.isFront && s.room.on && (store.mode == .take || store.mode == .doItAll))
             || (s.beside && s.face.on && (store.mode == .take || store.mode == .doItAll))

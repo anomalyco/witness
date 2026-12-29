@@ -670,6 +670,8 @@ struct PostTakeToast: View {
                     scriptTakeTitle
                     Spacer(minLength: 2)
                     scriptPill("View", id: "posttake.inspect", action: onView)
+                    closeButton
+                        .padding(.leading, 6)
                 }
                 HStack(spacing: 6) {
                     keepButton
@@ -677,9 +679,9 @@ struct PostTakeToast: View {
                         scriptPill("Next Take", id: "posttake.next_take", action: onNextTake)
                     }
                 }
+                .padding(.trailing, 9)
                 .padding(.bottom, 3)
             }
-            .padding(.trailing, 9)
         }
     }
 
@@ -1055,13 +1057,12 @@ struct RecordButton: View {
                 Circle()
                     .strokeBorder(.white.opacity(isWaiting || progress != nil ? 0.32 : 1), lineWidth: 4)
 
-                if let progress {
-                    Circle()
-                        .inset(by: 2)
-                        .trim(from: 0, to: progress)
-                        .stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                }
+                Circle()
+                    .inset(by: 2)
+                    .trim(from: 0, to: progress ?? 0)
+                    .stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .opacity(progress == nil ? 0 : 1)
 
                 RoundedRectangle(cornerRadius: isStop ? 8 : 30, style: .continuous)
                     .fill(coreColor)
@@ -1082,6 +1083,8 @@ struct RecordButton: View {
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: look)
         }
         .buttonStyle(WitnessPressStyle(pressedScale: 0.93))
+        .frame(width: WT.shutterSize, height: WT.shutterSize)
+        .contentShape(.accessibility, Circle())
         .disabled(isWaiting)
         .accessibilityLabel(label)
         .accessibilityValue(progress.map { WT.percentString($0) } ?? "")
@@ -1340,7 +1343,7 @@ struct ShutterDockView: View {
                         }
                         trailingActions
                     }
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
 
                     shutter
 
@@ -1348,19 +1351,21 @@ struct ShutterDockView: View {
                         if showsCameraControl { CameraControl(store: store) }
                         leadingActions
                     }
-                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .bottom)
                 }
                 .padding(.vertical, 8)
             } else {
                 HStack(spacing: 8) {
-                    leadingActions
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        leadingActions
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     shutter
                     HStack(spacing: 8) {
                         trailingActions
                         if showsCameraControl { CameraControl(store: store) }
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
                 }
                 .padding(.horizontal, 24)
             }

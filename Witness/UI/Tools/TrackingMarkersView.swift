@@ -350,6 +350,7 @@ struct TrackingMarkersView: View {
             }
             .frame(height: WT.hitMin)
             .padding(.trailing, 2)
+            .background(Color.black.opacity(0.42), in: .capsule)
             .glassEffect(WT.interactiveGlass, in: .capsule)
             .contentShape(Capsule())
         }
@@ -434,6 +435,7 @@ struct TrackingMarkersView: View {
                 .layoutPriority(1)
         }
         .frame(maxWidth: 360)
+        .background(Color.black.opacity(0.58))
         .clipShape(panelShape)
         .glassEffect(WT.chromeGlass, in: panelShape)
         .contentShape(panelShape)
@@ -649,7 +651,7 @@ struct TrackingMarkersView: View {
 
             Text("Hold the top left corner or tap three times to unlock")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.82))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .multilineTextAlignment(.center)

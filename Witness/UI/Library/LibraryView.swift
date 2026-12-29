@@ -622,6 +622,7 @@ struct LibraryView: View {
                 .accessibilityIdentifier("library.seed_demo")
             #endif
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("library.empty")
     }
 

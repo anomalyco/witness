@@ -413,6 +413,7 @@ struct FocusReticleOverlay: View {
             }
             .frame(width: size.width, height: size.height)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("vf.focus_overlay")
         .onChange(of: isDraggingEV) { _, dragging in
             if !dragging {
@@ -930,7 +931,11 @@ struct HDRIGuideOverlay: View {
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(progress.alignedToTarget ? "On target" : "Move to find the next target")
+            .accessibilityLabel(
+                progress.coverageFraction >= 1
+                    ? "Ready to finish"
+                    : (progress.alignedToTarget ? "On target" : "Move to find the next target")
+            )
             .accessibilityIdentifier("vf.hdri_overlay")
     }
 

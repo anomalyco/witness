@@ -236,7 +236,8 @@ struct WelcomeView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             continueButton(action: action)
                 .frame(maxWidth: 480)
                 .padding(.horizontal, 24)

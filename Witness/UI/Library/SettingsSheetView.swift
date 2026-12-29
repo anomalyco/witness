@@ -11,6 +11,7 @@ struct SettingsSheetView: View {
     let onClose: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .title3) private var setupIconWidth: CGFloat = 30
 
     @State private var showFolderPicker = false
     @State private var isAddingDrive = false
@@ -92,7 +93,7 @@ struct SettingsSheetView: View {
                         Image(systemName: mode.symbol)
                             .font(.title3)
                             .foregroundStyle(Color.primary)
-                            .frame(width: 30)
+                            .frame(width: setupIconWidth)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(mode.title)
@@ -338,6 +339,16 @@ struct SettingsSheetView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityIdentifier("settings.replay_onboarding")
+
+            Button {
+                router.openFeedback()
+            } label: {
+                Text("Send Feedback")
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("settings.feedback")
 
             webLink("Privacy Policy", id: "settings.privacy_policy",
                     destination: URL(string: "https://github.com/anomalyco/witness/blob/main/PRIVACY.md")!)

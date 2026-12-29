@@ -184,13 +184,37 @@ final class ScriptStore: @unchecked Sendable {
             throw ScriptError.tooManyScripts(max: ScriptDocumentParser.maxBatchCount)
         }
         var reserved = Set<String>()
+        var explicitIDs: [String: String] = [:]
         for draft in drafts {
             if let id = draft.scriptID {
                 try Self.validateID(id)
+                if let seen = explicitIDs[id.lowercased()], seen != id {
+                    throw ScriptError.invalidPayload("Script IDs cannot differ only by letter case.")
+                }
+                explicitIDs[id.lowercased()] = id
                 reserved.insert(id.lowercased())
             }
             if !allowEmptyBody && draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw ScriptError.emptyScript
+            }
+        }
+
+        // Existing files reserve their names in any letter case for generated IDs, and a canonical
+        // script rejects an explicit ID that matches it only by case. Pending drops stay importable.
+        var jsonFiles: [(stem: String, url: URL)] = []
+        for name in try FileManager.default.contentsOfDirectory(atPath: root.path)
+            where !name.hasPrefix(".") && name.lowercased().hasSuffix(".json") {
+            let url = root.appending(path: name, directoryHint: .notDirectory)
+            let stem = url.deletingPathExtension().lastPathComponent
+            jsonFiles.append((stem, url))
+            reserved.insert(stem.lowercased())
+        }
+        for id in explicitIDs.values {
+            let sameName = jsonFiles.filter { $0.stem.lowercased() == id.lowercased() }
+            let exists = sameName.contains { $0.stem == id && Self.loadCanonical($0.url) != nil }
+            let otherCase = sameName.contains { $0.stem != id && Self.loadCanonical($0.url) != nil }
+            if !exists && otherCase {
+                throw ScriptError.invalidPayload("Script IDs cannot differ only by letter case.")
             }
         }
 
@@ -331,9 +355,24 @@ final class ScriptStore: @unchecked Sendable {
             guard data.count <= limit else { throw ScriptError.payloadTooLarge(maxBytes: limit) }
             return data
         }
+        var names = try FileManager.default.contentsOfDirectory(atPath: root.path)
         for (project, data) in zip(projects, payloads) {
             let url = try target(project.id, in: root)
             try checkWritable(url, id: project.id)
+            // A case-insensitive volume keeps the name of an existing entry. Rename it to the
+            // canonical ID first so the file written can be read back as `<id>.json`.
+            if !names.contains(url.lastPathComponent),
+               let targetInfo = try attributes(url),
+               let index = names.firstIndex(where: { $0.lowercased() == url.lastPathComponent.lowercased() }) {
+                let existing = root.appending(path: names[index], directoryHint: .notDirectory)
+                if let existingInfo = try attributes(existing),
+                   existingInfo.st_dev == targetInfo.st_dev,
+                   existingInfo.st_ino == targetInfo.st_ino {
+                    try checkWritable(existing, id: project.id)
+                    guard rename(existing.path, url.path) == 0 else { throw ioError }
+                    names[index] = url.lastPathComponent
+                }
+            }
             try data.write(to: url, options: .atomic)
         }
     }

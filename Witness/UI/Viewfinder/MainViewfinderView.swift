@@ -1056,17 +1056,22 @@ struct MainViewfinderView: View {
                     .padding(insets)
                 }
 
-                if showPiP && !spec.isShrunk {
-                    pipOverlay(
-                        in: fitted.size,
-                        isLandscape: isLandscape,
-                        insets: EdgeInsets(
-                            top: insets.top + (message == nil ? 0 : WT.hitMin + 8) + script.top,
-                            leading: insets.leading + script.leading,
-                            bottom: insets.bottom,
-                            trailing: insets.trailing + script.trailing
-                        )
+                if showPiP && !spec.isShrunk && !(showsPrompter && prompterControls.wrappedValue) {
+                    let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
+                    // The transient post-take toast isn't included in bottomStackHeight.
+                    let toastHeight: CGFloat = showsPrompter && isIdleChrome && store.postTakeBanner != nil ? 100 : 0
+                    let pipInsets = EdgeInsets(
+                        top: insets.top + (message == nil ? 0 : WT.hitMin + 8) + script.top,
+                        leading: insets.leading + script.leading,
+                        bottom: insets.bottom + toastHeight,
+                        trailing: insets.trailing + script.trailing
                     )
+                    if !showsPrompter || (
+                        fitted.width - pipInsets.leading - pipInsets.trailing >= pip.width &&
+                        fitted.height - pipInsets.top - pipInsets.bottom >= pip.height
+                    ) {
+                        pipOverlay(in: fitted.size, size: pip, insets: pipInsets)
+                    }
                 }
 
                 if case .countdown(let n) = store.phase {
@@ -1281,8 +1286,7 @@ struct MainViewfinderView: View {
 
     // MARK: - Second Camera
 
-    private func pipOverlay(in bounds: CGSize, isLandscape: Bool, insets: EdgeInsets) -> some View {
-        let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
+    private func pipOverlay(in bounds: CGSize, size pip: CGSize, insets: EdgeInsets) -> some View {
         let left = insets.leading + pip.width / 2
         let right = max(left, bounds.width - insets.trailing - pip.width / 2)
         let top = insets.top + pip.height / 2

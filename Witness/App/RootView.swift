@@ -296,6 +296,12 @@ struct RootView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+        case .feedback:
+            FeedbackSheetView {
+                router.activeSheet = nil
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -414,7 +420,6 @@ struct RootView: View {
 
     private func offloadSheet(_ bundle: RecordingBundle?, onClose: @escaping () -> Void) -> some View {
         OffloadSheetView(store: store, selectedBundle: bundle.map(latest), onClose: onClose)
-            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
     }
 
@@ -471,7 +476,7 @@ struct RootView: View {
         case .library, .export:
             true
         case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .offload,
-             .settings:
+             .settings, .feedback:
             false
         }
     }
