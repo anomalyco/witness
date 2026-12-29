@@ -888,11 +888,11 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         } else if !isModalPaused && canAutoReconcile && backgroundStopTask == nil
                     && !isStopping && stopTask == nil && activePartKind == nil && !store.phase.isActivelyRecording {
-            reconcileSession(forceRestart: permsChanged || needsForegroundRestart())
+            reconcileIfNeeded(permissionsChanged: permsChanged)
         }
         #else
         if !isModalPaused && canAutoReconcile && backgroundStopTask == nil {
-            reconcileSession(forceRestart: permsChanged || needsForegroundRestart())
+            reconcileIfNeeded(permissionsChanged: permsChanged)
         }
         #endif
 
@@ -1272,17 +1272,25 @@ final class LiveWitnessBackend: WitnessBackend {
     func reconcileSessionIfIdle() {
         applyPendingModalPauseIfNeeded()
         guard !isBackgrounded, !isModalPaused, canAutoReconcile, canTransitionSession() else { return }
+        reconcileIfNeeded(permissionsChanged: false)
+    }
+
+    /// Reconciles without bumping `sessionRequestSeq` and tearing down an already-starting or
+    /// healthy session for the same target (e.g. when returning to `.active` after dismissing a
+    /// system permission alert).
+    private func reconcileIfNeeded(permissionsChanged: Bool) {
         let target = desiredOwner()
-        if case .transitioning = store.sessionOwner {
-            if inFlightSessionTarget != target {
-                reconcileSession()
+        if isSessionTransitioningOrQueued {
+            if permissionsChanged || inFlightSessionTarget != target {
+                reconcileSession(forceRestart: permissionsChanged)
+            } else {
+                AppLogger.debug("session", "reconcileIfNeeded: joined in-flight \(target.label)")
             }
             return
         }
-        if store.sessionOwner != target {
-            reconcileSession()
-        } else if needsForegroundRestart() {
-            reconcileSession(forceRestart: true)
+        let force = permissionsChanged || needsForegroundRestart()
+        if store.sessionOwner != target || force {
+            reconcileSession(forceRestart: force)
         }
     }
 
@@ -2626,7 +2634,12 @@ final class LiveWitnessBackend: WitnessBackend {
             forceRestart: true,
             keepARSpace: false,
             start: { {} },
-            onComplete: nil,
+            onComplete: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lastCompletedRequestSeq = max(self.lastCompletedRequestSeq, seq)
+                }
+            },
             onSettled: nil
         ))
     }
@@ -3191,6 +3204,7 @@ final class LiveWitnessBackend: WitnessBackend {
                         self.store.isSessionReady = true
                     }
                 case .failure(let error):
+                    self.lastCompletedRequestSeq = max(self.lastCompletedRequestSeq, seq)
                     self.handleReconcileFailure(error, seq: seq, target: target, rollback: rollback)
                 }
             }
@@ -3781,6 +3795,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private var isSessionTransitioningOrQueued: Bool {
         if !sessionSubmitQueue.isEmpty || isDrainingSessionSubmit { return true }
+        if lastCompletedRequestSeq < sessionRequestSeq { return true }
         if case .transitioning = store.sessionOwner { return true }
         return false
     }
