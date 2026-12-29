@@ -537,7 +537,8 @@ final class DepthBufferFile: @unchecked Sendable {
     func append(
         depthData: AVDepthData,
         tHost: Double,
-        calibrationCard: ((AVCameraCalibrationData) -> [String: Any])? = nil
+        calibrationCard: ((AVCameraCalibrationData) -> [String: Any])? = nil,
+        onComplete: (@Sendable (Bool) -> Void)? = nil
     ) -> Bool {
         let converted: AVDepthData
         if forceF16Metres {
@@ -552,7 +553,7 @@ final class DepthBufferFile: @unchecked Sendable {
             converted = depthData
         }
 
-        let ok = append(pixelBuffer: converted.depthDataMap, tHost: tHost)
+        let ok = append(pixelBuffer: converted.depthDataMap, tHost: tHost, onComplete: onComplete)
         if ok, let cal = depthData.cameraCalibrationData, let cardFn = calibrationCard {
             let shouldWrite = lock.withLock { () -> Bool in
                 if wroteCalibration { return false }
@@ -585,8 +586,13 @@ final class DepthBufferFile: @unchecked Sendable {
 
     /// Copies/converts a depth or confidence `CVPixelBuffer` (row-stride stripped, unrotated),
     /// unlocks it immediately, and offloads LZFSE encoding + disk I/O to a bounded serial queue.
+    /// Only accepted frames call `onComplete`, in queue order, before `close()` returns.
     @discardableResult
-    func append(pixelBuffer pb: CVPixelBuffer, tHost: Double) -> Bool {
+    func append(
+        pixelBuffer pb: CVPixelBuffer,
+        tHost: Double,
+        onComplete: (@Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
         guard tHost.isFinite else { return false }
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let w = CVPixelBufferGetWidth(pb)
@@ -633,7 +639,7 @@ final class DepthBufferFile: @unchecked Sendable {
             return false
         }
 
-        return enqueue(packed, width: w, height: h, type: outElem, tHost: tHost)
+        return enqueue(packed, width: w, height: h, type: outElem, tHost: tHost, onComplete: onComplete)
     }
 
     private static func copyPackedPixels(
@@ -704,7 +710,14 @@ final class DepthBufferFile: @unchecked Sendable {
         return packed
     }
 
-    private func enqueue(_ data: Data, width: Int, height: Int, type: ElementType, tHost: Double) -> Bool {
+    private func enqueue(
+        _ data: Data,
+        width: Int,
+        height: Int,
+        type: ElementType,
+        tHost: Double,
+        onComplete: (@Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
         let dataCount = data.count
         return lock.withLock {
             guard !closed,
@@ -728,6 +741,7 @@ final class DepthBufferFile: @unchecked Sendable {
                         self.frameCount += 1
                     }
                 }
+                onComplete?(encoded != nil)
             }
             return true
         }

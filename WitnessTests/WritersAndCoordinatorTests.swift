@@ -77,6 +77,25 @@ struct WritersAndCoordinatorTests {
         #expect(lines[1].contains("hello; world next line"))
     }
 
+    @Test("A custom watchdog cancels a stalled camera start and reports a timeout")
+    func sessionCoordinatorWatchdog() async {
+        let coord = SessionCoordinator(slowWarningSeconds: 0.1, watchdogTimeoutSeconds: 0.2)
+        let result: Result<SessionOwner, Error> = await withCheckedContinuation { completion in
+            Task {
+                await coord.enqueue(to: .avCapture(multiCam: true), start: {
+                    try await Task.sleep(for: .seconds(2))
+                    return {}
+                }, onComplete: { completion.resume(returning: $0) })
+            }
+        }
+        guard case .failure(let error) = result else {
+            Issue.record("The stalled start completed successfully")
+            return
+        }
+        #expect(error.localizedDescription.contains("timed out"))
+        #expect(await coord.currentOwner == .none)
+    }
+
     @Test("SessionCoordinator never overlaps owners under rapid concurrent transitions and settles on final target")
     func sessionCoordinatorExclusivity() async {
         actor Tracker {

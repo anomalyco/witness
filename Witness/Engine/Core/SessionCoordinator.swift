@@ -1,29 +1,34 @@
 import Foundation
 import os
 
-/// Tracks when an ARKit-backed session (`ARSession`, `ObjectCaptureSession`, `RoomCaptureSession`)
-/// was last paused or cancelled. `ARSession.pause()` tears down its internal `AVCaptureSession`
+/// Tracks the settle window after an ARKit pause or a failed camera start.
+/// `ARSession.pause()` tears down its internal `AVCaptureSession`
 /// asynchronously with no completion callback; opening a new camera owner immediately (< 5 ms)
-/// causes 10–32 s `mediaserverd` stalls on iPhone 18 Pro. Recording the pause timestamp lets
+/// causes 10–32 s `mediaserverd` stalls on iPhone 18 Pro. Recording a deadline lets
 /// non-camera transitions (`-> Idle`, `-> Audio`) proceed in 0 ms while camera handoffs wait only
 /// the remaining settle window (cancellable on supersession).
 enum ARKitHandoffGate {
-    private static let lastPausedHost = OSAllocatedUnfairLock<Double>(initialState: 0)
+    private static let timing = OSAllocatedUnfairLock(initialState: (pausedAt: 0.0, settleUntilHost: 0.0))
     static let defaultSettleSeconds: Double = 0.15
+    static let rollbackSettleSeconds: Double = 0.4
 
-    static func markPaused() {
+    static func markPaused(settleSeconds: Double = defaultSettleSeconds) {
         #if !targetEnvironment(simulator)
-        lastPausedHost.withLock { $0 = ClockSync.hostTimeNow() }
+        timing.withLock { state in
+            let now = ClockSync.hostTimeNow()
+            state.pausedAt = now
+            state.settleUntilHost = max(state.settleUntilHost, now + max(0, settleSeconds))
+        }
         #endif
     }
 
-    static func waitIfNeeded(settleSeconds: Double = defaultSettleSeconds) async throws {
+    static func waitIfNeeded(settleSeconds: Double? = nil) async throws {
         #if !targetEnvironment(simulator)
-        let pausedAt = lastPausedHost.withLock { $0 }
+        let (pausedAt, settleUntilHost) = timing.withLock { $0 }
         guard pausedAt > 0 else { return }
-        let elapsed = ClockSync.hostTimeNow() - pausedAt
-        let remaining = settleSeconds - elapsed
-        guard remaining > 0.002, remaining <= settleSeconds + 0.05 else { return }
+        let deadline = max(settleUntilHost, pausedAt + (settleSeconds ?? 0))
+        let remaining = deadline - ClockSync.hostTimeNow()
+        guard remaining > 0.002, remaining <= 2.0 else { return }
         let ns = UInt64(remaining * 1_000_000_000)
         AppLogger.debug("session", "ARKit handoff settle \(Int((remaining * 1000).rounded())) ms")
         try await Task.sleep(nanoseconds: ns)
@@ -38,6 +43,8 @@ enum ARKitHandoffGate {
 /// cancels superseded in-flight starts, and always awaits full teardown of the active owner before
 /// starting the next (never spawning a second conflicting `AVCaptureSession`).
 actor SessionCoordinator {
+    nonisolated static let defaultWatchdogTimeoutSeconds: Double = 15.0
+
     struct Request: Sendable {
         let generation: UInt64
         let target: SessionOwner
@@ -74,7 +81,7 @@ actor SessionCoordinator {
 
     init(
         slowWarningSeconds: Double = 2.5,
-        watchdogTimeoutSeconds: Double = 7.0,
+        watchdogTimeoutSeconds: Double = defaultWatchdogTimeoutSeconds,
         onStateChange: (@Sendable (SessionOwner, Bool, String?) -> Void)? = nil
     ) {
         self.slowWarningSeconds = max(0.1, slowWarningSeconds)

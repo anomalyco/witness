@@ -1,5 +1,5 @@
 import Foundation
-import ARKit
+@preconcurrency import ARKit
 import RealityKit
 import AVFoundation
 import CoreImage
@@ -195,7 +195,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private let flickerQueue = DispatchQueue(label: "anomaly.witness.arscan.flicker", qos: .utility)
     /// Dedicated queue for `ARSession.pause()` so it is never called from `session.delegateQueue` (`queue`).
     private let pauseQueue = DispatchQueue(label: "anomaly.witness.arscan.pause", qos: .userInitiated)
-    private let session = ARSession()
 
     /// Software renderer keeps sparse keyframe JPEG/thumbnail encoding safe during background `stopScan()` drains.
     private let ciContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
@@ -255,6 +254,8 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     // MARK: - Queue-Confined State (`queue`)
 
+    private var session = ARSession()
+    private var needsSessionRecreation = false
     private var sessionRunningUnpaused = false
     private var spaceWasResetOrPaused = true
     private var providesAudio = false
@@ -279,6 +280,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var disabledLog2ForSession = false
     private var disabledLogForSession = false
     private var disabledHLGForSession = false
+    private var preserveColorFallbacksAcrossClose = false
     private var openGeneration: UInt64 = 0
 
     // Cancellable scheduled items.
@@ -620,14 +622,14 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
 
         // Fast path: identical configuration already running — just refresh exposure/light and keep space.
-        let fastResult: OpenResult? = await withCheckedContinuation { cont in
+        let (fastResult, existingSession, shouldRecreate): (OpenResult?, ARSession, Bool) = await withCheckedContinuation { cont in
             queue.async { [self] in
-                guard keepSpace,
+                guard keepSpace, !needsSessionRecreation,
                       sessionRunningUnpaused, !spaceWasResetOrPaused,
                       currentPurpose == purpose,
                       providesAudio == Self.wantsAudio(for: purpose),
                       currentSetup.sound.bluetooth == setup.sound.bluetooth else {
-                    cont.resume(returning: nil)
+                    cont.resume(returning: (nil, session, needsSessionRecreation))
                     return
                 }
                 let same: Bool = switch purpose {
@@ -645,10 +647,10 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     true
                 }
                 guard same else {
-                    cont.resume(returning: nil)
+                    cont.resume(returning: (nil, session, false))
                     return
                 }
-                currentSetup = setup
+                setCurrentSetupOnQueue(setup)
                 thermalLevel = 0
                 if purpose == .film {
                     applyFilmLightOnQueue()
@@ -660,7 +662,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.didKeepSpace = kept
                     return s.fallbackNote
                 }
-                cont.resume(returning: OpenResult(
+                let result = OpenResult(
                     purpose: purpose,
                     didKeepSpace: kept,
                     resolution: res,
@@ -672,12 +674,13 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     hasFaceTracking: configuredFaceTracking,
                     hasEnvProbe: configuredEnvProbe,
                     fallbackNote: note
-                ))
+                )
+                cont.resume(returning: (result, session, false))
             }
         }
         if let fastResult {
             if attachPreviewView {
-                await syncPreviewView(for: purpose)
+                await syncPreviewView(for: purpose, session: existingSession)
             }
             AppLogger.info("arscan", "reused purpose=\(purpose.rawValue) in \(Int(((ClockSync.hostTimeNow() - openT0) * 1000).rounded())) ms")
             return fastResult
@@ -685,10 +688,30 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
         if Task.isCancelled || isCancelled() { throw CancellationError() }
 
+        // An in-place transition can reach open without first closing the failed session.
+        let activeSession: ARSession
+        if shouldRecreate {
+            await detachPreviewViewOnMain()
+            let wasRunning: Bool = try await withCheckedThrowingContinuation { cont in
+                queue.async { [self] in
+                    guard session === existingSession, needsSessionRecreation else {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    cont.resume(returning: detachSessionOnQueue().wasRunning)
+                }
+            }
+            activeSession = await pauseSession(existingSession, wasRunning: wasRunning, shouldRecreate: true)
+            try await ARKitHandoffGate.waitIfNeeded()
+            if Task.isCancelled || isCancelled() { throw CancellationError() }
+        } else {
+            activeSession = existingSession
+        }
+
         // Prepare or detach ARView on @MainActor BEFORE running the new configuration.
         // For `.film` (or headless probe opens), detach ARView (swapping its session to a dummy first so ARView.deinit cannot pause ours!).
         if attachPreviewView {
-            await syncPreviewView(for: purpose)
+            await syncPreviewView(for: purpose, session: activeSession)
         } else {
             await detachPreviewViewOnMain()
         }
@@ -704,7 +727,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let result: OpenResult = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 queue.async { [self] in
-                    if taskCancelled.withLock({ $0 }) || isCancelled() {
+                    if taskCancelled.withLock({ $0 }) || isCancelled() || session !== activeSession || needsSessionRecreation {
                         cont.resume(throwing: CancellationError())
                         return
                     }
@@ -751,7 +774,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     func updateSetup(_ setup: Setup) {
         stateLock.withLockUnchecked { $0.setup = setup }
         queue.async { [self] in
-            currentSetup = setup
+            setCurrentSetupOnQueue(setup)
             if currentPurpose == .film {
                 applyFilmLightOnQueue()
             }
@@ -783,12 +806,22 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     /// Resets session-only Apple Log / Log 2 / HLG fallback flags (e.g. when user explicitly opens a fresh session).
     func resetSessionColorFallbacks() {
-        queue.async { [self] in
-            disabledLogForSession = false
-            disabledLog2ForSession = false
-            disabledHLGForSession = false
-            stateLock.withLockUnchecked { $0.fallbackNote = nil }
+        queue.async { [self] in resetSessionColorFallbacksOnQueue() }
+    }
+
+    private func resetSessionColorFallbacksOnQueue() {
+        disabledLogForSession = false
+        disabledLog2ForSession = false
+        disabledHLGForSession = false
+        preserveColorFallbacksAcrossClose = false
+        stateLock.withLockUnchecked { $0.fallbackNote = nil }
+    }
+
+    private func setCurrentSetupOnQueue(_ setup: Setup) {
+        if currentSetup.back.colour != setup.back.colour {
+            resetSessionColorFallbacksOnQueue()
         }
+        currentSetup = setup
     }
 
     /// Pauses `ARSession`, cancels all pending lamp-dip/watchdog work items, and detaches `ARView` on `@MainActor`.
@@ -807,9 +840,8 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Detach ARView first so RealityKit stops rendering/polling our ARSession before we pause it.
         await detachPreviewViewOnMain()
 
-        let wasRunning: Bool = await withCheckedContinuation { cont in
+        let (wasRunning, sessionToPause, shouldRecreate): (Bool, ARSession, Bool) = await withCheckedContinuation { cont in
             queue.async { [self] in
-                let active = sessionRunningUnpaused || currentPurpose != nil
                 openGeneration &+= 1
                 cancelScheduledWorkOnQueue()
                 if flickerAnalyzer?.isActive == true {
@@ -820,10 +852,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 }
                 exposure.stopFollow()
                 exposure.clearShiftBaseline()
-                session.delegate = nil
-                session.delegateQueue = nil
-                sessionRunningUnpaused = false
-                spaceWasResetOrPaused = true
+                let detached = detachSessionOnQueue()
                 providesAudio = false
                 currentPurpose = nil
                 formatDesc = nil
@@ -840,10 +869,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 dipping = false
                 thermalLevel = 0
                 latestReticleHit = nil
-                // Reset session-only Log/HLG fallback flags on full close so the next session gets a fresh try.
-                disabledLogForSession = false
-                disabledLog2ForSession = false
-                disabledHLGForSession = false
+                if !preserveColorFallbacksAcrossClose {
+                    resetSessionColorFallbacksOnQueue()
+                }
                 stateLock.withLockUnchecked { s in
                     s.purpose = nil
                     s.openSetup = nil
@@ -857,26 +885,13 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.latestReticleHit = nil
                     s.fallbackNote = nil
                 }
-                cont.resume(returning: active)
+                cont.resume(returning: detached)
             }
         }
 
-        // Invoke ARSession.pause() OFF `session.delegateQueue` (`queue`) so ARKit cannot
-        // self-deadlock if it synchronously drains an in-flight delegate callback.
         let pauseT0 = ClockSync.hostTimeNow()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            pauseQueue.async { [self] in
-                self.session.pause()
-                cont.resume()
-            }
-        }
+        await pauseSession(sessionToPause, wasRunning: wasRunning, shouldRecreate: shouldRecreate)
         let pauseMs = Int(((ClockSync.hostTimeNow() - pauseT0) * 1000).rounded())
-        if wasRunning {
-            // Record pause time for ARKitHandoffGate so camera-to-camera handoffs wait only the
-            // remaining 150 ms settle window (preventing 10–32 s mediaserverd stalls) while
-            // transitions to Idle or Audio proceed immediately with 0 ms sleep.
-            ARKitHandoffGate.markPaused()
-        }
 
         frameHub.clearAll()
         onReady?(false)
@@ -884,8 +899,46 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         AppLogger.info("arscan", "ARSession paused & closed in \(totalMs) ms (pause=\(pauseMs)ms, wasRunning=\(wasRunning))")
     }
 
+    private func detachSessionOnQueue() -> (wasRunning: Bool, sessionToPause: ARSession, shouldRecreate: Bool) {
+        let wasRunning = sessionRunningUnpaused || currentPurpose != nil
+        session.delegate = nil
+        session.delegateQueue = nil
+        sessionRunningUnpaused = false
+        spaceWasResetOrPaused = true
+        return (wasRunning, session, needsSessionRecreation)
+    }
+
+    @discardableResult
+    private func pauseSession(_ sessionToPause: ARSession, wasRunning: Bool, shouldRecreate: Bool) async -> ARSession {
+        // Pause off the delegate queue so ARKit can synchronously drain in-flight callbacks.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pauseQueue.async {
+                sessionToPause.pause()
+                cont.resume()
+            }
+        }
+        if wasRunning {
+            // Record pause time for ARKitHandoffGate so camera-to-camera handoffs wait only the
+            // remaining 150 ms settle window (preventing 10–32 s mediaserverd stalls) while
+            // transitions to Idle or Audio proceed immediately with 0 ms sleep.
+            ARKitHandoffGate.markPaused()
+        }
+
+        guard shouldRecreate else { return sessionToPause }
+        return await withCheckedContinuation { cont in
+            queue.async { [self] in
+                if session === sessionToPause, needsSessionRecreation {
+                    session = ARSession()
+                    needsSessionRecreation = false
+                    AppLogger.info("arscan", "recreated ARSession after failure")
+                }
+                cont.resume(returning: session)
+            }
+        }
+    }
+
     @MainActor
-    private func syncPreviewView(for purpose: Purpose) {
+    private func syncPreviewView(for purpose: Purpose, session: ARSession) {
         if purpose == .scan {
             if let existing = previewView {
                 existing.debugOptions = [.showSceneUnderstanding]
@@ -999,6 +1052,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             hasFace = true
         }
 
+        setCurrentSetupOnQueue(setup)
         var fallbackNote: String? = stateLock.withLockUnchecked { $0.fallbackNote }
         if purpose == .film, let vf = Self.selectVideoFormat(
             for: setup.back,
@@ -1015,17 +1069,24 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             }
             // Native .HLG_BT2020 ARVideoFormats already stream 10-bit HLG (isVideoHDRSupported == false).
             cfg.videoHDRAllowed = vf.isVideoHDRSupported && !allHDRDisabled && vf.defaultColorSpace != .HLG_BT2020
-            if setup.back.colour == .log2 && disabledLog2ForSession {
-                fallbackNote = disabledLogForSession
-                    ? "Live tracking fell back from Apple Log 2 for this session"
-                    : "Live tracking fell back from Apple Log 2 to Apple Log"
-            } else if setup.back.colour == .log && disabledLogForSession {
+            let native = vf.defaultColorSpace
+            if setup.back.colour == .log2, disabledLog2ForSession, native != .appleLog2 {
+                fallbackNote = native == .appleLog && !disabledLogForSession
+                    ? "Live tracking fell back from Apple Log 2 to Apple Log"
+                    : "Live tracking fell back from Apple Log 2 for this session"
+            } else if setup.back.colour == .log, disabledLogForSession, native != .appleLog {
                 fallbackNote = "Live tracking fell back from Apple Log for this session"
-            } else if setup.back.colour == .hlg && disabledHLGForSession {
+            } else if setup.back.colour == .hlg, disabledHLGForSession, native != .HLG_BT2020 {
                 fallbackNote = "Live tracking fell back from HLG for this session"
-            } else if (setup.back.colour == .log && vf.defaultColorSpace != .appleLog)
-                || (setup.back.colour == .log2 && vf.defaultColorSpace != .appleLog2) {
-                let actualLabel = vf.defaultColorSpace == .HLG_BT2020 ? "HLG" : "Rec.709"
+            } else if (setup.back.colour == .log && native != .appleLog)
+                || (setup.back.colour == .log2 && native != .appleLog2) {
+                let actualLabel: String = switch native {
+                case .appleLog2: "Apple Log 2"
+                case .appleLog: "Apple Log"
+                case .HLG_BT2020: "HLG"
+                case .P3_D65: "Display P3"
+                default: "Rec.709"
+                }
                 fallbackNote = "Live tracking using \(actualLabel) (\(setup.back.colour.name) unsupported by ARKit)"
             }
         } else if purpose != .film {
@@ -1036,7 +1097,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let fps = Double(max(1, cfg.videoFormat.framesPerSecond))
 
         currentPurpose = purpose
-        currentSetup = setup
         providesAudio = wantAudio
         expectedSize = (purpose == .film) ? res : nil
         configuredFPS = fps
@@ -1077,8 +1137,8 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
         // ARKit timestamps are mapped to CMClock host time via ClockSync.observeARFrameTimestamp.
         clockSync.setSynchronizationClock(nil)
-        session.delegate = self
         session.delegateQueue = queue
+        session.delegate = self
 
         let options: ARSession.RunOptions = canKeep
             ? []
@@ -1803,7 +1863,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 550_000_000)
         }
 
-        let extracted: (run: ScanRun, mesh: MeshData, meshParts: Int, probe: (texture: MTLTexture, transform: simd_float4x4)?, kept: Bool)? =
+        let extracted: (run: ScanRun, mesh: MeshData, meshParts: Int, probe: (texture: MTLTexture, transform: simd_float4x4)?, kept: Bool, session: ARSession)? =
             await withCheckedContinuation { cont in
                 queue.async { [self] in
                     guard let run = scanRun else {
@@ -1824,11 +1884,12 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     let mesh = Self.extractMesh(from: meshAnchors)
                     let probe = run.wantEnvProbe ? Self.bestProbe(from: frame) : nil
                     let kept = run.didKeepSpace && !spaceWasResetOrPaused
+                    let scanSession = pauseBeforeExport ? detachSessionOnQueue().sessionToPause : session
                     stateLock.withLockUnchecked { $0.isRecording = false }
-                    cont.resume(returning: (run, mesh, meshAnchors.count, probe, kept))
+                    cont.resume(returning: (run, mesh, meshAnchors.count, probe, kept, scanSession))
                 }
             }
-        guard let (run, rawMesh, meshParts, probe, kept) = extracted else { return nil }
+        guard let (run, rawMesh, meshParts, probe, kept, scanSession) = extracted else { return nil }
 
         // Kick off probe export (before any background transition skips .private cubemap blits) and
         // ARWorldMap capture concurrently while the session runs, without blocking room.mov finalization.
@@ -1840,27 +1901,12 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
         let worldMapURL = run.scanDir.appending(path: "world.arexperience")
         let worldMapTask: Task<Bool, Never>? = (run.wantWorldMap && !pauseBeforeExport)
-            ? Task(priority: .userInitiated) { await self.saveWorldMap(to: worldMapURL) }
+            ? Task(priority: .userInitiated) { await self.saveWorldMap(to: worldMapURL, session: scanSession) }
             : nil
 
         if pauseBeforeExport {
             // Release camera hardware before offline keyframe/OBJ/PLY/EXR export during close().
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                queue.async { [self] in
-                    session.delegate = nil
-                    session.delegateQueue = nil
-                    sessionRunningUnpaused = false
-                    spaceWasResetOrPaused = true
-                    cont.resume()
-                }
-            }
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                pauseQueue.async { [self] in
-                    self.session.pause()
-                    cont.resume()
-                }
-            }
-            ARKitHandoffGate.markPaused()
+            await pauseSession(scanSession, wasRunning: true, shouldRecreate: false)
         }
 
         // Drain queued depth I/O BEFORE stopping DropTracker and closing depth files.
@@ -2297,7 +2343,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }.value
     }
 
-    private func saveWorldMap(to url: URL) async -> Bool {
+    private func saveWorldMap(to url: URL, session scanSession: ARSession) async -> Bool {
         let map: ARWorldMap? = await withCheckedContinuation { cont in
             let resumed = OSAllocatedUnfairLock(initialState: false)
             let timeoutTask = Task {
@@ -2313,7 +2359,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     cont.resume(returning: nil)
                 }
             }
-            session.getCurrentWorldMap { worldMap, error in
+            scanSession.getCurrentWorldMap { worldMap, error in
                 if let error {
                     AppLogger.warn("arscan", "getCurrentWorldMap failed: \(error.localizedDescription)")
                 }
@@ -2670,6 +2716,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     // MARK: - ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard session === self.session, !needsSessionRecreation else { return }
         let tCallback = ClockSync.hostTimeNow()
         let rawT = frame.timestamp
         let tHost = clockSync.observeARFrameTimestamp(rawT)
@@ -2693,6 +2740,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, didOutputAudioSampleBuffer audioSampleBuffer: CMSampleBuffer) {
+        guard session === self.session, !needsSessionRecreation else { return }
         let hostNow = ClockSync.hostTimeNow()
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(audioSampleBuffer)
         let rawT: Double
@@ -2900,7 +2948,23 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        AppLogger.error("arscan", "ARSession failed: \(error.localizedDescription)")
+        guard session === self.session else { return }
+        let nsErr = error as NSError
+        let underlying = (nsErr.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (underlying: \($0.domain) \($0.code))" } ?? ""
+        AppLogger.error("arscan", "ARSession failed (\(nsErr.domain) \(nsErr.code)): \(error.localizedDescription)\(underlying)")
+        let code = nsErr.domain == ARErrorDomain ? ARError.Code(rawValue: nsErr.code) : nil
+        if code != .cameraUnauthorized, code != .microphoneUnauthorized, code != .locationUnauthorized {
+            needsSessionRecreation = true
+        }
+        let isConfigFailure = code == .unsupportedConfiguration || code == .invalidConfiguration
+            || (code == .sensorFailed && seenFrames == 0)
+        if currentPurpose == .film, filmRun == nil, isConfigFailure {
+            disableColorSpaceForSession(pendingColorSpace ?? latestColorDesc.space)
+            if disabledLog2ForSession || disabledLogForSession || disabledHLGForSession {
+                preserveColorFallbacksAcrossClose = true
+                AppLogger.warn("arscan", "preserving session-only color fallback across recovery (log2=\(disabledLog2ForSession), log=\(disabledLogForSession), hlg=\(disabledHLGForSession))")
+            }
+        }
         cancelScheduledWorkOnQueue()
         sessionRunningUnpaused = false
         spaceWasResetOrPaused = true
@@ -2913,6 +2977,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        guard session === self.session, !needsSessionRecreation else { return }
         AppLogger.warn("arscan", "ARSession interrupted")
         cancelDipWorkItemsOnQueue()
         sessionRunningUnpaused = false
@@ -2923,6 +2988,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
+        guard session === self.session, !needsSessionRecreation else { return }
         AppLogger.info("arscan", "ARSession interruption ended")
         // Keep `spaceWasResetOrPaused = true` so a post-interruption transition never claims `didKeepSpace = true`.
         sessionRunningUnpaused = true
@@ -2977,6 +3043,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             triggerSessionLogFallback(reason: "\(desc.space.rawValue) delivered 8-bit only", failedSpace: desc.space)
             return
         }
+
+        // Keep the recovery fallback through cancelled opens until a usable film frame arrives.
+        if seenFrames == 1 { preserveColorFallbacksAcrossClose = false }
 
         // Non-blocking observer for an in-flight color-space request: never gate preview or readiness!
         if let pending = pendingColorSpace {
@@ -4165,26 +4234,27 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
     }
 
-    private func triggerSessionLogFallback(reason: String, failedSpace: ColorDescriptor.Space) {
-        guard currentPurpose == .film, filmRun == nil else { return }
+    private func disableColorSpaceForSession(_ failedSpace: ColorDescriptor.Space) {
         switch failedSpace {
         case .appleLog2:
             disabledLog2ForSession = true
         case .appleLog:
             disabledLogForSession = true
             if currentSetup.back.colour == .log2 { disabledLog2ForSession = true }
-        case .hlgBT2020:
+        default:
+            // An sRGB format can still have videoHDRAllowed enabled for a Log/HLG request.
+            guard failedSpace == .hlgBT2020 || currentSetup.back.colour != .normal else { return }
             disabledHLGForSession = true
-            if currentSetup.back.colour == .log { disabledLogForSession = true }
-            if currentSetup.back.colour == .log2 {
-                disabledLog2ForSession = true
+            if currentSetup.back.colour == .log || currentSetup.back.colour == .log2 {
                 disabledLogForSession = true
             }
-        default:
-            disabledHLGForSession = true
-            disabledLogForSession = true
             if currentSetup.back.colour == .log2 { disabledLog2ForSession = true }
         }
+    }
+
+    private func triggerSessionLogFallback(reason: String, failedSpace: ColorDescriptor.Space) {
+        guard currentPurpose == .film, filmRun == nil, !needsSessionRecreation else { return }
+        disableColorSpaceForSession(failedSpace)
         AppLogger.warn("arscan", "session-only color fallback: \(reason)")
         // Restarting invalidates shared world space!
         sessionRunningUnpaused = false
@@ -4681,7 +4751,16 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             $0.captureDeviceType == .builtInWideAngleCamera
         }
         let pool = wide.isEmpty ? ARWorldTrackingConfiguration.supportedVideoFormats : wide
-        return pool.min { score($0).lexicographicallyPrecedes(score($1)) }
+        let allowed = pool.filter { f in
+            switch f.defaultColorSpace {
+            case .appleLog2: return allowLog2
+            case .appleLog: return allowLog
+            case .HLG_BT2020: return allowHLG
+            default: return true
+            }
+        }
+        let candidates = allowed.isEmpty ? pool : allowed
+        return candidates.min { score($0).lexicographicallyPrecedes(score($1)) }
     }
 
     private static func mapSystemPressure(_ ps: AVCaptureDevice.SystemPressureState) -> (level: String, factors: [String]) {

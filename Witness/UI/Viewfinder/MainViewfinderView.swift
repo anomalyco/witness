@@ -1157,7 +1157,7 @@ struct MainViewfinderView: View {
         try? await Task.sleep(for: .milliseconds(350))
         guard !Task.isCancelled, isPreviewTransitioning else { return }
         showTransitionSpinner = true
-        try? await Task.sleep(for: .seconds(6.65))
+        try? await Task.sleep(for: .seconds(max(1.0, SessionCoordinator.defaultWatchdogTimeoutSeconds - 0.35)))
         guard !Task.isCancelled, isPreviewTransitioning, store.sessionError == nil else { return }
         showFrameStallRetry = true
     }

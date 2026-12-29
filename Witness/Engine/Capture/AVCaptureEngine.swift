@@ -1417,10 +1417,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             )
         }
 
-        // Drain all 4 media callback queues BEFORE stopping DropTracker so an in-flight callback
-        // cannot append frame N+1 after dropTracker has stopped.
+        // Drain in-flight media callbacks before closing their writers.
         await drainCaptureQueues()
-        take.dropTracker.stop()
 
         // Snapshot audio meter stats immediately after draining queues so post-stop idle audio cannot skew them.
         let meterSnap = audioMeter.snapshot(at: ClockSync.hostTimeNow())
@@ -1434,7 +1432,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         // Close CSV, depth, and audio stem writers concurrently, and finalize all `.mov`s in parallel.
         async let framesClosed: Void = take.framesCSV.close()
         async let framesV2Closed: Void = take.framesV2CSV.close()
-        async let dropsClosed: Void = take.dropTracker.close()
         async let faceDepthClosed: Void = closeDepth(take.faceDepth)
         async let roomDepthClosed: Void = closeDepth(take.roomDepth)
         async let foaClosed: Void = closeWAV(take.foaWriter)
@@ -1452,7 +1449,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             return results
         }
-        _ = await (framesClosed, framesV2Closed, dropsClosed, faceDepthClosed, roomDepthClosed, foaClosed, frontClosed, backClosed, stemClosed)
+        _ = await (framesClosed, framesV2Closed, faceDepthClosed, roomDepthClosed, foaClosed, frontClosed, backClosed, stemClosed)
+
+        // Depth completions still report writes and drops until both depth queues have drained.
+        take.dropTracker.stop()
+        await take.dropTracker.close()
 
         // Write `audio/info.json`.
         let audioInfo = buildAudioInfo(
@@ -5325,7 +5326,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         var initWriteErrors: [String] = []
         let hasFaceDepth = snap.faceDepthOut?.connection(with: .depthData) != nil
-        let hasRoomDepth = snap.roomDepthOut?.connection(with: .depthData) != nil
+        let roomDepthConnection = snap.roomDepthOut?.connection(with: .depthData)
+        let hasRoomDepth = roomDepthConnection != nil
         let faceDepth: DepthBufferFile? = {
             guard hasFaceDepth else { return nil }
             do {
@@ -5493,6 +5495,34 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         [Double(m.columns.2.x), Double(m.columns.2.y), Double(m.columns.2.z)],
                         [Double(m.columns.3.x), Double(m.columns.3.y), Double(m.columns.3.z)],
                     ]
+                }
+            }
+        }
+
+        if hasRoomDepth,
+           let rgb = snap.eyes[.room] ?? snap.eyes[.back],
+           rgb.device.deviceType != .builtInLiDARDepthCamera,
+           let depthDevice = (roomDepthConnection?.inputPorts.first?.input as? AVCaptureDeviceInput)?.device,
+           depthDevice.deviceType == .builtInLiDARDepthCamera,
+           depthDevice.uniqueID != rgb.device.uniqueID {
+            // LiDAR depth is aligned to its paired video camera. Only physical cameras report extrinsics.
+            let lidarDev = depthDevice.activePrimaryConstituent
+                ?? depthDevice.constituentDevices.first(where: { $0.deviceType == .builtInWideAngleCamera })
+                ?? depthDevice
+            var matrixData: Data?
+            if lidarDev.uniqueID != rgb.device.uniqueID {
+                softLeaf("device.extrinsic.\(rgb.role.rawValue)_lidar") {
+                    matrixData = AVCaptureDevice.extrinsicMatrix(from: rgb.device, to: lidarDev)
+                }
+            }
+            if let data = matrixData, data.count >= MemoryLayout<matrix_float4x3>.size {
+                var m = matrix_float4x3()
+                _ = withUnsafeMutableBytes(of: &m) { data.copyBytes(to: $0) }
+                let cols = [m.columns.0, m.columns.1, m.columns.2, m.columns.3]
+                if cols.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) {
+                    camerasDict[rgb.role.rawValue]?["extrinsic_to_lidar"] = cols.map {
+                        [Double($0.x), Double($0.y), Double($0.z)]
+                    }
                 }
             }
         }
@@ -7427,13 +7457,25 @@ extension AVCaptureEngine:
             return
         }
 
+        let drops = take.dropTracker
         let ok = file.append(
             depthData: metricDepth,
             tHost: tHost,
             calibrationCard: { LensCalibrationEngine.card(from: $0) }
-        )
+        ) { succeeded in
+            if succeeded {
+                drops.recordWritten(stream: streamName, tHost: tHost, tRawPTS: rawPTS)
+            } else {
+                drops.recordDrop(
+                    stream: streamName,
+                    kind: .writerNotReady,
+                    tHost: tHost,
+                    tRawPTS: rawPTS,
+                    reason: "depth_write_failed"
+                )
+            }
+        }
         if ok {
-            take.dropTracker.recordWritten(stream: streamName, tHost: tHost, tRawPTS: rawPTS)
             if isRoom, file.count % 10 == 1 {
                 take.judge.recordLaserReach(Self.nearFraction(of: metricDepth.depthDataMap))
             }

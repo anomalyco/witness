@@ -3127,6 +3127,12 @@ final class LiveWitnessBackend: WitnessBackend {
                     clockSync.configureTimecode(source: eff.files.timecode, fps: fps)
                 }
                 store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+                switch target {
+                case .avCapture, .avPhoto, .arWorld, .arFace, .objectCapture, .roomPlan:
+                    ARKitHandoffGate.markPaused(settleSeconds: ARKitHandoffGate.rollbackSettleSeconds)
+                default:
+                    break
+                }
                 // Reopen previous working camera without clearing `sessionError` until it succeeds.
                 reconcileSession(forceRestart: true)
             }

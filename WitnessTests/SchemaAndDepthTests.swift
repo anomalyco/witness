@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import CoreVideo
 import Compression
+import os
 @testable import Witness
 
 @Suite("Schema v2.1, SafeJSON & Depth LZFSE")
@@ -165,6 +166,28 @@ struct SchemaAndDepthTests {
         // Single-pass decode of concatenated LZFSE stream.
         let decodedAll = try #require(DepthBufferReader.decompressLZFSE(concatenated, expectedBytes: expectedAll.count))
         #expect(decodedAll == expectedAll)
+    }
+
+    @Test("DepthBufferFile completes only accepted frames in order before close returns")
+    func depthWriteCompletions() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var buffer: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_DepthFloat16, nil, &buffer) == kCVReturnSuccess)
+        let depth = try #require(buffer)
+        let writer = try DepthBufferFile(directory: dir, name: "room_depth")
+        let results = OSAllocatedUnfairLock(initialState: [(frame: Int, succeeded: Bool)]())
+        let times: [Double] = [1, 2, .nan, 3]
+        for (frame, time) in times.enumerated() {
+            let accepted = writer.append(pixelBuffer: depth, tHost: time) { succeeded in
+                results.withLock { $0.append((frame, succeeded)) }
+            }
+            #expect(accepted == time.isFinite)
+        }
+        await writer.close()
+        let completed = results.withLock { $0 }
+        #expect(completed.map(\.frame) == [0, 1, 3])
+        #expect(completed.map(\.succeeded) == [true, true, true])
     }
 
     @Test("DepthBufferFile f16, f32, u8 and padded-stride CVPixelBuffer + disparity round-trip")
