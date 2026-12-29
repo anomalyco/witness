@@ -125,7 +125,7 @@ struct SettingsSheetView: View {
     private func shortDetail(_ mode: AppSetupMode) -> String {
         switch mode {
         case .companion: "Mounted on your main camera"
-        case .solo: "Camera tracking and depth"
+        case .solo: "Both cameras and depth"
         case .scan: "3D models and floor plans"
         }
     }
@@ -177,6 +177,16 @@ struct SettingsSheetView: View {
             VideoQualityMenu(store: store)
                 .disabled(store.phase.isBusy)
                 .accessibilityIdentifier("settings.quality")
+
+            if store.gear.supportsMultiCam {
+                Toggle("Record Both Cameras", isOn: Binding(
+                    get: { store.recordsBothCameras },
+                    set: { store.backend?.setRecordBothCameras($0) }
+                ))
+                .witnessSwitch()
+                .disabled(store.phase.isBusy)
+                .accessibilityIdentifier("settings.both_cameras")
+            }
 
             Toggle("Save a Copy to Photos", isOn: Binding(
                 get: { store.setup.files.photos },

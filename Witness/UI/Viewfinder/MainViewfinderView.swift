@@ -86,8 +86,8 @@ struct MainViewfinderView: View {
     }
 
     private var showsLensZoom: Bool {
-        isIdleChrome && store.toolCapture == nil && store.mode == .take
-            && !store.setup.beside && store.captureCameras == .back
+        isIdleChrome && store.toolCapture == nil && (store.mode == .take || store.mode == .dual)
+            && !store.setup.beside && !store.isFront
             && store.gear.names(front: false).count > 1
     }
 
@@ -247,6 +247,9 @@ struct MainViewfinderView: View {
                 if !visible { isPhonePiPSwapped = false }
             }
             .onChange(of: store.setup.beside) { _, _ in
+                isPhonePiPSwapped = false
+            }
+            .onChange(of: store.isFront) { _, _ in
                 isPhonePiPSwapped = false
             }
             .animation(WT.motion(WT.medium, reduce: reduceMotion), value: router.isControlsOpen)
@@ -1323,7 +1326,7 @@ struct MainViewfinderView: View {
         let showsFront: Bool = if store.setup.beside {
             !store.setup.screen.me
         } else {
-            isSwapped && store.effectiveIsFront(for: store.effectiveSetup())
+            isSwapped == store.isFront
         }
 
         return MetalViewfinderView(frameHub: store.frameHub, config: config)

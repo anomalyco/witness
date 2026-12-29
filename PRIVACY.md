@@ -14,7 +14,7 @@ Witness can use the TrueDepth camera and Apple’s ARKit face tracking. This sec
 
 - **Face scan.** When you record a Face scan, Witness saves the 3D face mesh for each frame, a neutral face model, the position and rotation of the head, the look-at point and ARKit’s 52 blendshape coefficients, which describe facial expression.
 - **LiDAR scan.** On supported iPhones, the front camera can track the face of the person holding the phone during a LiDAR mesh scan and save the same mesh, pose, look-at point and blendshapes. This is off by default. To turn it on or off, open Settings, choose Advanced and change Capture My Expressions While Scanning.
-- **Front camera recording.** When you record with the front camera, including with Both cameras selected, Witness saves video and, when supported by the camera, a series of TrueDepth depth maps. Both can show a face.
+- **Front camera recording.** When you record with the front camera, including when Record Both Cameras is on (the default on supported iPhones), Witness saves video and, when supported by the camera, a series of TrueDepth depth maps. Both can show a face.
 - **Focus and stillness.** While the front camera is in use, Witness finds where a face is in the picture and whether it is still. The position is processed in memory and is not saved.
 
 ### What it is used for

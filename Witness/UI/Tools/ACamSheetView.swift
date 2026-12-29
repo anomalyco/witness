@@ -521,7 +521,7 @@ private struct ACamPositionSection: View {
     private func fillFromAR() {
         guard let height = availableARHeightM else {
             WT.hapticNotify(.warning)
-            store.showToast("Turn on 3D Tracking to measure the height")
+            store.showToast("Turn on Live ARKit Path to measure the height")
             return
         }
         let value = rounded(height, places: 2)

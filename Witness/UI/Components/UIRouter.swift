@@ -729,7 +729,7 @@ struct ViewfinderRenderConfig: Equatable, Sendable {
         isPaused: Bool = false
     ) -> ViewfinderRenderConfig {
         let s = store.setup
-        let cam = isSecondary ? (s.beside ? s.face : s.room) : store.activeCamera
+        let cam = isSecondary ? s[keyPath: s.second(front: store.isFront)] : store.activeCamera
         // Populate exposure/WB/HDRI-angle fields only when simulated (and manual when applicable)
         // so real-hardware auto-exposure telemetry never triggers redundant `configChanged` renders.
         let isSim = store.isSimulated
@@ -760,7 +760,7 @@ struct ViewfinderRenderConfig: Equatable, Sendable {
             mode: store.mode,
             scanSubmode: store.scanSubmode,
             hdriSubmode: store.hdriSubmode,
-            isFront: isSecondary ? (s.beside && !s.screen.me) : (s.beside ? s.screen.me : store.isFront),
+            isFront: isSecondary ? (s.beside ? !s.screen.me : !store.isFront) : (s.beside ? s.screen.me : store.isFront),
             colour: cam.colour,
             look: s.screen.look,
             falseColor: suppressCinema ? false : s.screen.falseColor,

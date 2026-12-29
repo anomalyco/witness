@@ -1322,6 +1322,17 @@ extension View {
     }
 }
 
+extension WitnessStore {
+    /// 4K 60 only runs with one camera, so Smooth Motion switches the second one off.
+    func selectVideoQuality(_ preset: VideoQualityPreset) {
+        if preset == .smoothMotion, recordsBothCameras {
+            backend?.setRecordBothCameras(false)
+            guard !recordsBothCameras else { return }
+        }
+        updateSetup { preset.apply(to: &$0, gear: gear) }
+    }
+}
+
 /// Same Quality menu in Controls and Settings.
 struct VideoQualityMenu: View {
     let store: WitnessStore
@@ -1330,7 +1341,7 @@ struct VideoQualityMenu: View {
         Menu {
             ForEach(VideoQualityPreset.allCases) { preset in
                 Button {
-                    store.updateSetup { preset.apply(to: &$0, gear: store.gear) }
+                    store.selectVideoQuality(preset)
                 } label: {
                     if store.videoQuality == preset { Image(systemName: "checkmark") }
                     Text(preset.label)

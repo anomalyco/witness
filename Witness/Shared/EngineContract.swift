@@ -29,10 +29,10 @@ protocol WitnessBackend: AnyObject {
     func selectHDRISubmode(_ sub: HDRISubmode)
     func selectAudioSubmode(_ sub: AudioSubmode)
     func setFrontCamera(_ front: Bool)
-    /// Capture, Scan or Light. Returning to Capture brings back the last Back, Both or Front.
+    /// Capture, Scan or Light. Capture films with both cameras unless `store.recordBothCameras` is off.
     func selectViewfinderMode(_ mode: ViewfinderMode)
-    /// Back, Both or Front in one session change. Ignores choices missing from `store.cameraChoices`.
-    func setCaptureCameras(_ choice: CaptureCameraChoice)
+    /// Saves the preference and, in Capture, switches between one and two cameras in one session change.
+    func setRecordBothCameras(_ enabled: Bool)
     /// Saves the setup, applies its defaults and opens its first mode, restarting the session at most once.
     func applySetupMode(_ mode: AppSetupMode)
     /// "Lock for VFX". Flips only what differs from `store.vfxLock`; manual values are left alone.
@@ -240,6 +240,11 @@ final class WitnessStore {
     /// The onboarding choice. Change it with `backend.applySetupMode(_:)`.
     var setupMode: AppSetupMode = AppSetupMode.saved() {
         didSet { setupMode.save() }
+    }
+
+    /// Capture records the front and back cameras together. Change it with `backend.setRecordBothCameras(_:)`.
+    var recordBothCameras: Bool = BothCamerasPreference.saved() {
+        didSet { UserDefaults.standard.set(recordBothCameras, forKey: BothCamerasPreference.defaultsKey) }
     }
 
     // Active mode & session

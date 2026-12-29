@@ -202,7 +202,7 @@ private struct ControlsPageView: View {
 
     private var qualityFooter: String {
         var lines: [String] = []
-        if store.captureCameras == .both { lines.append("Uses 4K 30 with two cameras.") }
+        if store.captureCameras == .both, store.activeCamera.fps > store.vfLeadCamera.fps { lines.append("Uses 4K 30 with two cameras.") }
         if let note = store.telemetry.activeFallbackNote, !note.isEmpty { lines.append(note) }
         if let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
         return lines.joined(separator: "\n")
@@ -261,7 +261,7 @@ private struct QualityRow: View {
                 Section {
                     ForEach(VideoQualityPreset.allCases) { preset in
                         Button {
-                            store.updateSetup { preset.apply(to: &$0, gear: store.gear) }
+                            store.selectVideoQuality(preset)
                         } label: {
                             if title == preset.label { Image(systemName: "checkmark") }
                             Text(preset.label)
@@ -340,15 +340,18 @@ private struct ClashSection: View {
 
     private func apply(_ fix: Gear.Clash.Fix) {
         guard !store.phase.isBusy else { return }
-        let leavesTwoCameras = store.mode == .dual
-            && (fix.setup.beside ? !fix.setup.face.on : !fix.setup.room.on)
-        if leavesTwoCameras {
-            store.backend?.selectMode(.take)
-            guard store.mode == .take else { return }
+        let second = fix.setup.second(front: store.isFront)
+        if store.recordsBothCameras, !fix.setup[keyPath: second].on {
+            store.backend?.setRecordBothCameras(false)
+            guard !store.recordsBothCameras else { return }
         }
-        // Fixes start from what two cameras can run, where tracking is always off. Keep the person's choice.
-        let live = store.setup.live
-        store.setup = fix.setup.with { $0.live = live }
+        // Fixes start from what two cameras can run: no ARKit path, and a smaller front picture beside the back.
+        // Keep the person's own choices for both.
+        let now = store.setup
+        store.setup = fix.setup.with {
+            $0.live = now.live
+            if !$0.beside, !store.isFront { $0.face = now.face }
+        }
         WT.hapticLight()
     }
 }
@@ -592,13 +595,20 @@ private struct ProPageView: View {
 
     private func formatSection(_ lead: LeadFormat) -> some View {
         Section("Format") {
+            if store.gear.supportsMultiCam {
+                Toggle("Record Both Cameras", isOn: Binding(
+                    get: { store.recordsBothCameras },
+                    set: { store.backend?.setRecordBothCameras($0) }
+                ))
+                .witnessSwitch()
+                .accessibilityIdentifier("pro.both_cameras")
+            }
             if lead.canTrack {
                 Toggle(isOn: Binding(get: { lead.isTracking }, set: setTracking)) {
-                    Text("3D Tracking")
-                    if lead.hasTwoCameras { Text("Needs one camera") }
+                    Text("Live ARKit Path")
+                    if !lead.isTracking { Text("Back 1× only") }
                 }
                 .witnessSwitch()
-                .disabled(lead.hasTwoCameras)
                 .accessibilityIdentifier("pro.live_arkit")
             }
 
@@ -626,8 +636,12 @@ private struct ProPageView: View {
         .disabled(store.phase.isBusy)
     }
 
-    /// Tracking only runs on the main lens, in the few formats the iPhone can track.
+    /// ARKit runs alone on the main lens, in the few formats the iPhone can track.
     private func setTracking(_ on: Bool) {
+        if on, store.recordsBothCameras {
+            store.backend?.setRecordBothCameras(false)
+            guard !store.recordsBothCameras else { return }
+        }
         store.updateSetup { setup in
             setup.live = on
             if on {

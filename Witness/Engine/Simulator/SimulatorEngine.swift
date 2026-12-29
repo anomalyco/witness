@@ -143,10 +143,9 @@ final class SimulatorEngine {
 
     func updateSecondaryFeedFlag() {
         let s = store.effectiveSetup()
-        let wantDual = store.mode == .dual
-            || (store.isFront && s.room.on && (store.mode == .take || store.mode == .doItAll))
-            || (s.beside && s.face.on && (store.mode == .take || store.mode == .doItAll))
-        store.hasSecondaryFeed = wantDual
+        let second = s.second(front: store.effectiveIsFront(for: s))
+        store.hasSecondaryFeed = s[keyPath: second].on
+            && (store.mode == .take || store.mode == .dual || store.mode == .doItAll)
         let cam = store.activeCamera
         if cam.width > 0, cam.height > 0 {
             store.activePreviewAspect = CGFloat(cam.width) / CGFloat(cam.height)
@@ -386,10 +385,10 @@ final class SimulatorEngine {
 
     // MARK: - Real Simulated Take Recording
 
-    func startTake(bundleURL: URL, takeDir: URL, audioDir: URL, setup: Setup, isFront: Bool, isDual: Bool) async throws {
+    func startTake(bundleURL: URL, takeDir: URL, audioDir: URL, setup: Setup, isFront: Bool) async throws {
         let session = try SimTakeSession(
             bundleURL: bundleURL, takeDir: takeDir, audioDir: audioDir,
-            setup: setup, isFront: isFront, isDual: isDual,
+            setup: setup, isFront: isFront,
             orientation: store.interfaceOrientation, clockSync: clockSync
         )
         takeSession = session
@@ -1035,20 +1034,15 @@ private final class SimTakeSession: @unchecked Sendable {
 
     init(
         bundleURL: URL, takeDir: URL, audioDir: URL,
-        setup: Setup, isFront: Bool, isDual: Bool,
+        setup: Setup, isFront: Bool,
         orientation: UIInterfaceOrientation, clockSync: ClockSync
     ) throws {
         self.bundleURL = bundleURL; self.takeDir = takeDir; self.audioDir = audioDir
         self.setup = setup; self.clockSync = clockSync
         let lead = setup.beside ? "room" : (isFront ? "face" : "back")
         self.mainRole = lead
-        if setup.beside {
-            self.auxRole = setup.face.on ? "face" : nil
-        } else if isDual || (isFront && setup.room.on) {
-            self.auxRole = "room"
-        } else {
-            self.auxRole = nil
-        }
+        let second = setup.second(front: isFront)
+        self.auxRole = setup[keyPath: second].on ? (second == \Setup.face ? "face" : "room") : nil
         let cam = setup[keyPath: setup.lead(front: isFront)]
         self.fps = min(30.0, max(24.0, cam.fps)) // keep sim encoding crisp & real-time
         self.colorSpace = switch cam.colour {

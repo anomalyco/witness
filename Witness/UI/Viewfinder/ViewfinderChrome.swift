@@ -1149,72 +1149,28 @@ struct LibraryThumbButton: View {
     }
 }
 
-// MARK: - Camera Control (Back, Both, Front)
+// MARK: - Camera Flip
 
+/// Switches the camera in focus. With Record Both Cameras on, the other one keeps recording.
 struct CameraControl: View {
     let store: WitnessStore
 
     var body: some View {
-        let choices = store.cameraChoices
-        let current = store.captureCameras
-        Group {
-            if choices.count > 2 {
-                Menu {
-                    ForEach(choices) { choice in
-                        Button { select(choice) } label: {
-                            if choice == current { Image(systemName: "checkmark") }
-                            Text(choice.label)
-                            if let detail = detail(choice) { Text(detail) }
-                        }
-                        .accessibilityAddTraits(choice == current ? .isSelected : [])
-                    }
-                } label: {
-                    pill(current, symbol: "arrow.triangle.2.circlepath.camera")
-                }
-                .menuOrder(.fixed)
-                .accessibilityHint("Chooses which cameras record")
-            } else if let other = choices.first(where: { $0 != current }) {
-                Button { select(other) } label: {
-                    pill(current, symbol: "arrow.triangle.2.circlepath.camera")
-                }
-                .accessibilityHint("Switches to \(other.label)")
+        let isFront = store.setup.beside ? store.setup.screen.me : store.isFront
+        GlassCircleButton(
+            symbol: "arrow.triangle.2.circlepath",
+            label: isFront ? "Switch to back camera" : "Switch to front camera",
+            id: "vf.flip",
+            size: 50
+        ) {
+            WT.hapticSelect()
+            if store.setup.beside {
+                store.updateSetup { $0.screen.me.toggle() }
+            } else {
+                store.backend?.setFrontCamera(!store.isFront)
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Camera")
-        .accessibilityValue(current.label)
-        .accessibilityIdentifier("vf.flip")
-    }
-
-    private func pill(_ choice: CaptureCameraChoice, symbol: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.white.opacity(0.85))
-            Text(choice.label)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-        }
-        .lineLimit(1)
-        .fixedSize()
-        .padding(.horizontal, 13)
-        .frame(minHeight: WT.hitMin)
-        .contentShape(Capsule())
-        .glassEffect(WT.interactiveGlass, in: .capsule)
-    }
-
-    private func select(_ choice: CaptureCameraChoice) {
-        guard choice != store.captureCameras else { return }
-        WT.hapticSelect()
-        store.backend?.setCaptureCameras(choice)
-    }
-
-    private func detail(_ choice: CaptureCameraChoice) -> String? {
-        switch choice {
-        case .back: store.gear.tracks(store.setup, front: false) ? "Live ARKit path" : nil
-        case .both: nil
-        case .front: nil
-        }
+        .accessibilityValue(isFront ? "Front" : "Back")
     }
 }
 
@@ -1382,7 +1338,8 @@ struct ShutterDockView: View {
     }
 
     private var showsCameraControl: Bool {
-        store.vfIsFilmMode && store.toolCapture == nil && !store.vfIsCapturing && store.cameraChoices.count > 1
+        store.vfIsFilmMode && store.toolCapture == nil && !store.vfIsCapturing
+            && (!store.setup.beside || store.captureCameras == .both)
     }
 
     private var isRoomScanOpen: Bool {

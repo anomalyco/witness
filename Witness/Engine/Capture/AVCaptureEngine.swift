@@ -137,7 +137,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         init(_ s: Setup, front: Bool, hasLaser: Bool, hasTrueDepth: Bool) {
             lead = s.beside ? .room : (front ? .face : .back)
             var cams: [Role: Setup.Camera] = [lead: s[keyPath: lead.keyPath]]
-            if s.beside {
+            if s.beside || !front {
                 if s.face.on { cams[.face] = s.face }
             } else if s.room.on {
                 cams[.room] = s.room
@@ -2581,7 +2581,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     var eff = setup
                     eff.lidar = false
                     eff.depth = false
-                    if eff.beside {
+                    if eff.beside || !front {
                         eff.face.on = false
                     } else {
                         eff.room.on = false
@@ -5039,7 +5039,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             guard stateLock.withLockUnchecked({ $0.openGeneration }) == expectedGen else { return }
 
             if setup.light.lockSecondary {
-                if beside {
+                if beside || lead == .back {
                     let secondary = eyes.filter { $0.key != lead }.map(\.value.device)
                     await freezeDevicesAsync(secondary, expectedGeneration: expectedGen)
                 } else if let room = eyes[.room] {
@@ -5053,7 +5053,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
             }
         } else if setup.light.way == .hand, setup.light.lockSecondary {
-            if beside {
+            if beside || lead == .back {
                 let secondary = eyes.filter { $0.key != lead }.map(\.value.device)
                 await freezeDevicesAsync(secondary, expectedGeneration: expectedGen)
             } else if let room = eyes[.room] {
@@ -5794,7 +5794,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         // Throttled face stillness analysis (front camera); use gravity so orientation lock works.
-        if role == .face, !beside, let pb {
+        if role == .face, isLead, let pb {
             let minInterval = snap.take == nil ? 0.2 : 0.5
             let shouldAnalyze = stateLock.withLockUnchecked { s -> Bool in
                 guard s.openGeneration == snap.gen,

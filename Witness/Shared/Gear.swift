@@ -158,8 +158,8 @@ struct Gear: Codable, Equatable, Sendable {
     }
 
     func cameras(_ s: Setup, front: Bool) -> [WritableKeyPath<Setup, Setup.Camera>] {
-        if s.beside { return [\.room] + (s.face.on ? [\.face] : []) }
-        return [front ? \.face : \.back] + (s.room.on ? [\.room] : [])
+        let second = s.second(front: front)
+        return [s.lead(front: front)] + (s[keyPath: second].on ? [second] : [])
     }
 
     func tracks(_ s: Setup, front: Bool) -> Bool {
@@ -176,10 +176,11 @@ struct Gear: Codable, Equatable, Sendable {
         let ways: [Fix]
     }
 
-    private func lidarShared(in s: Setup, front: Bool) -> Bool {
+    /// LiDAR depth comes from the same device as the back 1× picture.
+    func lidarShared(in s: Setup, front: Bool) -> Bool {
         guard s.lidar && self.laser else { return false }
         let backWide = !s.beside && !front && s.back.lens == "wide"
-        let roomWide = (s.beside || s.room.on) && s.room.lens == "wide"
+        let roomWide = (s.beside || (front && s.room.on)) && s.room.lens == "wide"
         return backWide || roomWide
     }
 
@@ -201,7 +202,7 @@ struct Gear: Codable, Equatable, Sendable {
         func alone(_ s: Setup) -> Setup {
             s.with {
                 $0.room.on = $0.beside
-                if $0.beside { $0.face.on = false }
+                if $0.beside || !front { $0.face.on = false }
                 let leadWide = $0.beside ? ($0.room.lens == "wide") : (!front && $0.back.lens == "wide")
                 if !leadWide { $0.lidar = false }
             }
@@ -271,13 +272,13 @@ struct Gear: Codable, Equatable, Sendable {
             if hasLaser {
                 ways.append(.init(title: "Without LiDAR", setup: s.with { $0.lidar = false }))
             }
-            if s.room.lens != "ultra wide", !s.beside, s.room.on, lens(front: false, "ultra wide") != nil {
+            if s.room.lens != "ultra wide", !s.beside, front, s.room.on, lens(front: false, "ultra wide") != nil {
                 ways.append(.init(title: "Ultra wide for room", setup: s.with {
                     $0.room.lens = "ultra wide"
                     $0.room = Self.nearest(formats($0, \.room), $0.room, beside: true)
                 }))
             }
-            if (!s.beside && s.room.on) || (s.beside && s.face.on) {
+            if s[keyPath: s.second(front: front)].on {
                 let one = alone(s)
                 if clash(one, front: front) == nil {
                     ways.append(.init(title: "One camera", setup: one))
@@ -293,7 +294,7 @@ struct Gear: Codable, Equatable, Sendable {
     func easier(_ s: Setup, front: Bool) -> [Setup] {
         var out: [Setup] = []
         let lead = s.lead(front: front)
-        let second: WritableKeyPath<Setup, Setup.Camera> = s.beside ? \.face : \.room
+        let second = s.second(front: front)
         let hasSecond = s[keyPath: second].on
 
         func add(_ n: Setup) {
@@ -477,13 +478,13 @@ struct Gear: Codable, Equatable, Sendable {
     func estimatedMBps(_ s: Setup, front: Bool) -> Double {
         var mbps = Double(s[keyPath: s.lead(front: front)].rate)
         if !tracks(s, front: front) {
-            let second = s.beside ? s.face : s.room
+            let second = s[keyPath: s.second(front: front)]
             if second.on { mbps += Double(second.rate) }
         }
         // Depth (LZFSE ~1.8 MB/s each) + 24-bit 48 kHz WAV stems (~0.144 MB/s per ch)
         var extraMB = 0.0
         if s.lidar && laser { extraMB += 1.6 }
-        if s.depth && trueDepth && (front || s.beside) { extraMB += 1.8 }
+        if s.depth && trueDepth && cameras(s, front: front).contains(\.face) { extraMB += 1.8 }
         extraMB += s.sound.both ? (s.sound.saveRawFOA ? 0.9 : 0.3) : 0.15
         return mbps / 8.0 + extraMB
     }
@@ -618,10 +619,13 @@ struct Gear: Codable, Equatable, Sendable {
 }
 
 extension Setup {
+    /// The camera that can film next to the main one: the front with any back lead, the back with the front.
+    func second(front: Bool) -> WritableKeyPath<Setup, Camera> { beside || !front ? \.face : \.room }
+
     /// Human-readable summary of what was stepped down from `self` to `s`.
     func loss(to s: Setup, front: Bool) -> String {
         let l = lead(front: front), a = self[keyPath: l], b = s[keyPath: l]
-        let x: WritableKeyPath<Setup, Camera> = beside ? \.face : \.room
+        let x = second(front: front)
         var d: [String] = []
         if a.picture != b.picture || a.colour != b.colour {
             d.append("in \(b.picture)\(a.colour == b.colour ? "" : " \(b.colour.name)")")

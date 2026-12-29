@@ -258,12 +258,8 @@ final class LiveWitnessBackend: WitnessBackend {
     private let offloadStatusHandlerBox = OSAllocatedUnfairLock<(@Sendable (OffloadStatus) -> Void)?>(initialState: nil)
     private var lastAudioOpenConfig: AudioOpenConfig?
 
-    // Preserve user's Take facing when switching into Dual mode.
     private var savedTakeWayID: String?
-    private var savedTakeIsFront: Bool?
     private var suppressApplySetup = false
-    /// Capture was last on Both, so leaving Scan or Light returns there.
-    private var lastCaptureWasBoth = false
     private var toolOrigin: ToolOrigin?
     /// A setup chosen before this iPhone's hardware was known.
     private var pendingSetupMode: AppSetupMode?
@@ -555,6 +551,8 @@ final class LiveWitnessBackend: WitnessBackend {
             UserDefaults.standard.removeObject(forKey: Self.acamDefaultsKey)
             UserDefaults.standard.removeObject(forKey: Self.slateDefaultsKey)
             UserDefaults.standard.removeObject(forKey: Self.activeScriptDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: BothCamerasPreference.defaultsKey)
+            store.recordBothCameras = BothCamerasPreference.saved()
             store.activeScriptID = nil
             completedTakeCount = 0
         } else {
@@ -685,6 +683,7 @@ final class LiveWitnessBackend: WitnessBackend {
             self.isDiscoveringGear = false
             self.gearDiscoveryTask = nil
             self.audioTools.updateCapabilities(supportsFOA: gear.supportsFOA, supportsStereo: gear.supportsStereoAudio)
+            self.settleCaptureMode()
             if let pending = self.pendingSetupMode {
                 // Every caller reconciles after discovery, so the cameras still open only once.
                 self.pendingSetupMode = nil
@@ -1451,7 +1450,9 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Mode, Camera & Setup
 
-    func selectMode(_ mode: CaptureMode) {
+    /// `.take` and `.dual` both mean Capture; `store.captureMode` decides how many cameras film.
+    func selectMode(_ requested: CaptureMode) {
+        let mode = requested == .take || requested == .dual ? store.captureMode : requested
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching modes")
             return
@@ -1472,25 +1473,10 @@ final class LiveWitnessBackend: WitnessBackend {
         let oldSetup = store.setup
         let oldFront = effectiveIsFront(for: effectiveSetup(from: oldSetup))
 
-        // Preserve user's Take facing when moving into Dual mode without mutating/persisting the
-        // active preset (`effectiveSetup()` enables `room.on` / `face.on` transiently in Dual mode).
-        if mode == .dual && prev != .dual {
-            if !store.setup.beside {
-                savedTakeIsFront = store.isFront
-                if !store.isFront {
-                    store.isFront = true
-                }
-            } else {
-                store.isFront = false
-            }
-        } else if mode == .take {
+        if mode == .take {
             if let saved = savedTakeWayID {
                 store.ways.select(saved)
                 savedTakeWayID = nil
-            }
-            if let sf = savedTakeIsFront {
-                store.isFront = store.setup.beside ? false : sf
-                savedTakeIsFront = nil
             }
             if store.setup.what == .scan && store.isFront && !store.doItAll.active {
                 store.isFront = false
@@ -1500,7 +1486,6 @@ final class LiveWitnessBackend: WitnessBackend {
         if store.survey.active && mode != .scan {
             store.survey.active = false
         }
-        if prev == .take || prev == .dual { lastCaptureWasBoth = prev == .dual }
         store.mode = mode
         store.telemetry.activeFallbackNote = nil
         refreshScanStage()
@@ -1666,8 +1651,7 @@ final class LiveWitnessBackend: WitnessBackend {
         switch mode {
         case .capture:
             guard store.mode != .take, store.mode != .dual else { return }
-            let both = lastCaptureWasBoth && !store.setup.beside && store.gear.supportsMultiCam
-            selectMode(both ? .dual : .take)
+            selectMode(store.captureMode)
         case .scan:
             selectMode(.scan)
         case .light:
@@ -1728,54 +1712,55 @@ final class LiveWitnessBackend: WitnessBackend {
         reconcileSession(forceRestart: true, rollback: rollback)
     }
 
-    func setCaptureCameras(_ choice: CaptureCameraChoice) {
-        guard store.cameraChoices.contains(choice) else { return }
-        let isCapturing = store.mode == .take || store.mode == .dual
-        if isCapturing && store.captureCameras == choice { return }
-        if store.doItAll.active {
-            if choice == .both || store.setup.beside {
-                store.showToast("End Guided Set Capture first")
-            } else {
-                setFrontCamera(choice == .front)
-            }
-            return
-        }
+    func setRecordBothCameras(_ enabled: Bool) {
+        setCaptureCameras(both: enabled, front: store.isFront)
+    }
+
+    /// Which cameras film and which one is in focus, in one session change.
+    private func setCaptureCameras(both: Bool, front: Bool) {
+        guard store.gear.supportsMultiCam || !both else { return }
+        let front = !store.setup.beside && front
+        guard store.recordsBothCameras != both || store.recordBothCameras != both || store.isFront != front else { return }
         guard canTransitionSession(allowCancelCountdown: true, allowBetween: true) else {
             showBlockedTransitionToast(action: "switching cameras")
             return
         }
 
         let old = captureSnapshot()
-        savedTakeWayID = nil
-        savedTakeIsFront = nil
+        let gear = store.gear
+        let leavesSmoothMotion = both && store.videoQuality == .smoothMotion
+        store.recordBothCameras = both
+        let edit: (inout Setup) -> Void = { setup in
+            if setup.beside {
+                setup.face.on = both
+            } else if both {
+                setup.what = .take
+            }
+            // Smooth Motion is one camera without depth, so two cameras start from the default quality.
+            if leavesSmoothMotion { VideoQualityPreset.bestForVFX.apply(to: &setup, gear: gear) }
+        }
+        // Outside Capture this only changes what Capture opens with next.
+        guard store.mode == .take || store.mode == .dual else {
+            store.isFront = front
+            store.updateSetup(edit)
+            return
+        }
+
         store.survey.active = false
         suppressApplySetup = true
-        if store.setup.beside {
-            store.updateSetup { $0.face.on = choice == .both }
-            store.mode = .take
-            store.isFront = false
-        } else {
-            store.mode = choice == .both ? .dual : .take
-            store.isFront = choice != .back
-        }
-        if store.mode == .take, store.setup.what == .scan {
-            store.updateSetup { $0.what = .take }
-        }
+        store.updateSetup(edit)
         suppressApplySetup = false
+        store.mode = store.captureMode
+        store.isFront = front
 
-        let label = switch choice {
-        case .back: "back camera"
-        case .both: "both cameras"
-        case .front: "front camera"
-        }
         publishCaptureChange(from: old)
-        AppLogger.info("session", "setCaptureCameras -> \(choice.rawValue) (\(old.mode.rawValue) -> \(store.mode.rawValue))")
+        AppLogger.info("session", "setCaptureCameras both=\(both) front=\(front) (\(old.mode.rawValue) -> \(store.mode.rawValue))")
         restartForCaptureChange(rollback: SessionRollback(
             front: old.front,
             setup: store.setup != old.setup ? old.setup : nil,
             wayID: nil,
             mode: old.mode,
-            label: label
+            label: both ? "both cameras" : "one camera"
         ))
     }
 
@@ -1807,27 +1792,25 @@ final class LiveWitnessBackend: WitnessBackend {
         store.ways.select(mode.wayID)
         store.updateSetup { s in
             s.adoptPreferences(from: old.setup)
-            mode.apply(to: &s, gear: gear)
+            mode.apply(to: &s, gear: gear, bothCameras: store.recordBothCameras)
             if !s.beside, s.back.lens != "wide" {
                 s.back.lens = "wide"
                 let formats = gear.formats(s, \.back)
                 if !formats.isEmpty { s.back = Gear.nearest(formats, s.back) }
             }
-            // Last, because Smooth Motion turns 3D tracking off and the setup's defaults turn it on.
+            // Last, because Smooth Motion turns the ARKit path off and the setup's defaults turn it on.
             oldQuality?.apply(to: &s, gear: gear)
         }
         suppressApplySetup = false
 
         savedTakeWayID = nil
-        savedTakeIsFront = nil
-        lastCaptureWasBoth = false
         toolOrigin = nil
         store.survey.active = false
         store.hdriSubmode = .probe
         let scan = mode.openingScan(gear: gear)
         if let scan { store.scanSubmode = scan }
         store.scanProgress = ScanProgress()
-        store.mode = mode.openingMode == .scan && scan != nil ? .scan : .take
+        store.mode = mode.openingMode == .scan && scan != nil ? .scan : store.captureMode
         store.isFront = false
         publishCaptureChange(from: old)
         AppLogger.info("session", "setup -> \(mode.rawValue) (mode=\(store.mode.rawValue), preset=\(mode.wayID))")
@@ -1846,7 +1829,7 @@ final class LiveWitnessBackend: WitnessBackend {
         // Going from one tool to another still returns to where the first one started.
         if store.toolCapture == nil || toolOrigin == nil {
             toolOrigin = ToolOrigin(
-                mode: store.toolCapture == nil && store.mode != .audio ? store.mode : .take,
+                mode: store.toolCapture == nil && store.mode != .audio ? store.mode : store.captureMode,
                 scan: store.scanSubmode,
                 hdri: .probe,
                 isFront: store.isFront
@@ -1892,7 +1875,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func defaultToolOrigin() -> ToolOrigin {
-        ToolOrigin(mode: .take, scan: store.scanSubmode, hdri: .probe, isFront: store.isFront)
+        ToolOrigin(mode: store.captureMode, scan: store.scanSubmode, hdri: .probe, isFront: store.isFront)
     }
 
     /// Puts the mode, scan type and cameras back. The caller restarts the session.
@@ -1902,7 +1885,8 @@ final class LiveWitnessBackend: WitnessBackend {
         store.scanSubmode = origin.scan
         store.hdriSubmode = origin.hdri
         store.isFront = store.setup.beside ? false : origin.isFront
-        store.mode = origin.mode
+        // Record Both Cameras may have changed while the tool was open.
+        store.mode = origin.mode == .take || origin.mode == .dual ? store.captureMode : origin.mode
         publishCaptureChange(from: old)
     }
 
@@ -1933,26 +1917,6 @@ final class LiveWitnessBackend: WitnessBackend {
                 suppressApplySetup = true
                 store.updateSetup { $0.what = .take }
                 suppressApplySetup = false
-            }
-        }
-
-        // In Dual mode, flipping to back requires two distinct rear lenses so `store.isFront`
-        // stays aligned with `effectiveIsFront(for:)`.
-        if !front && store.mode == .dual && store.setup.back.lens == store.setup.room.lens {
-            if let alt = store.alternateBackLens(excluding: store.setup.back.lens) {
-                suppressApplySetup = true
-                store.updateSetup {
-                    $0.room.lens = alt
-                    let roomFormats = store.gear.formats($0, \.room)
-                    if !roomFormats.isEmpty {
-                        $0.room = Gear.nearest(roomFormats, $0.room, beside: roomFormats.contains(where: \.beside))
-                    }
-                }
-                suppressApplySetup = false
-            } else {
-                store.isFront = true
-                store.showToast("Dual mode requires front and back cameras on this iPhone")
-                return
             }
         }
 
@@ -2018,26 +1982,11 @@ final class LiveWitnessBackend: WitnessBackend {
             if !backFormats.isEmpty {
                 $0.back = Gear.nearest(backFormats, $0.back)
             }
-            // Only two back lenses running together can collide, so 0.5× alone never rewrites the second lens.
-            if store.mode == .dual, !$0.beside, $0.room.lens == lensName,
-               let alt = store.alternateBackLens(excluding: lensName) {
-                $0.room.lens = alt
-                let roomFormats = store.gear.formats($0, \.room)
-                if !roomFormats.isEmpty {
-                    $0.room = Gear.nearest(roomFormats, $0.room, beside: roomFormats.contains(where: \.beside))
-                }
-            }
         }
         suppressApplySetup = false
         let updated = store.setup
         let eff = effectiveSetup(from: updated)
         let effFront = effectiveIsFront(for: eff)
-        if store.isFront != effFront {
-            store.isFront = effFront
-            if store.mode == .dual && !eff.beside {
-                store.showToast("Dual mode requires two distinct back lenses")
-            }
-        }
         if case .between = store.phase {
             pendingAutoStartOnStill = !eff.beside && effFront
         }
@@ -2190,9 +2139,9 @@ final class LiveWitnessBackend: WitnessBackend {
         } else if wayID == "talk" {
             store.isFront = true
         }
-        if store.mode == .take {
+        if store.mode == .take || store.mode == .dual {
             savedTakeWayID = nil
-            savedTakeIsFront = nil
+            store.mode = store.captureMode
         }
         if store.setup.what == .scan && store.mode == .take {
             store.mode = .scan
@@ -2447,7 +2396,8 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func avCaptureOwner(for eff: Setup, front: Bool) -> SessionOwner {
-        let multi = eff.beside ? eff.face.on : (eff.room.on || (!front && eff.lidar && store.gear.laser && eff.back.lens != "wide"))
+        let hasSecond = eff[keyPath: eff.second(front: front)].on
+        let multi = hasSecond || (!eff.beside && !front && eff.lidar && store.gear.laser && eff.back.lens != "wide")
         return .avCapture(multiCam: multi)
     }
 
@@ -3097,6 +3047,7 @@ final class LiveWitnessBackend: WitnessBackend {
             var didRevert = false
             if let prevMode = rollback.mode, store.mode != prevMode {
                 store.mode = prevMode
+                store.recordBothCameras = prevMode == .dual
                 didRevert = true
             }
             if let wayID = rollback.wayID, store.ways.chosen != wayID {
@@ -3964,7 +3915,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 #if targetEnvironment(simulator)
                 try await self.simulator.startTake(
                     bundleURL: bundle.url, takeDir: takeDir, audioDir: audioDir,
-                    setup: eff, isFront: front, isDual: self.store.mode == .dual
+                    setup: eff, isFront: front
                 )
                 self.activePartKind = "take_sim"
                 #else
@@ -7149,8 +7100,11 @@ final class LiveWitnessBackend: WitnessBackend {
         prompter.stopRehearsal()
         if store.toolCapture != nil { endToolCapture() }
         if store.viewfinderMode != .capture { selectViewfinderMode(.capture) }
-        if let hint = script.camera, store.cameraChoices.contains(hint.captureChoice) {
-            setCaptureCameras(hint.captureChoice)
+        switch script.camera?.captureChoice {
+        case .both: setCaptureCameras(both: true, front: true)
+        case .front where !store.setup.beside: setFrontCamera(true)
+        case .back where !store.setup.beside: setFrontCamera(false)
+        default: break
         }
         store.activeScriptID = script.id
         UserDefaults.standard.set(script.id, forKey: Self.activeScriptDefaultsKey)
@@ -8434,7 +8388,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.telemetry.activeColor = res.activeColor
         var fallback = res.fallbackNote
         if res.effectiveSetup.depth && !res.hasFaceDepth
-            && (res.leadRole == "face" || (res.effectiveSetup.beside && res.effectiveSetup.face.on))
+            && (res.leadRole == "face" || res.effectiveSetup.face.on)
             && store.gear.supportsFaceTracking
             && !(fallback?.localizedCaseInsensitiveContains("face depth") ?? false) {
             fallback = [fallback, "without face depth"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
@@ -9380,6 +9334,17 @@ final class LiveWitnessBackend: WitnessBackend {
             store.mode = .scan
             store.scanSubmode = .lidar
         }
+        settleCaptureMode()
+    }
+
+    /// Capture opens with both cameras, until this iPhone turns out to run only one at a time.
+    private func settleCaptureMode() {
+        guard store.phase == .idle, store.mode == .take || store.mode == .dual else { return }
+        // Someone who already chose Smooth Motion keeps 4K 60, which only runs with one camera.
+        if store.didDiscoverGear, !BothCamerasPreference.isSaved(), store.videoQuality == .smoothMotion {
+            store.recordBothCameras = false
+        }
+        store.mode = store.captureMode
     }
 
     #if DEBUG || targetEnvironment(simulator)
@@ -9388,7 +9353,8 @@ final class LiveWitnessBackend: WitnessBackend {
             store.isFront = store.setup.beside ? false : f
         }
         if let m = launch.mode {
-            store.mode = m
+            if m == .dual { store.recordBothCameras = true }
+            store.mode = m == .take ? store.captureMode : m
         }
         if store.mode == .take && store.setup.what == .scan && launch.front == nil {
             store.isFront = false

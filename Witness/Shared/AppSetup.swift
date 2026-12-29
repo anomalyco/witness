@@ -30,7 +30,7 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .companion: "Mount this iPhone on your main camera to record the room, movement and sound."
-        case .solo: "Film with camera tracking and depth."
+        case .solo: "Film with both cameras and depth."
         case .scan: "Scan rooms and objects. Export 3D models and floor plans."
         }
     }
@@ -53,7 +53,7 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// Writes capture defaults only. Never touches exposure, looks, storage or Photos preferences.
-    func apply(to setup: inout Setup, gear: Gear) {
+    func apply(to setup: inout Setup, gear: Gear, bothCameras: Bool) {
         setup.what = .take
         setup.live = true
         setup.lidar = true
@@ -63,7 +63,7 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .companion:
             setup.main = .other
-            setup.face.on = gear.supportsMultiCam
+            setup.face.on = bothCameras && gear.supportsMultiCam
             setup.sound.beep = true
         case .solo, .scan:
             setup.main = .phone
@@ -146,7 +146,7 @@ enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
     func detail(tracked: Bool) -> String {
         switch self {
         case .bestForVFX: tracked ? "4K 30, Log, depth" : "4K 30, Log"
-        case .smoothMotion: tracked ? "4K 60, Log, no depth" : "4K 60, Log"
+        case .smoothMotion: "4K 60, Log, one camera"
         case .readyToShare: tracked ? "4K 30, standard color, depth" : "4K 30, standard color"
         }
     }
@@ -200,11 +200,13 @@ extension Gear {
         }
     }
 
-    /// Clamps a two-camera setup to 4K 30 plus HD 60, using formats that can run side by side.
+    /// Clamps a two-camera setup to 4K 30 for the main camera and HD 60 for the second, using formats
+    /// that can run side by side. LiDAR stays on wherever the iPhone can run it with both.
     func fittingTwoCameras(_ setup: Setup, front: Bool) -> Setup {
         var s = setup
         let used = cameras(s, front: front)
         guard used.count > 1 else { return s }
+        let sharesLiDAR = !s.beside && lidarShared(in: s, front: front)
         for (index, path) in used.enumerated() {
             var camera = s[keyPath: path]
             let size = index == 0 ? (width: 3840, height: 2160) : (width: 1920, height: 1080)
@@ -213,8 +215,18 @@ extension Gear {
                 camera.height = size.height
             }
             camera.fps = min(camera.fps, index == 0 ? 30 : 60)
-            let options = formats(s, path)
+            var options = formats(s, path)
+            if sharesLiDAR, path != \.face, camera.lens == "wide" {
+                // The LiDAR camera films this picture, so it has to offer the size with depth.
+                let withDepth = (lens(front: false, "lidar")?.formats ?? []).filter { $0.depth && $0.beside }
+                if !withDepth.isEmpty { options = withDepth }
+            }
             s[keyPath: path] = options.contains(where: \.beside) ? Gear.nearest(options, camera, beside: true) : camera
+        }
+        // Some lenses, such as 4×, cannot run with the front camera and LiDAR at once.
+        if !s.beside, s.lidar, clash(s, front: front) != nil {
+            let withoutLiDAR = s.with { $0.lidar = false }
+            if clash(withoutLiDAR, front: front) == nil { return withoutLiDAR }
         }
         return s
     }
@@ -298,15 +310,23 @@ extension WitnessStore {
         }
     }
 
+    /// How Capture films by default: `.dual` records both cameras, `.take` only the one in focus.
+    /// Until the hardware is known, this assumes both can run.
+    var captureMode: CaptureMode {
+        let canRunBoth = gear.supportsMultiCam || !didDiscoverGear
+        return recordBothCameras && canRunBoth && !setup.beside && setup.what == .take ? .dual : .take
+    }
+
+    /// What the Record Both Cameras switch shows.
+    var recordsBothCameras: Bool {
+        setup.beside ? setup.face.on && gear.supportsMultiCam : captureMode == .dual
+    }
+
+    /// The cameras running now.
     var captureCameras: CaptureCameraChoice {
         if setup.beside { return setup.face.on && gear.supportsMultiCam ? .both : .back }
         if mode == .dual { return .both }
         return isFront ? .front : .back
-    }
-
-    var cameraChoices: [CaptureCameraChoice] {
-        if setup.beside { return gear.supportsMultiCam ? [.back, .both] : [.back] }
-        return gear.supportsMultiCam ? [.back, .both, .front] : [.back, .front]
     }
 
     var scanChoices: [ScanSubmode] {
@@ -331,23 +351,19 @@ extension WitnessStore {
         if s.beside {
             if mode == .dual { s.live = false; s.face.on = true }
             if !gear.supportsMultiCam { s.face.on = false }
-        } else if mode == .dual {
+        } else if mode == .dual, gear.supportsMultiCam || !didDiscoverGear {
+            // The other camera records next to the one in focus. ARKit cannot run at the same time.
             s.live = false
-            s.room.on = true
-            if !isFront, s.back.lens == s.room.lens, let other = alternateBackLens(excluding: s.back.lens) {
-                s.room.lens = other
-            }
-        } else if mode == .take || mode == .doItAll {
+            s.room.on = isFront
+            if !isFront { s.face.on = true }
+        } else {
             s.room.on = false
+            if !isFront { s.face.on = false }
         }
         return gear.isEmpty ? s : gear.fittingTwoCameras(s, front: effectiveIsFront(for: s))
     }
 
-    func effectiveIsFront(for s: Setup) -> Bool {
-        if s.beside { return false }
-        if mode == .dual, !isFront, s.back.lens == s.room.lens { return true }
-        return isFront
-    }
+    func effectiveIsFront(for s: Setup) -> Bool { !s.beside && isFront }
 
     /// True when the next take saves the camera's position as well as its picture.
     var tracksCamera: Bool {
@@ -355,14 +371,16 @@ extension WitnessStore {
         let s = effectiveSetup()
         return gear.tracks(s, front: effectiveIsFront(for: s))
     }
+}
 
-    func alternateBackLens(excluding lens: String) -> String? {
-        let available = gear.names(front: false)
-        if available.isEmpty {
-            guard !didDiscoverGear else { return nil }
-            return lens == "ultra wide" ? "wide" : "ultra wide"
-        }
-        return ["ultra wide", "wide", "telephoto"].first { $0 != lens && available.contains($0) }
-            ?? available.first { $0 != lens }
+// MARK: - Record Both Cameras (an app preference, never part of `Setup`)
+
+enum BothCamerasPreference {
+    static let defaultsKey = "witness.recordBothCameras.v1"
+
+    static func isSaved(in defaults: UserDefaults = .standard) -> Bool { defaults.object(forKey: defaultsKey) != nil }
+    /// On until someone turns it off.
+    static func saved(in defaults: UserDefaults = .standard) -> Bool {
+        isSaved(in: defaults) ? defaults.bool(forKey: defaultsKey) : true
     }
 }
