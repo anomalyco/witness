@@ -14,12 +14,13 @@ enum ControlsPage: String, Hashable, Sendable { case pro }
 enum SettingsPage: String, Hashable, Sendable { case advanced }
 
 enum OnboardingStep: Int, CaseIterable, Sendable {
-    case welcome, mode, permissions
+    case welcome, records, permissions
 
     #if DEBUG || targetEnvironment(simulator)
+    /// The step, then optional preview flags after a dash: `records-nolidar`, `welcome-tour`.
     init(launchArg: String?) {
-        switch launchArg?.lowercased() {
-        case "mode", "setup", "1": self = .mode
+        switch launchArg?.lowercased().split(separator: "-").first {
+        case "records", "1": self = .records
         case "permissions", "perms", "2": self = .permissions
         default: self = .welcome
         }
