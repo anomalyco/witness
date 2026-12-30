@@ -1,6 +1,6 @@
 # Witness
 
-A VFX and CGI camera app for iPhone Pro with LiDAR.
+A VFX and CGI camera app for iPhone.
 
 Witness records video along with lens values for every frame, depth, camera path, lighting and sound. Each recording is an open `.witness` folder.
 
@@ -19,7 +19,7 @@ Witness records video along with lens values for every frame, depth, camera path
 
 ## Requirements
 
-- iPhone Pro with LiDAR and iOS 26 or later. LiDAR, Room and Object scans need LiDAR, Face scans need a TrueDepth camera, and Dual needs multi-camera support.
+- iPhone running iOS 26 or later. Rear LiDAR depth and Room, Object and Mesh scans need a LiDAR scanner, Face scans need a TrueDepth camera, and dual-camera recording needs multi-camera support.
 - Xcode 27 or later to build.
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen), only if you change `project.yml`.
 
