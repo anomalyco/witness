@@ -16,6 +16,7 @@ struct ExplainerCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.explainerRearDepth) private var rearDepth
 
     init(_ explainer: Explainer, showsCaption: Bool = true) {
         self.explainer = explainer
@@ -43,7 +44,7 @@ struct ExplainerCard: View {
 
     private var drawing: some View {
         let shape = RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-        let scene = explainer.scene
+        let scene = explainer == .bothCameras && !rearDepth ? ExplainerScene.bothCamerasFrontDepth : explainer.scene
         // Read here, not in the closures below: SwiftUI only tracks state that `body` itself reads.
         let time = clock, displayScale = displayScale, isStill = reduceMotion
         return TimelineView(.animation(paused: !isRunning)) { timeline in
@@ -106,6 +107,18 @@ private struct LoopClock {
             played = seconds(at: now)
             startedAt = nil
         }
+    }
+}
+
+private struct ExplainerRearDepthKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether this iPhone measures distance behind it. A drawing leaves out what the phone cannot do.
+    var explainerRearDepth: Bool {
+        get { self[ExplainerRearDepthKey.self] }
+        set { self[ExplainerRearDepthKey.self] = newValue }
     }
 }
 

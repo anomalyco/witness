@@ -283,6 +283,7 @@ struct WitnessApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(store: store, router: router)
+                .environment(\.explainerRearDepth, !store.didDiscoverGear || store.gear.laser)
                 .preferredColorScheme(.dark)
                 .tint(WT.ink)
                 .onAppear {

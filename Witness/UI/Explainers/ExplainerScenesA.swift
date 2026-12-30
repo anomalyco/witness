@@ -302,48 +302,58 @@ private enum Vista {
 extension ExplainerScene {
     /// The phone from above, filming both ways. A pulse leaves each camera, and each picture turns into dots
     /// that are larger where things are nearer.
-    static let bothCameras = ExplainerScene(seconds: 9, still: .phase(0.298)) { stage, phase in
-        let top = ExplainerStage.pictureRow.lowerBound, y = ExplainerStage.labelY
-        let phone = CGPoint(x: 180, y: 51)
-        let reach = 172.0
-        let measured = reach * ExplainerEase.ramp(phase, 0.12...0.44)
-        let cleared = reach * ExplainerEase.ramp(phase, 0.64...0.96)
+    static let bothCameras = bothCameras(rearDepth: true)
+    /// For an iPhone that measures distance only in front: the back stays a picture.
+    static let bothCamerasFrontDepth = bothCameras(rearDepth: false)
 
-        for view in DepthView.all {
-            let lens = CGPoint(x: phone.x + (view.isBack ? -3.5 : 3.5), y: phone.y)
-            let frame = CGRect(x: view.isBack ? 16 : 248, y: top, width: 96, height: 74)
-            let inner = view.isBack ? frame.maxX : frame.minX
-            stage.viewCone(from: lens, to: CGPoint(x: inner, y: frame.minY + 1), CGPoint(x: inner, y: frame.maxY - 1))
+    private static func bothCameras(rearDepth: Bool) -> ExplainerScene {
+        ExplainerScene(seconds: 9, still: .phase(0.298)) { stage, phase in
+            let top = ExplainerStage.pictureRow.lowerBound, y = ExplainerStage.labelY
+            let phone = CGPoint(x: 180, y: 51)
+            let reach = 172.0
+            let measured = reach * ExplainerEase.ramp(phase, 0.12...0.44)
+            let cleared = reach * ExplainerEase.ramp(phase, 0.64...0.96)
 
-            let near = Path(ellipseIn: CGRect(center: lens, radius: cleared))
-            let far = Path(ellipseIn: CGRect(center: lens, radius: measured))
-            stage.picture(frame) { picture in
-                let offset = CGAffineTransform(translationX: -frame.minX, y: -frame.minY)
-                let nearHere = near.applying(offset), farHere = far.applying(offset)
-                view.draw(picture.clipped(to: nearHere), frame.size)
-                view.draw(picture.clipped(to: farHere, inverse: true), frame.size)
-                if measured > cleared {
-                    view.drawDepth(picture.clipped(to: farHere).clipped(to: nearHere, inverse: true))
+            for view in DepthView.all {
+                let lens = CGPoint(x: phone.x + (view.isBack ? -3.5 : 3.5), y: phone.y)
+                let frame = CGRect(x: view.isBack ? 16 : 248, y: top, width: 96, height: 74)
+                let inner = view.isBack ? frame.maxX : frame.minX
+                stage.viewCone(from: lens, to: CGPoint(x: inner, y: frame.minY + 1), CGPoint(x: inner, y: frame.maxY - 1))
+
+                let measures = rearDepth || !view.isBack
+                let sweep = measures ? measured : 0, clear = measures ? cleared : 0
+                let near = Path(ellipseIn: CGRect(center: lens, radius: clear))
+                let far = Path(ellipseIn: CGRect(center: lens, radius: sweep))
+                stage.picture(frame) { picture in
+                    let offset = CGAffineTransform(translationX: -frame.minX, y: -frame.minY)
+                    let nearHere = near.applying(offset), farHere = far.applying(offset)
+                    view.draw(picture.clipped(to: nearHere), frame.size)
+                    view.draw(picture.clipped(to: farHere, inverse: true), frame.size)
+                    if sweep > clear {
+                        view.drawDepth(picture.clipped(to: farHere).clipped(to: nearHere, inverse: true))
+                    }
+                }
+                for pulse in [sweep, clear] where pulse > 4 && pulse < reach - 4 {
+                    let cone = Path { p in
+                        p.addLines([lens, CGPoint(x: inner, y: frame.minY), CGPoint(x: inner, y: frame.maxY)])
+                        p.closeSubpath()
+                    }
+                    let ring = stage.clipped(to: Path { $0.addPath(cone); $0.addRect(frame) })
+                    ring.stroke(Path(ellipseIn: CGRect(center: lens, radius: pulse)), .line)
+                }
+
+                let reading = ExplainerEase.ramp(phase, 0.2...0.29) * (1 - ExplainerEase.ramp(phase, 0.72...0.81))
+                stage.label(view.isBack ? "Back" : "Front", at: CGPoint(x: frame.minX, y: y), Ink.line)
+                if measures {
+                    stage.faded(reading).label(view.distance, at: CGPoint(x: frame.maxX, y: y), anchor: .trailing)
                 }
             }
-            for pulse in [measured, cleared] where pulse > 4 && pulse < reach - 4 {
-                let cone = Path { p in
-                    p.addLines([lens, CGPoint(x: inner, y: frame.minY), CGPoint(x: inner, y: frame.maxY)])
-                    p.closeSubpath()
-                }
-                let ring = stage.clipped(to: Path { $0.addPath(cone); $0.addRect(frame) })
-                ring.stroke(Path(ellipseIn: CGRect(center: lens, radius: pulse)), .line)
-            }
 
-            let reading = ExplainerEase.ramp(phase, 0.2...0.29) * (1 - ExplainerEase.ramp(phase, 0.72...0.81))
-            stage.label(view.isBack ? "Back" : "Front", at: CGPoint(x: frame.minX, y: y), Ink.line)
-            stage.faded(reading).label(view.distance, at: CGPoint(x: frame.maxX, y: y), anchor: .trailing)
+            stage.phoneEdge(center: phone)
+            stage.label("iPhone", at: CGPoint(x: phone.x, y: y), anchor: .center)
+            stage.dot(CGPoint(x: phone.x - 3.5, y: phone.y), radius: 2.75, Ink.camera)
+            stage.dot(CGPoint(x: phone.x + 3.5, y: phone.y), radius: 2.75, Ink.camera)
         }
-
-        stage.phoneEdge(center: phone)
-        stage.label("iPhone", at: CGPoint(x: phone.x, y: y), anchor: .center)
-        stage.dot(CGPoint(x: phone.x - 3.5, y: phone.y), radius: 2.75, Ink.camera)
-        stage.dot(CGPoint(x: phone.x + 3.5, y: phone.y), radius: 2.75, Ink.camera)
     }
 }
 
