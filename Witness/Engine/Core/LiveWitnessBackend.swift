@@ -7989,6 +7989,7 @@ final class LiveWitnessBackend: WitnessBackend {
         progress: @Sendable (Double, String) -> Void
     ) throws -> URL {
         let fm = FileManager.default
+        var files = try ManifestEngine.eligibleFiles(in: source)
         let edits = try LocationScrubber.edits(for: source)
         // Earlier copies go first. Each export has its own folder, so a cancelled one can't delete the next.
         let shelf = outDir.appending(path: "Without Location", directoryHint: .isDirectory)
@@ -7996,9 +7997,8 @@ final class LiveWitnessBackend: WitnessBackend {
         let holder = shelf.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let copy = holder.appending(path: source.lastPathComponent, directoryHint: .isDirectory)
         do {
-            var files = try ManifestEngine.eligibleFiles(in: source)
             let manifest = source.appending(path: ManifestEngine.filename)
-            if fm.fileExists(atPath: manifest.path) {
+            if BundleFile.isRegular(manifest) {
                 files.append((relPath: ManifestEngine.filename, url: manifest, size: nil))
             }
             let total = Double(max(1, files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }))

@@ -100,10 +100,10 @@ enum AppPackExporter {
 
     /// The whole recording as it is, minus coordinates unless they were asked for.
     static func rawEntries(bundleURL: URL, folder: String, includeLocation: Bool) throws -> [ZipArchiveWriter.Entry] {
-        let edits = includeLocation ? LocationScrubber.Edits() : try LocationScrubber.edits(for: bundleURL)
         var files = try ManifestEngine.eligibleFiles(in: bundleURL).map { (path: $0.relPath, url: $0.url) }
+        let edits = includeLocation ? LocationScrubber.Edits() : try LocationScrubber.edits(for: bundleURL)
         let manifest = bundleURL.appending(path: ManifestEngine.filename)
-        if FileManager.default.fileExists(atPath: manifest.path) { files.append((ManifestEngine.filename, manifest)) }
+        if BundleFile.isRegular(manifest) { files.append((ManifestEngine.filename, manifest)) }
         return files.filter { !edits.omitting.contains($0.path) }.map { file in
             .init(path: "\(folder)/\(file.path)", source: edits.replacing[file.path].map { .data($0) } ?? .file(file.url))
         }

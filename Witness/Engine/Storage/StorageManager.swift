@@ -615,7 +615,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
                 } else {
                     manifestSnapshot = nil
                 }
-                let totalBytes = max(Int64(1), srcFiles.reduce(Int64(0)) { $0 + ($1.size ?? 0) })
+                let totalBytes = max(1, Int64(SafeNumber.sum(srcFiles.lazy.map { Int(clamping: $0.size ?? 0) })))
 
                 // Choose collision-free destination folder name.
                 let baseStem = bundleURL.deletingPathExtension().lastPathComponent
@@ -709,7 +709,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
                     let doc = ManifestEngine.Document(
                         schema: 1,
                         created_at: SafeJSON.isoString(),
-                        total_bytes: expectedHashes.reduce(0) { $0 + $1.bytes },
+                        total_bytes: Int64(SafeNumber.sum(expectedHashes.lazy.map { Int(clamping: $0.bytes) })),
                         files: expectedHashes.map { ManifestEngine.FileEntry(path: $0.rel, bytes: $0.bytes, sha256: $0.sha) }
                     )
                     try SafeJSON.writeEncodable(doc, to: staging.appending(path: ManifestEngine.filename))

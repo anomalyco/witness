@@ -375,6 +375,117 @@ struct ExporterTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["a.zip", "b.zip", "source.bin"])
     }
 
+    @Test("ZIP fails if a source file disappears before planning or before opening it")
+    func zipMissingSource() async throws {
+        let dir = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let folder = dir.appending(path: "take")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appending(path: "clip.mov")
+        let archive = dir.appending(path: "raw.zip")
+        let bytes = Data("clip".utf8)
+        try bytes.write(to: source)
+        let entries: [ZipArchiveWriter.Entry] = [
+            .init(path: "info.json", source: .data(Data("{}".utf8))),
+            .init(path: "take/clip.mov", source: .file(source)),
+        ]
+
+        for removed in [source, folder] {
+            try fm.removeItem(at: removed)
+            await #expect(throws: ZipArchiveError.unreadable("clip.mov")) {
+                _ = try await ZipArchiveWriter.write(entries, to: archive) { _ in }
+            }
+            #expect(!fm.fileExists(atPath: archive.path))
+        }
+
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try bytes.write(to: source)
+        await #expect(throws: ZipArchiveError.unreadable("clip.mov")) {
+            _ = try await ZipArchiveWriter.write(entries, to: archive) { progress in
+                // The initial progress callback runs after planning, before the first file opens.
+                if progress == 0 { try? FileManager.default.removeItem(at: source) }
+            }
+        }
+        #expect(!fm.fileExists(atPath: archive.path))
+    }
+
+    @Test("Linked location files and sensor folders require a scrubbed copy")
+    func linkedLocationFiles() throws {
+        let dir = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let bundle = try SafeJSON.createBundleFolder(in: dir)
+        let outside = dir.appending(path: "outside")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        let heading = outside.appending(path: "heading.csv")
+        try Data((WitnessCSV.attitudeHeading + "\n1,2,3,4,35.1,-120.2,12,4\n").utf8).write(to: heading)
+        let info = outside.appending(path: "info.json")
+        try Data("{}".utf8).write(to: info)
+
+        for (path, target) in [("sensors", outside), ("sensors/attitude_heading.csv", heading),
+                               ("sensors/altitude_abs.csv", heading), ("metadata/sun.json", info), ("info.json", info)] {
+            let link = bundle.appending(path: path)
+            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            #expect(!LocationScrubber.hasLocation(in: bundle))
+            try fm.createSymbolicLink(at: link, withDestinationURL: target)
+            #expect(LocationScrubber.hasLocation(in: bundle), "\(path) must keep the location switch visible")
+            try fm.removeItem(at: link)
+        }
+    }
+
+    @Test("Raw exports skip a linked manifest, even if it was regular when listed")
+    func rawZipSkipsLinkedManifest() async throws {
+        let dir = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let bundle = try SafeJSON.createBundleFolder(in: dir)
+        let info = Data("{}".utf8)
+        try info.write(to: bundle.appending(path: "info.json"))
+        let outside = dir.appending(path: "outside.txt")
+        let bytes = Data("Only the neighboring file contains these bytes.".utf8)
+        try bytes.write(to: outside)
+
+        let manifest = bundle.appending(path: ManifestEngine.filename)
+        try info.write(to: manifest)
+        let earlier = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: true)
+        try fm.removeItem(at: manifest)
+        try fm.createSymbolicLink(at: manifest, withDestinationURL: outside)
+
+        let scrubbed = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: false)
+        let original = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: true)
+        #expect(scrubbed.map(\.path) == ["copy.witness/info.json"])
+        #expect(original.map(\.path) == ["copy.witness/info.json"])
+        for entries in [scrubbed, original, earlier] {
+            let zip = try await ZipArchiveWriter.write(entries, to: dir.appending(path: "raw.zip")) { _ in }
+            let raw = try Data(contentsOf: zip)
+            #expect(raw.range(of: bytes) == nil)
+            #expect(try unzip(raw) == ["copy.witness/info.json": info])
+        }
+    }
+
+    @Test("Recovery backups are exported only when location is included")
+    func recoveryBackupLocation() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bundle = try SafeJSON.createBundleFolder(in: dir)
+        let truncated = Data(#"{"place":{"latitude":1,"longitude":1}"#.utf8)
+        for _ in 0..<2 {
+            try truncated.write(to: bundle.appending(path: "info.json"))
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(LocationScrubber.hasLocation(in: bundle))
+        }
+
+        let scrubbed = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: false)
+        #expect(scrubbed.map(\.path) == ["copy.witness/info.json"])
+        let original = try AppPackExporter.rawEntries(bundleURL: bundle, folder: "copy.witness", includeLocation: true)
+        let zip = try await ZipArchiveWriter.write(original, to: dir.appending(path: "raw.zip")) { _ in }
+        let files = try unzip(Data(contentsOf: zip))
+        #expect(files["copy.witness/info.json.corrupt.bak"] == truncated)
+        #expect(files["copy.witness/info.json.corrupt-2.bak"] == truncated)
+    }
+
     @Test("Location is removed from every exported copy, and the manifest still matches")
     func locationScrubbing() async throws {
         let dir = try makeTempDir()

@@ -16,6 +16,15 @@ enum BundleFile {
             && info.st_size >= minBytes && info.st_size <= maxBytes
     }
 
+    /// Only a confirmed non-directory parent or non-regular file is safe to skip.
+    /// A failed lookup can mean a missing file or a disconnected drive.
+    static func hasUnexpectedType(_ url: URL) -> Bool {
+        var info = stat()
+        guard url.isFileURL, Darwin.lstat(url.deletingLastPathComponent().path, &info) == 0 else { return false }
+        if info.st_mode & S_IFMT != S_IFDIR { return true }
+        return Darwin.lstat(url.path, &info) == 0 && info.st_mode & S_IFMT != S_IFREG
+    }
+
     /// Check the opened descriptor, without blocking on FIFOs or truncating before validation.
     static func openRegular(_ url: URL, flags: Int32 = O_RDONLY, maxBytes: Int? = nil) throws -> FileHandle {
         guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
