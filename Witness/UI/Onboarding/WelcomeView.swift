@@ -1,11 +1,22 @@
 import SwiftUI
 
+/// How far Welcome has got with leaving. RootView keeps it in place until this is `none` again.
+enum WelcomeExit {
+    case none
+    /// Asking for access, then closing the shutter.
+    case asking
+    /// The shutter is shut, or opening on what is underneath.
+    case opening
+}
+
 /// First launch, in three beats: what Witness is, what this iPhone records, then camera and microphone.
 /// One Metal scene runs behind all three. Text and the Continue button sit on the black it leaves free.
 struct WelcomeView: View {
     let store: WitnessStore
     var router: WitnessRouter? = nil
     var initialStep: OnboardingStep = .welcome
+    @Binding var exit: WelcomeExit
+    /// Called once, when the camera can start. The shutter opens after it.
     let onFinish: () -> Void
 
     @State private var step: OnboardingStep
@@ -13,7 +24,6 @@ struct WelcomeView: View {
     @State private var textFrames: [OnboardingStep: CGRect] = [:]
     @State private var isRequesting = false
     @State private var isLeaving = false
-    @State private var exit = Exit()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -22,21 +32,17 @@ struct WelcomeView: View {
 
     private static let space = "onboarding"
 
-    /// Survives the view, so finishing happens once even if RootView replaces it early.
-    private final class Exit {
-        var isOnScreen = true
-        var didFinish = false
-    }
-
     init(
         store: WitnessStore,
         router: WitnessRouter? = nil,
         initialStep: OnboardingStep = .welcome,
+        exit: Binding<WelcomeExit>,
         onFinish: @escaping () -> Void
     ) {
         self.store = store
         self.router = router
         self.initialStep = initialStep
+        _exit = exit
         self.onFinish = onFinish
         _step = State(initialValue: initialStep)
     }
@@ -45,8 +51,13 @@ struct WelcomeView: View {
         GeometryReader { geo in
             let isWide = geo.size.width > geo.size.height
             ZStack {
-                OnboardingSceneView(state: sceneState(in: geo, isWide: isWide), onShutterClosed: shutterClosed)
-                    .ignoresSafeArea()
+                OnboardingSceneView(
+                    state: sceneState(in: geo, isWide: isWide),
+                    isCameraLive: { isCameraLive },
+                    onShutterClosed: shutterClosed,
+                    onShutterOpened: shutterOpened
+                )
+                .ignoresSafeArea()
 
                 panel(maxHeight: isWide ? geo.size.height : geo.size.height * 0.72)
                     .frame(maxWidth: isWide ? 400 : 480)
@@ -62,16 +73,10 @@ struct WelcomeView: View {
         #endif
         .preferredColorScheme(.dark)
         .tint(WT.ink)
-        // Stays above the viewfinder while the shutter opens on it.
-        .zIndex(1)
-        .onAppear {
-            exit.isOnScreen = true
-            store.backend?.refreshPermissions()
-        }
-        .onDisappear {
-            exit.isOnScreen = false
-            if isLeaving { finish() }
-        }
+        // The viewfinder underneath takes over as soon as it is there.
+        .allowsHitTesting(exit != .opening)
+        .accessibilityHidden(exit == .opening)
+        .onAppear { store.backend?.refreshPermissions() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.backend?.refreshPermissions() }
         }
@@ -200,7 +205,6 @@ struct WelcomeView: View {
 
     private func permissionState(_ which: KeyPath<PermissionsSnapshot, PermissionState>) -> PermissionState {
         #if DEBUG || targetEnvironment(simulator)
-        if debugFlags.contains("ask") { return .undetermined }
         if debugFlags.contains("denied"), which == \.microphone { return .denied }
         #endif
         return store.permissions[keyPath: which]
@@ -274,7 +278,8 @@ struct WelcomeView: View {
     /// Asks only for what has not been answered. A refused microphone still opens the camera, and
     /// RootView shows CameraRefusedView when the camera itself is refused.
     private func requestAndLeave() {
-        guard !isRequesting, !isLeaving else { return }
+        guard exit == .none else { return }
+        exit = .asking
         let permissions = store.permissions
         guard permissions.camera == .undetermined || permissions.microphone == .undetermined else {
             leave()
@@ -285,45 +290,62 @@ struct WelcomeView: View {
             await store.backend?.requestCorePermissions()
             store.backend?.refreshPermissions()
             isRequesting = false
-            if exit.isOnScreen { leave() } else { finish() }
+            leave()
         }
     }
 
     /// Closes the shutter on the scene. It opens again on the viewfinder.
     private func leave() {
-        guard store.permissions.camera == .granted, !reduceMotion else {
-            finish()
+        guard store.permissions.camera == .granted else {
+            withAnimation(WT.motion(WT.medium, reduce: reduceMotion)) { exit = .none }
+            onFinish()
+            return
+        }
+        guard !reduceMotion else {
+            // No shutter: fades as soon as the viewfinder is in place.
+            exit = .opening
+            onFinish()
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                shutterOpened()
+            }
             return
         }
         isLeaving = true
         Task { @MainActor in
-            // The shutter reports when it is shut. Never leave anyone waiting if it cannot.
+            // The shutter reports when it is shut and when it is open. Never leave anyone waiting if it cannot.
             try? await Task.sleep(for: .seconds(1.2))
-            finish()
+            shutterClosed()
         }
     }
 
     private func shutterClosed() {
-        guard isLeaving, !exit.didFinish else { return }
+        guard isLeaving, exit == .asking else { return }
         WT.hapticRigid()
-        finish()
+        exit = .opening
+        onFinish()
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            shutterOpened()
+        }
     }
 
-    private func finish() {
-        guard !exit.didFinish else { return }
-        exit.didFinish = true
-        onFinish()
+    private func shutterOpened() {
+        guard exit == .opening else { return }
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { exit = .none }
+    }
+
+    /// The viewfinder has a picture to open on, or never will.
+    private var isCameraLive: Bool {
+        if store.sessionError != nil { return true }
+        return store.isSessionReady && (store.isSimulated || store.frameHub.latestPrimary() != nil)
     }
 
     // MARK: - Recorded layers
 
     /// `nil` until this iPhone's hardware is known.
     private var gear: Gear? {
-        guard store.didDiscoverGear else { return nil }
-        #if DEBUG || targetEnvironment(simulator)
-        if debugFlags.contains("nolidar") { return store.gear.withoutLiDARForPreview }
-        #endif
-        return store.gear
+        store.didDiscoverGear ? store.gear : nil
     }
 
     private var layers: [RecordedLayer] {
@@ -356,13 +378,20 @@ struct WelcomeView: View {
     // MARK: - Simulator hooks
 
     #if DEBUG || targetEnvironment(simulator)
-    /// `-tab <step>-<flag>-<flag>`: nolidar, unknown, ask, denied, look, compact, wide, large, tour.
+    /// `-tab <step>-<flag>-<flag>`: unknown, alone, denied, look, compact, large, tour.
     private var debugFlags: [String] {
         (store.launch.tab ?? "").split(separator: "-").dropFirst().map(String.init)
     }
 
     /// Taps through on its own, because the screenshot tool cannot tap.
     private func runTour() async {
+        if debugFlags.contains("alone") {
+            // As on a phone that has started before and lost its camera permission.
+            try? await Task.sleep(for: .seconds(1))
+            store.permissions.camera = .undetermined
+            store.permissions.microphone = .undetermined
+            router?.showOnboarding = false
+        }
         guard debugFlags.contains("tour") else { return }
         if step == .welcome {
             try? await Task.sleep(for: .seconds(7))
@@ -379,7 +408,7 @@ struct WelcomeView: View {
 }
 
 #if DEBUG || targetEnvironment(simulator)
-/// The smallest phone, a phone on its side and very large text, for screenshots.
+/// The smallest phone and very large text, for screenshots.
 private struct PreviewSize: ViewModifier {
     let flags: [String]
 
@@ -390,12 +419,6 @@ private struct PreviewSize: ViewModifier {
                 .clipped()
                 .overlay { Rectangle().strokeBorder(WT.hairline) }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if flags.contains("wide") {
-            content
-                .frame(width: 874, height: 402)
-                .rotationEffect(.degrees(90))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
         } else if flags.contains("large") {
             content.dynamicTypeSize(.accessibility3)
         } else {

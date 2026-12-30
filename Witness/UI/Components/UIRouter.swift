@@ -17,7 +17,7 @@ enum OnboardingStep: Int, CaseIterable, Sendable {
     case welcome, records, permissions
 
     #if DEBUG || targetEnvironment(simulator)
-    /// The step, then optional preview flags after a dash: `records-nolidar`, `welcome-tour`.
+    /// The step, then optional preview flags after a dash: `records-unknown`, `welcome-tour`.
     init(launchArg: String?) {
         switch launchArg?.lowercased().split(separator: "-").first {
         case "records", "1": self = .records

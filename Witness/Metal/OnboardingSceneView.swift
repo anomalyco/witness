@@ -37,7 +37,10 @@ struct OnboardingSceneState: Equatable {
 /// The onboarding set, drawn in Metal. Drag to look around; it follows the phone's tilt too.
 struct OnboardingSceneView: View {
     let state: OnboardingSceneState
+    /// Whether there is a picture behind the shutter to open on. Asked while it is shut.
+    var isCameraLive: () -> Bool = { true }
     var onShutterClosed: () -> Void = {}
+    var onShutterOpened: () -> Void = {}
 
     private static let hasMetal = MTLCreateSystemDefaultDevice() != nil
 
@@ -50,14 +53,22 @@ struct OnboardingSceneView: View {
             if isUnavailable {
                 OnboardingStillDrawing(state: state)
                     .onChange(of: state.isReleasingShutter) { _, releasing in
-                        if releasing { onShutterClosed() }
+                        guard releasing else { return }
+                        onShutterClosed()
+                        Task { @MainActor in
+                            // Once the viewfinder is in place.
+                            try? await Task.sleep(for: .milliseconds(50))
+                            onShutterOpened()
+                        }
                     }
             } else {
                 OnboardingMetalView(
                     state: state,
                     reduceMotion: reduceMotion,
                     isBackgrounded: scenePhase == .background,
+                    isCameraLive: isCameraLive,
                     onShutterClosed: onShutterClosed,
+                    onShutterOpened: onShutterOpened,
                     onUnavailable: { isUnavailable = true }
                 )
             }
@@ -72,7 +83,9 @@ private struct OnboardingMetalView: UIViewRepresentable {
     let state: OnboardingSceneState
     let reduceMotion: Bool
     let isBackgrounded: Bool
+    let isCameraLive: () -> Bool
     let onShutterClosed: () -> Void
+    let onShutterOpened: () -> Void
     let onUnavailable: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -103,7 +116,9 @@ private struct OnboardingMetalView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: OnboardingMTKView, context: Context) {
+        context.coordinator.isCameraLive = isCameraLive
         context.coordinator.onShutterClosed = onShutterClosed
+        context.coordinator.onShutterOpened = onShutterOpened
         context.coordinator.update(state: state, reduceMotion: reduceMotion, isBackgrounded: isBackgrounded)
     }
 
@@ -116,7 +131,9 @@ private struct OnboardingMetalView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
+        var isCameraLive: () -> Bool = { true }
         var onShutterClosed: () -> Void = {}
+        var onShutterOpened: () -> Void = {}
 
         private weak var view: OnboardingMTKView?
         private var renderer: OnboardingRenderer?
@@ -126,6 +143,7 @@ private struct OnboardingMetalView: UIViewRepresentable {
         private var isBackgrounded = false
         private var lastTime: CFTimeInterval?
         private var didReportClosed = false
+        private var didReportOpened = false
 
         func start(view: OnboardingMTKView, onUnavailable: @escaping () -> Void) {
             self.view = view
@@ -198,17 +216,22 @@ private struct OnboardingMetalView: UIViewRepresentable {
             lastTime = now
 
             director.tilt = reduceMotion ? .zero : tilt.read(dt: dt)
+            director.isCameraLive = director.isShut && isCameraLive()
             director.step(dt: dt, size: view.bounds.size, path: renderer.room.cameraPath)
-            if director.isOpening, view.clearColor.alpha > 0 {
+            if director.hasShut, view.clearColor.alpha > 0 {
                 view.isOpaque = false
                 view.layer.isOpaque = false
                 view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
             }
             renderer.render(director, in: view)
 
-            if director.isOpening, !didReportClosed {
+            if director.hasShut, !didReportClosed {
                 didReportClosed = true
                 onShutterClosed()
+            }
+            if director.isFinished, !didReportOpened {
+                didReportOpened = true
+                onShutterOpened()
             }
             if director.isFinished || (reduceMotion && director.isSettled) { syncPlayback() }
         }
@@ -316,7 +339,7 @@ struct OnboardingDirector {
         case fromPhone, down, across
     }
 
-    private enum Shutter { case idle, closing, opening, done }
+    private enum Shutter { case idle, closing, shut, opening, done }
 
     // Readings
     private(set) var base = Self.picture
@@ -357,6 +380,8 @@ struct OnboardingDirector {
     private var shutterAge: Float = 0
     private var heldOpening: Float = 0
     private(set) var iris = OnboardingIris()
+    /// Set while the shutter is shut, once the camera behind it has a picture.
+    var isCameraLive = false
 
     private var state = OnboardingSceneState()
     private var pending: OnboardingSceneState?
@@ -366,7 +391,9 @@ struct OnboardingDirector {
     private var heroCue = 0
     private var redraws = 1
 
-    var isOpening: Bool { shutter == .opening || shutter == .done }
+    var isShut: Bool { shutter == .shut }
+    /// From the moment the shutter is shut, the scene is over and only the blades are drawn.
+    var hasShut: Bool { shutter == .shut || shutter == .opening || shutter == .done }
     var isFinished: Bool { shutter == .done }
     var isSettled: Bool { redraws <= 0 && exposure.isResting && pending == nil && shutter == .idle }
 
@@ -472,7 +499,7 @@ struct OnboardingDirector {
             pathTo = phoneAt.value
             pathShown.snap(1)
             phoneSpeed = 1.5
-            phoneAt.target = 0.80
+            phoneAt.target = Self.recordingRest
             if !state.hasLiDAR {
                 pointShare = 0.16
                 sweep(.fromPhone, to: Self.sparse, 1.8)
@@ -512,6 +539,9 @@ struct OnboardingDirector {
     // MARK: Time
 
     private static let filmingSpot: Float = 0.555
+    /// Where the phone stops once its path is drawn. We see it from the side there, so its two views
+    /// and its sound stand clear of each other, even on a small screen.
+    private static let recordingRest: Float = 0.89
     private static let heroCues: [(at: Float, sweep: Sweep, reading: Reading, duration: Float)] = [
         (1.0, .fromPhone, depth, 1.9),
         (2.7, .down, points, 1.7),
@@ -531,7 +561,7 @@ struct OnboardingDirector {
             if state.step == .welcome { stepHero(dt) }
             if state.step == .records, state.layers.contains(.motion), beatAge > 6 {
                 phoneSpeed = 0.8
-                phoneAt.target = 0.52 + 0.34 * cos((beatAge - 6) * 0.42)
+                phoneAt.target = Self.recordingRest + 0.05 * sin((beatAge - 6) * 0.42)
             }
             for i in fronts.indices { fronts[i].age += dt }
             while let last = fronts.lastIndex(where: { $0.age >= $0.duration }) {
@@ -637,9 +667,9 @@ struct OnboardingDirector {
             phoneShown.snap(1)
         case .records:
             base = state.hasLiDAR && state.layers.contains(.depth) ? Self.depth : Self.bare
-            phoneAt.snap(0.84)
+            phoneAt.snap(Self.recordingRest)
             phoneShown.snap(1)
-            pathTo = 0.97
+            pathTo = Self.recordingRest
             if state.layers.contains(.cameras) { filming.snap(1); frontView.snap(1) }
             if state.layers.contains(.frontDepth) { frontDepth.snap(1) }
             if state.layers.contains(.motion) {
@@ -727,8 +757,8 @@ struct OnboardingDirector {
             )
         case 1:
             return OnboardingPose(
-                target: SIMD3(0.02, 0.98, 0.10), azimuth: 0.70, elevation: 0.40, distance: 6.6,
-                focal: min(h / 2 / 0.30, w / 2 / 0.29), centre: centre
+                target: SIMD3(0.14, 0.98, 0.0), azimuth: 0.70, elevation: 0.40, distance: 6.6,
+                focal: min(h / 2 / 0.235, w / 2 / 0.30), centre: centre
             )
         default:
             let eye = path.position(Self.filmingSpot)
@@ -781,13 +811,17 @@ struct OnboardingDirector {
             next.ring = ring * (1 + 0.12 * shut)
             next.sound *= 1 - shut
             if shutterAge > 0.42 {
-                shutter = .opening
-                // Shut for a moment longer, while the viewfinder comes up behind.
-                shutterAge = -0.08
+                shutter = .shut
+                shutterAge = 0
             }
-        case .opening, .done:
+        case .shut, .opening, .done:
             shutterAge += dt
-            let t = min(max(shutterAge / 0.62, 0), 1)
+            // Waits for the camera, but not for long: the viewfinder can say what is wrong itself.
+            if shutter == .shut, (isCameraLive && shutterAge > 0.12) || shutterAge > 1.5 {
+                shutter = .opening
+                shutterAge = 0
+            }
+            let t = shutter == .shut ? 0 : min(shutterAge / 0.62, 1)
             let open = t * t * (3 - 2 * t) * 0.35 + (1 - pow(1 - t, 3)) * 0.65
             next.centre = SIMD2(Float(size.width) / 2, Float(size.height) * 0.45)
             next.opening = screen * 0.62 * open
@@ -1027,7 +1061,7 @@ private final class OnboardingRenderer: @unchecked Sendable {
         encoder.setVertexBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 1)
 
-        if !scene.isOpening {
+        if !scene.hasShut {
             // Behind the lens only the opening shows the set, so only the opening is shaded.
             if scene.iris.isVisible, let hole = openingRect(scene.iris, scale: scale, drawable: view.drawableSize) {
                 encoder.setScissorRect(hole)
@@ -1037,7 +1071,7 @@ private final class OnboardingRenderer: @unchecked Sendable {
                 x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(view.drawableSize.height)
             ))
         }
-        if scene.iris.isVisible || scene.isOpening {
+        if scene.iris.isVisible || scene.hasShut {
             let iris = scene.iris
             var uniforms = IrisUniforms(
                 place: SIMD4(iris.centre.x * scale, iris.centre.y * scale, iris.opening * scale, iris.ring * scale),

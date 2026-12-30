@@ -138,17 +138,3 @@ private struct LayerKey: Shape {
         return p.applying(CGAffineTransform(scaleX: rect.width / r.width, y: rect.height / r.height))
     }
 }
-
-#if DEBUG || targetEnvironment(simulator)
-extension Gear {
-    /// This phone as if it had no LiDAR, to check the wording and the scene in the simulator.
-    var withoutLiDARForPreview: Gear {
-        Gear(
-            lenses: lenses.filter { $0.name != "lidar" }, live: live, together: together, proRes: proRes,
-            deviceModel: deviceModel, osVersion: osVersion, supportsMultiCam: supportsMultiCam,
-            supportsStereoAudio: supportsStereoAudio, supportsFaceTracking: supportsFaceTracking,
-            isSimulated: isSimulated
-        )
-    }
-}
-#endif

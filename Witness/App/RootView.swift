@@ -12,6 +12,7 @@ struct RootView: View {
     @State private var isCameraPausedForModal = false
     @State private var showStopAudioCloseConfirm = false
     @State private var setupBeforeOnboarding: AppSetupMode?
+    @State private var welcomeExit = WelcomeExit.none
     @Namespace private var libraryZoom
 
     private var shouldPresentPortraitControls: Bool {
@@ -87,26 +88,35 @@ struct RootView: View {
         ZStack {
             WT.canvas.ignoresSafeArea()
 
-            if router.showOnboarding {
-                WelcomeView(store: store, router: router, initialStep: router.onboardingStep) {
-                    finishOnboarding()
-                }
-                .transition(.opacity)
-            } else if store.permissions.camera == .denied {
-                CameraRefusedView {
-                    router.openLibrary()
-                }
-                .transition(.opacity)
-            } else if store.permissions.camera == .undetermined {
-                WelcomeView(store: store, router: router, initialStep: .permissions) {
-                    hasStartedV2 = true
-                    UserDefaults.standard.set(true, forKey: "started")
-                    store.backend?.refreshPermissions()
-                }
-                .transition(.opacity)
-            } else {
-                MainViewfinderView(store: store, router: router)
+            // Welcome's shutter opens on a viewfinder that is already running, so both are here for a moment.
+            let showsWelcome = router.showOnboarding || store.permissions.camera == .undetermined || welcomeExit != .none
+            if !showsWelcome || welcomeExit == .opening {
+                if store.permissions.camera == .denied {
+                    CameraRefusedView {
+                        router.openLibrary()
+                    }
                     .transition(.opacity)
+                } else {
+                    MainViewfinderView(store: store, router: router)
+                        .transition(welcomeExit == .opening ? .identity : .opacity)
+                }
+            }
+            if showsWelcome {
+                WelcomeView(
+                    store: store,
+                    router: router,
+                    initialStep: router.showOnboarding ? router.onboardingStep : .permissions,
+                    exit: $welcomeExit
+                ) {
+                    if router.showOnboarding {
+                        finishOnboarding()
+                    } else {
+                        hasStartedV2 = true
+                        UserDefaults.standard.set(true, forKey: "started")
+                        store.backend?.refreshPermissions()
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .overlay { debugGalleryOverlay }
