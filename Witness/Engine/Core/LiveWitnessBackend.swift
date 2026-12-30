@@ -5257,7 +5257,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
     /// Drop counts already stored in a take. An implausible number counts as missing, so adding to them cannot trap.
     static func storedDrops(in info: [String: Any]) -> (byStream: [String: Int]?, legacyTotal: Int) {
-        let byStream = (info["drops_by_stream"] as? [String: Int])?.filter { SafeNumber.countRange.contains($0.value) }
+        let raw = info["drops_by_stream"] as? [String: Int]
+        let plausible = raw?.filter { SafeNumber.countRange.contains($0.value) }
+        // Like the Library reader: a map with no plausible count says nothing, so the stored total is used instead.
+        let byStream = (plausible?.isEmpty == false || raw?.isEmpty == true) ? plausible : nil
         let legacy = SafeNumber.int((info["dropped"] as? NSNumber)?.intValue ?? 0, in: SafeNumber.countRange) ?? 0
         return (byStream, legacy)
     }

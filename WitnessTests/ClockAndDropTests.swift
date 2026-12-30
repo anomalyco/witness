@@ -447,6 +447,12 @@ struct ClockAndDropTests {
         #expect(legacy.legacyTotal == 0)
         #expect(LiveWitnessBackend.storedDrops(in: ["dropped": -4]).legacyTotal == 0)
 
+        let allImplausible = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["a": huge]])
+        #expect(allImplausible.byStream == nil)
+        #expect(allImplausible.legacyTotal == 7)
+        let emptyMap = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": [String: Int]()])
+        #expect(emptyMap.byStream == [:])
+
         let normal = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["back": 2, "room_depth": 5]])
         #expect(normal.byStream == ["back": 2, "room_depth": 5])
         #expect(normal.legacyTotal == 7)
