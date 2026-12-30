@@ -10,6 +10,9 @@ struct PrevizOverlay: View {
     /// Off while recording, when nobody is placing markers.
     let showsReticle: Bool
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @AppStorage(WitnessRouter.proStripKey) private var isProStripOn = false
+
     var body: some View {
         ZStack {
             if let floorY = survey.floorY, let camera = survey.roomToPicture {
@@ -19,8 +22,13 @@ struct PrevizOverlay: View {
             SurveyMarkersView(survey: survey, imperial: survey.useImperial)
                 .accessibilityHidden(true)
             if showsReticle {
-                SurveyReticle(survey: survey, imperial: survey.useImperial)
-                    .transition(.opacity)
+                // The Pro strip can reach up to the crosshair: always in landscape, and in portrait once a dial is open.
+                SurveyReticle(
+                    survey: survey,
+                    imperial: survey.useImperial,
+                    isDistanceAbove: verticalSizeClass == .compact || isProStripOn
+                )
+                .transition(.opacity)
             }
         }
         .allowsHitTesting(false)

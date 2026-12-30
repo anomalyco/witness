@@ -9,6 +9,7 @@ struct MainViewfinderView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var liveFrameAspect: CGFloat?
     @State private var hasPrimaryLiveFrame: Bool = false
@@ -23,6 +24,8 @@ struct MainViewfinderView: View {
     @State private var lastAutoShotCount: Int = -1
     /// The Pro strip grows when a control opens, and the scope and the scrim make room for it.
     @State private var proStripHeight: CGFloat = WT.hitMin
+    /// True for a few seconds after Previz turns on. Only news to someone who set up both cameras.
+    @State private var showsPrevizNote = false
     @Namespace private var glass
 
     private enum PiPCorner: CaseIterable {
@@ -276,6 +279,12 @@ struct MainViewfinderView: View {
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.postTakeBanner)
         }
         .task(id: autoShot) { await shootWhenAligned(autoShot) }
+        .onChange(of: store.previzActive) { _, isOn in
+            withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
+                showsPrevizNote = isOn && store.recordsBothCameras
+            }
+        }
+        .task(id: showsPrevizNote) { await retirePrevizNote() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("vf.root")
     }
@@ -773,15 +782,27 @@ struct MainViewfinderView: View {
 
     // MARK: - Bottom Stack
 
-    /// The plain sentence for the current mode, when nothing is running.
-    /// Only news to someone who set up both cameras. Landscape is short, so there it sits beside the switch.
+    private static let previzNote = "Previz films the back camera only"
+
+    /// Landscape is short, so there the note sits beside the switch, which already says Previz.
+    /// Larger text would wrap there and lift the buttons, so it takes the line above them instead.
     private var previzLine: String? {
-        isPrevizOn && store.recordsBothCameras ? "Previz films the back camera only" : nil
+        guard showsPrevizNote, isPrevizOn, router.isLandscape, dynamicTypeSize <= .large else { return nil }
+        return "Back camera only"
     }
 
+    private func retirePrevizNote() async {
+        guard showsPrevizNote else { return }
+        AccessibilityNotification.Announcement(Self.previzNote).post()
+        // Leaving the screen ends the wait early, so coming back never shows or speaks it again.
+        try? await Task.sleep(for: .seconds(4))
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { showsPrevizNote = false }
+    }
+
+    /// The plain sentence for the current mode, when nothing is running.
     private var quietLine: String? {
         guard isIdleChrome else { return nil }
-        if isPrevizOn { return router.isLandscape ? nil : previzLine }
+        if isPrevizOn { return showsPrevizNote && previzLine == nil ? Self.previzNote : nil }
         if store.mode == .scan { return store.scanSubmode.viewfinderLine }
         guard store.mode == .hdri else { return nil }
         let progress = store.hdriProgress

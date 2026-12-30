@@ -1641,6 +1641,9 @@ struct SurveyMarkersView: View {
     /// A dashed line from the last point to the crosshair, for measuring the next one.
     var previewsNextPoint = false
 
+    /// This redraw's pins. The storage is kept between redraws, so filling it allocates nothing.
+    private static var pins: [SurveyPin] = []
+
     /// Maps ARKit's normalized imageResolution-space screenPoint into the full-bleed aspect-fill rect.
     private static func aspectFillRect(for rawAspect: CGFloat, in size: CGSize) -> CGRect {
         let baseAspect = (rawAspect.isFinite && rawAspect > 0.1) ? rawAspect : (4.0 / 3.0)
@@ -1673,6 +1676,20 @@ struct SurveyMarkersView: View {
             let labelBounds = viewport.insetBy(dx: 10, dy: 10)
             let pinBounds = viewport.insetBy(dx: -24, dy: -24)
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+            // Pins are drawn last but measured first, so distance labels know where the names are.
+            defer { Self.pins.removeAll(keepingCapacity: true) }
+            for (index, pt) in points.enumerated() {
+                guard let sp = pt.screenPoint,
+                      sp.x.isFinite, sp.y.isFinite,
+                      sp.x >= -0.05, sp.x <= 1.05,
+                      sp.y >= -0.05, sp.y <= 1.05 else {
+                    continue
+                }
+                let p = project(sp)
+                guard pinBounds.contains(p) else { continue }
+                Self.pins.append(measurePin(ctx, point: pt, index: index, at: p, clampIn: labelBounds))
+            }
 
             // Rubber-band preview from last point to active reticle
             if previewsNextPoint,
@@ -1726,68 +1743,112 @@ struct SurveyMarkersView: View {
                     if screenLen > 30, labelBounds.contains(mid) {
                         let distM = Double(simd_distance(a.position, b.position))
                         let text = Formatters.distance(distM, imperial: imperial)
-                        OverlayDraw.drawBadge(
-                            &ctx,
-                            text: text,
-                            font: WT.label(10.5, weight: .semibold),
-                            color: WT.ink,
-                            at: mid,
-                            anchor: .center,
-                            background: Color.black.opacity(0.70),
-                            border: WT.hairlineStrong,
-                            padX: 6,
-                            padY: 2.5,
-                            cornerRadius: 99,
-                            clampIn: labelBounds
-                        )
+                        drawDistance(&ctx, text: text, from: pa, to: pb, clampIn: labelBounds)
                     }
                 }
             }
 
             // Projected named 3D survey pins
-            for (index, pt) in points.enumerated() {
-                guard let sp = pt.screenPoint,
-                      sp.x.isFinite, sp.y.isFinite,
-                      sp.x >= -0.05, sp.x <= 1.05,
-                      sp.y >= -0.05, sp.y <= 1.05 else {
-                    continue
-                }
-                let p = project(sp)
-                guard pinBounds.contains(p) else { continue }
-                drawSurveyPin(&ctx, point: pt, index: index, at: p, clampIn: labelBounds)
+            for pin in Self.pins {
+                drawSurveyPin(&ctx, pin)
             }
         }
     }
 
-    private func drawSurveyPin(
+    // MARK: Distance Labels
+
+    private func drawDistance(
         _ ctx: inout GraphicsContext,
+        text: String,
+        from a: CGPoint,
+        to b: CGPoint,
+        clampIn bounds: CGRect
+    ) {
+        let resolved = ctx.resolve(Text(text).font(WT.label(10.5, weight: .semibold)).foregroundStyle(WT.ink))
+        let textSize = resolved.measure(in: CGSize(width: 280, height: 40))
+        let size = CGSize(width: textSize.width + 12, height: textSize.height + 5)
+        guard let spot = Self.clearSpot(for: size, from: a, to: b, in: bounds) else { return }
+        let box = CGRect(x: spot.x - size.width * 0.5, y: spot.y - size.height * 0.5, width: size.width, height: size.height)
+        let capsule = Path(roundedRect: box, cornerRadius: size.height * 0.5, style: .continuous)
+        ctx.fill(capsule, with: .color(Color.black.opacity(0.70)))
+        ctx.stroke(capsule, with: .color(WT.hairlineStrong), lineWidth: 0.5)
+        ctx.draw(resolved, at: spot, anchor: .center)
+    }
+
+    /// The middle of the line, or the nearest spot along it where the label clears every pin's name.
+    /// nil when there is none.
+    private static func clearSpot(for size: CGSize, from a: CGPoint, to b: CGPoint, in bounds: CGRect) -> CGPoint? {
+        let halfW = size.width * 0.5, halfH = size.height * 0.5
+        // Everywhere the label's own centre can be without leaving the picture.
+        let room = bounds.width >= size.width && bounds.height >= size.height
+            ? bounds.insetBy(dx: halfW, dy: halfH)
+            : bounds
+        let middle = CGPoint(
+            x: min(max((a.x + b.x) * 0.5, room.minX), room.maxX),
+            y: min(max((a.y + b.y) * 0.5, room.minY), room.maxY)
+        )
+        func nameArea(_ pin: SurveyPin) -> CGRect { pin.box.insetBy(dx: -halfW - 1, dy: -halfH - 1) }
+        guard pins.contains(where: { nameArea($0).contains(middle) }) else { return middle }
+
+        guard let inside = span(from: a, to: b, in: room) else { return nil }
+        let low = max(0, inside.low), high = min(1, inside.high)
+        guard low <= high else { return nil }
+        let start = min(max(0.5, low), high)
+
+        func slide(forward: Bool) -> CGFloat? {
+            var t = start
+            func leave(_ area: CGRect) -> Bool {
+                guard let blocked = span(from: a, to: b, in: area), t > blocked.low, t < blocked.high else { return false }
+                t = forward ? blocked.high : blocked.low
+                return true
+            }
+            var moved = true
+            while moved {
+                moved = false
+                for pin in pins {
+                    // A dot may touch the label's rim, but never its digits.
+                    let dotArea = CGRect(origin: pin.center, size: .zero).insetBy(dx: -halfW, dy: -9.5)
+                    if leave(nameArea(pin)) || leave(dotArea) { moved = true }
+                }
+                guard t >= low, t <= high else { return nil }
+            }
+            return t
+        }
+
+        let ahead = slide(forward: true), behind = slide(forward: false)
+        let isAheadNearer = abs((ahead ?? .infinity) - 0.5) <= abs((behind ?? .infinity) - 0.5)
+        guard let t = isAheadNearer ? ahead : behind else { return nil }
+        return CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+    }
+
+    /// The stretch of the endless line through a and b that is inside `area`, where a is 0 and b is 1.
+    private static func span(from a: CGPoint, to b: CGPoint, in area: CGRect) -> (low: CGFloat, high: CGFloat)? {
+        var low = -CGFloat.infinity, high = CGFloat.infinity
+        func clip(_ start: CGFloat, _ length: CGFloat, _ near: CGFloat, _ far: CGFloat) {
+            guard abs(length) > 0.001 else {
+                if start <= near || start >= far { high = -.infinity }
+                return
+            }
+            let first = (near - start) / length, second = (far - start) / length
+            low = max(low, min(first, second))
+            high = min(high, max(first, second))
+        }
+        clip(a.x, b.x - a.x, area.minX, area.maxX)
+        clip(a.y, b.y - a.y, area.minY, area.maxY)
+        return low < high ? (low, high) : nil
+    }
+
+    // MARK: Pins
+
+    private static let dotRadius: CGFloat = 5.5
+
+    private func measurePin(
+        _ ctx: GraphicsContext,
         point: SurveyPoint,
         index: Int,
         at p: CGPoint,
         clampIn bounds: CGRect
-    ) {
-        let pinColor: Color
-        switch point.kind {
-        case .origin: pinColor = WT.warn
-        case .floor: pinColor = WT.ok
-        case .point, .aCam, .actor, .prop: pinColor = WT.ink
-        }
-
-        // Crisp dot with dark halo & low-confidence caution ring
-        let outerR: CGFloat = 5.5
-        let outerRect = CGRect(x: p.x - outerR, y: p.y - outerR, width: outerR * 2, height: outerR * 2)
-        ctx.fill(Path(ellipseIn: outerRect.insetBy(dx: -1.5, dy: -1.5)), with: .color(Color.black.opacity(0.55)))
-        ctx.fill(Path(ellipseIn: outerRect), with: .color(pinColor))
-        if point.confidence == 0 {
-            ctx.stroke(Path(ellipseIn: outerRect.insetBy(dx: -2.0, dy: -2.0)), with: .color(WT.caution), lineWidth: 1.2)
-        } else {
-            let coreR: CGFloat = 1.8
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2)),
-                with: .color(WT.base)
-            )
-        }
-
+    ) -> SurveyPin {
         // Label + kind micro-tag
         let trimmed = point.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmed.isEmpty ? "P\(index + 1)" : trimmed
@@ -1807,9 +1868,10 @@ struct SurveyMarkersView: View {
         let boxW = titleSize.width + gap + tagSize.width + padX * 2
         let boxH = max(titleSize.height, tagSize.height) + padY * 2
 
-        let placeBelow = p.y - outerR - 6 - boxH < bounds.minY
+        let dotR = Self.dotRadius
+        let placeBelow = p.y - dotR - 6 - boxH < bounds.minY
         var boxX = p.x - boxW * 0.5
-        var boxY = placeBelow ? (p.y + outerR + 6) : (p.y - outerR - 6 - boxH)
+        var boxY = placeBelow ? (p.y + dotR + 6) : (p.y - dotR - 6 - boxH)
         if bounds.width >= boxW {
             boxX = min(max(boxX, bounds.minX), bounds.maxX - boxW)
         }
@@ -1817,30 +1879,71 @@ struct SurveyMarkersView: View {
             boxY = min(max(boxY, bounds.minY), bounds.maxY - boxH)
         }
 
-        let boxRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
-        let capsule = Path(roundedRect: boxRect, cornerRadius: boxH * 0.5, style: .continuous)
+        return SurveyPin(
+            kind: point.kind,
+            isUnsure: point.confidence == 0,
+            center: p,
+            title: resolvedTitle,
+            tag: resolvedTag,
+            titleX: padX,
+            tagX: padX + titleSize.width + gap,
+            box: CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
+        )
+    }
+
+    private func drawSurveyPin(_ ctx: inout GraphicsContext, _ pin: SurveyPin) {
+        let p = pin.center
+        let pinColor: Color
+        switch pin.kind {
+        case .origin: pinColor = WT.warn
+        case .floor: pinColor = WT.ok
+        case .point, .aCam, .actor, .prop: pinColor = WT.ink
+        }
+
+        // Crisp dot with dark halo & low-confidence caution ring
+        let outerR = Self.dotRadius
+        let outerRect = CGRect(x: p.x - outerR, y: p.y - outerR, width: outerR * 2, height: outerR * 2)
+        ctx.fill(Path(ellipseIn: outerRect.insetBy(dx: -1.5, dy: -1.5)), with: .color(Color.black.opacity(0.55)))
+        ctx.fill(Path(ellipseIn: outerRect), with: .color(pinColor))
+        if pin.isUnsure {
+            ctx.stroke(Path(ellipseIn: outerRect.insetBy(dx: -2.0, dy: -2.0)), with: .color(WT.caution), lineWidth: 1.2)
+        } else {
+            let coreR: CGFloat = 1.8
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2)),
+                with: .color(WT.base)
+            )
+        }
+
+        let capsule = Path(roundedRect: pin.box, cornerRadius: pin.box.height * 0.5, style: .continuous)
         ctx.fill(capsule, with: .color(Color.black.opacity(0.72)))
         ctx.stroke(capsule, with: .color(WT.hairlineStrong), lineWidth: 0.5)
 
-        ctx.draw(
-            resolvedTitle,
-            at: CGPoint(x: boxRect.minX + padX, y: boxRect.midY),
-            anchor: .leading
-        )
-        if let resolvedTag {
-            ctx.draw(
-                resolvedTag,
-                at: CGPoint(x: boxRect.minX + padX + titleSize.width + gap, y: boxRect.midY + 0.5),
-                anchor: .leading
-            )
+        ctx.draw(pin.title, at: CGPoint(x: pin.box.minX + pin.titleX, y: pin.box.midY), anchor: .leading)
+        if let tag = pin.tag {
+            ctx.draw(tag, at: CGPoint(x: pin.box.minX + pin.tagX, y: pin.box.midY + 0.5), anchor: .leading)
         }
     }
+}
+
+/// A pin on the picture with its name measured, ready to draw.
+private struct SurveyPin {
+    let kind: SurveyPoint.Kind
+    let isUnsure: Bool
+    let center: CGPoint
+    let title: GraphicsContext.ResolvedText
+    let tag: GraphicsContext.ResolvedText?
+    let titleX: CGFloat
+    let tagX: CGFloat
+    let box: CGRect
 }
 
 /// Crosshair with the live distance to whatever is under it.
 struct SurveyReticle: View {
     let survey: SurveySnapshot
     let imperial: Bool
+    /// For when something covers the picture just below the crosshair.
+    var isDistanceAbove = false
 
     var body: some View {
         let valid = survey.reticleHitValid
@@ -1883,7 +1986,7 @@ struct SurveyReticle: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(Color.black.opacity(0.60), in: Capsule())
-                .offset(y: 30)
+                .offset(y: isDistanceAbove ? -30 : 30)
                 .accessibilityLabel("Reticle distance")
                 .accessibilityValue(distanceText)
                 .accessibilityIdentifier("survey.reticle_distance")
