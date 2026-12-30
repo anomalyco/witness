@@ -228,6 +228,8 @@ final class WitnessRouter {
     #if DEBUG || targetEnvironment(simulator)
     /// `-screen gallery -tab <name>[:<arg>]` shows one new view on its own for simulator screenshots.
     var debugGallery: String?
+    /// `-prodial <control>[:help]` opens the Pro strip on that dial.
+    var debugDial: String?
     #endif
     var librarySection: LibrarySection = .projects
     var libraryFilter: LibraryFilter = .all

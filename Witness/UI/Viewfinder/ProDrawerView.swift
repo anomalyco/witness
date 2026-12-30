@@ -76,13 +76,15 @@ private struct ControlsPageView: View {
 
     private var light: Setup.Light { store.setup.light }
     private var isCapture: Bool { store.viewfinderMode == .capture }
+    /// Previz films its own way. A row it overrides shows what it does, and the saved choice waits until it ends.
+    private var isPreviz: Bool { store.filmsPreviz }
 
     var body: some View {
         let lead = LeadFormat(store: store)
 
         Form {
             if isCapture {
-                if let clash = store.currentClash {
+                if !isPreviz, let clash = store.currentClash {
                     ClashSection(store: store, clash: clash)
                 } else if store.hasActiveDepthStepDown, let line = store.lastDepthStepDown.toast {
                     Section { WarningLabel(line: line) }
@@ -249,19 +251,29 @@ private struct ControlsPageView: View {
         if store.gear.supportsMultiCam || lead.canTrack {
             Section("Cameras") {
                 if store.gear.supportsMultiCam {
-                    ExplainedRow(title: "Record Both Cameras", explainer: .bothCameras) {
+                    ExplainedRow(
+                        title: "Record Both Cameras",
+                        detail: isPreviz ? "Previz films the back camera only" : nil,
+                        explainer: .bothCameras
+                    ) {
                         Toggle("Record Both Cameras", isOn: Binding(
-                            get: { store.recordsBothCameras },
+                            get: { store.recordsBothCameras && !isPreviz },
                             set: { store.backend?.setRecordBothCameras($0) }
                         ))
                         .witnessSwitch()
+                        .disabled(isPreviz)
                         .accessibilityIdentifier("pro.both_cameras")
                     }
                 }
                 if lead.canTrack {
-                    ExplainedRow(title: "Live ARKit Path", detail: lead.isTracking ? nil : "Back 1× only, one camera", explainer: .tracking) {
+                    ExplainedRow(
+                        title: "Live ARKit Path",
+                        detail: isPreviz ? "Always on in Previz" : lead.isTracking ? nil : "Back 1× only, one camera",
+                        explainer: .tracking
+                    ) {
                         Toggle("Live ARKit Path", isOn: Binding(get: { lead.isTracking }, set: setTracking))
                             .witnessSwitch()
+                            .disabled(isPreviz)
                             .accessibilityIdentifier("pro.live_arkit")
                     }
                 }
@@ -289,7 +301,8 @@ private struct ControlsPageView: View {
         Section {
             ChoiceRow(
                 title: "Stabilization",
-                detail: lead.stabilisations.count > 1 ? "Best kept off for 3D tracking" : "Not available in this format",
+                detail: isPreviz ? "Always off in Previz"
+                    : lead.stabilisations.count > 1 ? "Best kept off for 3D tracking" : "Not available in this format",
                 explainer: .stabilization,
                 items: lead.stabilisations, current: lead.camera.stabilisation, id: "pro.stabilization"
             ) {
@@ -368,13 +381,15 @@ private struct ControlsPageView: View {
         Section {
             ExplainedRow(
                 title: "Rear Depth from Two Cameras",
-                detail: "Experimental. Shows what is nearer and farther, not exact distances. May turn off manual exposure."
+                detail: isPreviz ? "Always off in Previz"
+                    : "Experimental. Shows what is nearer and farther, not exact distances. May turn off manual exposure."
             ) {
                 Toggle("Rear Depth from Two Cameras", isOn: Binding(
-                    get: { store.setup.stereoDepth },
+                    get: { store.setup.stereoDepth && !isPreviz },
                     set: { on in store.updateSetup { $0.stereoDepth = on } }
                 ))
                 .witnessSwitch()
+                .disabled(isPreviz)
                 .accessibilityIdentifier("pro.stereo_depth")
             }
         } header: {
@@ -479,6 +494,14 @@ private struct QualityRow: View {
 
     private var saved: [Way] { store.ways.all.filter(\.own) }
 
+    /// The quality that waits because Previz cannot film it, and what films instead.
+    private var previz: (waiting: String, filming: String)? {
+        guard store.filmsPreviz, let chosen = store.videoQuality else { return nil }
+        let film = PrevizState.trackedSetup(store.setup, gear: store.gear)
+        let quality = VideoQualityPreset.matching(film, gear: store.gear)
+        return quality == chosen ? nil : (chosen.label, quality?.label ?? "Custom")
+    }
+
     private var title: String {
         let now = store.ways.now
         if now.own, !store.hasProChanges { return now.name }
@@ -486,7 +509,13 @@ private struct QualityRow: View {
     }
 
     var body: some View {
-        if saved.isEmpty {
+        if let previz {
+            ExplainedRow(title: "Quality", detail: "Previz can’t film \(previz.waiting)") {
+                Text(previz.filming)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Quality, \(previz.filming)")
+            }
+        } else if saved.isEmpty {
             VideoQualityMenu(store: store)
                 .foregroundStyle(.primary)
         } else {
@@ -553,7 +582,8 @@ private struct QualityRow: View {
 
 extension WitnessStore {
     /// True when Controls opens with a warning at the top: a settings clash, or depth the cameras had to drop.
-    var controlsNeedAttention: Bool { currentClash != nil || hasActiveDepthStepDown }
+    /// A clash is between settings Previz does not film with, so it waits until Previz ends.
+    var controlsNeedAttention: Bool { (!filmsPreviz && currentClash != nil) || hasActiveDepthStepDown }
 }
 
 private struct WarningLabel: View {

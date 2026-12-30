@@ -235,6 +235,13 @@ enum ProText {
         return seconds >= 0.5 ? String(format: "%.1f", seconds) : "1/\(max(1, Int((1 / seconds).rounded())))"
     }
 
+    /// "30", or "24, 30 or 60".
+    static func choices(_ rates: [Double]) -> String {
+        let all = rates.map(Setup.Camera.formatFPS)
+        guard all.count > 1, let last = all.last else { return all.first ?? "" }
+        return "\(all.dropLast().joined(separator: ", ")) or \(last)"
+    }
+
     static func light(_ kelvin: Double) -> String {
         switch kelvin {
         case ..<3000: "Warm bulbs"

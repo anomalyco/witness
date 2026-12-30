@@ -837,7 +837,9 @@ struct WitnessApp: App {
         if let i = arguments.firstIndex(of: "-look"), i + 1 < arguments.count {
             backend.selectLUT(filename: "builtin:\(arguments[i + 1])")
         }
-        if arguments.contains("-prostrip") {
+        let dial = arguments.firstIndex(of: "-prodial").flatMap { arguments.dropFirst($0 + 1).first }
+        if dial != nil || arguments.contains("-prostrip") {
+            router.debugDial = dial
             router.isProStripOn = true
             // Only for this launch.
             UserDefaults.standard.removeObject(forKey: WitnessRouter.proStripKey)

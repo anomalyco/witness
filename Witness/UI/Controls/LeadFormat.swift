@@ -1,5 +1,10 @@
 import Foundation
 
+extension WitnessStore {
+    /// From the moment Previz starts, only the back 1× camera films, in a format it can track.
+    var filmsPreviz: Bool { previzActive || previzStarting }
+}
+
 /// What the main camera can record right now, and how to change it safely.
 @MainActor
 struct LeadFormat {
@@ -29,11 +34,12 @@ struct LeadFormat {
 
     init(store: WitnessStore) {
         let gear = store.gear
-        let setup = store.effectiveSetup()
-        let front = store.effectiveIsFront(for: setup)
+        let previz = store.filmsPreviz
+        let setup = previz ? PrevizState.trackedSetup(store.setup, gear: gear) : store.effectiveSetup()
+        let front = !previz && store.effectiveIsFront(for: setup)
         let path = setup.lead(front: front)
         let camera = setup[keyPath: path]
-        let two = store.captureCameras == .both
+        let two = !previz && store.captureCameras == .both
         let tracking = gear.tracks(setup, front: front)
         self.path = path
         self.camera = camera
@@ -70,6 +76,20 @@ struct LeadFormat {
     /// Changes one value and moves the others to the nearest format the camera supports.
     func update(_ store: WitnessStore, keep: Gear.Kept, _ change: (inout Setup.Camera) -> Void) {
         store.updateSetup { setup in
+            guard !store.filmsPreviz else {
+                // Previz films the nearest format it can track. Only what this change moved is saved, so the
+                // person's own format is still there when Previz ends.
+                var next = camera
+                change(&next)
+                next = Gear.nearest(store.gear.live, next, keep: keep)
+                if next.width != camera.width || next.height != camera.height {
+                    setup[keyPath: path].width = next.width
+                    setup[keyPath: path].height = next.height
+                }
+                if next.fps != camera.fps { setup[keyPath: path].fps = next.fps }
+                if next.colour != camera.colour { setup[keyPath: path].colour = next.colour }
+                return
+            }
             change(&setup[keyPath: path])
             var trial = setup
             if hasTwoCameras { trial.live = false }

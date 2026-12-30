@@ -875,6 +875,8 @@ struct MainViewfinderView: View {
             if showsBottomPills { bottomPills }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        // An open dial is offered all the height the top bar leaves, and fits itself to it.
+        .layoutPriority(1)
     }
 
     /// Previz on the left and the lens in the centre. With Previz on, adding a marker takes the lens's place.

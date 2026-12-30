@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// What the camera is doing right now, as one row of live values. Tap one to open its dial above the row.
-/// Place it bottom-aligned over the picture: it grows upward.
+/// Place it bottom-aligned over the picture: it grows upward, into no more than the height it is offered.
 struct ProStripView: View {
     fileprivate enum Panel: Hashable { case value(ProValue), lock }
 
@@ -10,13 +10,16 @@ struct ProStripView: View {
 
     @State private var panel: Panel?
     @State private var isHelpOpen = false
-    @State private var isWide = false
+    @State private var width: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(store: WitnessStore, router: WitnessRouter) {
         self.store = store
         self.router = router
     }
+
+    /// Landscape, unless the teleprompter shares the width. An open panel lies flatter there.
+    private var isWide: Bool { width >= 480 }
 
     var body: some View {
         let lead = LeadFormat(store: store)
@@ -26,11 +29,11 @@ struct ProStripView: View {
             ZStack(alignment: .bottom) {
                 switch panel {
                 case .value(let value):
-                    ValuePanel(store: store, lead: lead, value: value, isHelpOpen: $isHelpOpen)
+                    ValuePanel(store: store, lead: lead, value: value, isWide: isWide, isHelpOpen: $isHelpOpen)
                         .id(value)
                         .transition(.opacity.animation(.easeOut(duration: 0.18)))
                 case .lock:
-                    LockPanel(store: store)
+                    LockPanel(store: store, isWide: isWide)
                         .transition(.opacity.animation(.easeOut(duration: 0.18)))
                 case nil:
                     EmptyView()
@@ -40,7 +43,7 @@ struct ProStripView: View {
             .frame(maxWidth: .infinity)
             .clipped()
 
-            if isWide {
+            if width >= 560 {
                 HStack(spacing: 0) {
                     readouts(lead)
                     lockButton
@@ -63,10 +66,13 @@ struct ProStripView: View {
         .clipShape(shape)
         .background(.black.opacity(0.36), in: shape)
         .glassEffect(WT.chromeGlass, in: shape)
-        .onGeometryChange(for: Bool.self) { $0.size.width >= 620 } action: { isWide = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Camera values")
         .accessibilityIdentifier("vf.pro_strip")
+        #if DEBUG || targetEnvironment(simulator)
+        .onAppear(perform: openDebugDial)
+        #endif
     }
 
     private func readouts(_ lead: LeadFormat) -> some View {
@@ -97,6 +103,13 @@ extension ProStripView {
         self.init(store: store, router: router)
         _panel = State(initialValue: opened.map(Panel.value) ?? (help ? .lock : nil))
         _isHelpOpen = State(initialValue: opened != nil && help)
+    }
+
+    private func openDebugDial() {
+        guard let words = router.debugDial?.split(separator: ":"), let name = words.first else { return }
+        guard let value = ProValue(rawValue: String(name)) else { return }
+        panel = .value(value)
+        isHelpOpen = words.dropFirst().first == "help"
     }
 }
 #endif
@@ -283,29 +296,85 @@ private struct FixedColumns: Layout {
 
 // MARK: - Panels
 
-private struct LockPanel: View {
-    let store: WitnessStore
+/// As tall as its content while there is room. With less, the content scrolls.
+private struct FittingScroll<Content: View>: View {
+    @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        FittingHeight {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) { content }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicatorsFlash(onAppear: true)
+        }
+    }
+}
+
+private struct FittingHeight: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let natural = subviews.first?.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) ?? .zero
+        return CGSize(width: proposal.width ?? natural.width, height: min(natural.height, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// The drawing beside the words in landscape. With less room it gets smaller, never cropped.
+private struct SideCard: View {
+    let explainer: Explainer
+
+    var body: some View {
+        GeometryReader { proxy in
+            // Labels keep their size at any width, so below this one the whole drawing scales instead.
+            let width = max(proxy.size.width, 264)
+            ExplainerCard(explainer, showsCaption: false)
+                .frame(width: width)
+                .scaleEffect(max(proxy.size.width, 1) / width, anchor: .topLeading)
+                // Too small to read, for as long as a message or a legend takes the room.
+                .opacity(proxy.size.width < 150 ? 0 : 1)
+        }
+        .aspectRatio(3, contentMode: .fit)
+        .frame(maxWidth: 276, alignment: .trailing)
+    }
+}
+
+private struct LockPanel: View {
+    let store: WitnessStore
+    let isWide: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Lock for VFX")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
-                Text(store.vfxLock.detail)
-                    .panelNote()
+                FittingScroll {
+                    Text(store.vfxLock.detail)
+                        .panelNote()
+                    if !isWide {
+                        ExplainerCard(.vfxLock, showsCaption: false)
+                            .padding(.top, 12)
+                    }
+                }
             }
-            ExplainerCard(.vfxLock, showsCaption: false)
+            if isWide { SideCard(explainer: .vfxLock) }
         }
-        .padding(EdgeInsets(top: 16, leading: 10, bottom: 8, trailing: 10))
+        .padding(EdgeInsets(top: isWide ? 12 : 16, leading: 10, bottom: 8, trailing: 10))
     }
 }
 
 /// One value: its number, its dial, an Auto switch and, when asked, what it does.
+/// The number, the dial and Auto always show. Everything under them scrolls when the picture is short.
 private struct ValuePanel: View {
     let store: WitnessStore
     let lead: LeadFormat
     let value: ProValue
+    /// Landscape is short, so the dial sits between the number and Auto, and the drawing beside the words.
+    let isWide: Bool
     @Binding var isHelpOpen: Bool
 
     /// The value under the needle while a dial that commits on release is still moving.
@@ -316,91 +385,121 @@ private struct ValuePanel: View {
         let reason = blocked
         let line = reason ?? note
         VStack(alignment: .leading, spacing: 0) {
-            header(dial, isBlocked: reason != nil)
-
-            if let dial {
-                ValueDial(
-                    scale: dial.scale, value: dial.value, isFollowing: dial.isAuto == true,
-                    name: value.title, spokenValue: dial.spoken, id: "vf.pro.dial.\(value.id)"
-                ) { next, isSettled in
-                    draft = isSettled ? nil : next
-                    store.setProValue(value, to: next, isSettled: isSettled, lead: lead)
+            HStack(spacing: isWide ? 12 : 0) {
+                heading(dial)
+                    // A longer number never moves the dial beside it.
+                    .frame(width: isWide ? 176 : nil, alignment: .leading)
+                if isWide, let dial {
+                    ruler(dial, isBlocked: reason != nil)
+                } else {
+                    Spacer(minLength: 8)
                 }
-                .disabled(reason != nil)
-                .padding(.horizontal, -6)
+                autoButton(dial, isBlocked: reason != nil)
+            }
+            .padding(.top, 8)
+            .padding(.horizontal, 10)
+
+            if !isWide, let dial {
+                ruler(dial, isBlocked: reason != nil)
+                    .padding(.horizontal, -6)
             }
 
-            if value == .shutter { ShutterOptions(store: store, lead: lead) }
+            HStack(alignment: .top, spacing: 0) {
+                FittingScroll {
+                    if value == .shutter { ShutterOptions(store: store, lead: lead, isWide: isWide) }
 
-            if let line {
-                Text(line)
-                    .panelNote()
-                    .padding(.top, value == .shutter ? 0 : dial == nil ? 4 : 10)
-                    .padding(.horizontal, 10)
-                    .accessibilityIdentifier("vf.pro.note")
-            }
+                    if let line {
+                        Text(line)
+                            .panelNote()
+                            .padding(.top, value == .shutter ? 0 : dial == nil ? 4 : 10)
+                            .padding(.horizontal, 10)
+                            .accessibilityIdentifier("vf.pro.note")
+                    }
 
-            if isHelpOpen {
-                VStack(alignment: .leading, spacing: 8) {
-                    ExplainerCard(value.explainer, showsCaption: false)
-                    // The card's own caption color is made for sheets, and too dark over a bright picture.
-                    Text(value.explainer.caption)
-                        .panelNote()
-                        .accessibilityHidden(true)
+                    if isHelpOpen {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !isWide { ExplainerCard(value.explainer, showsCaption: false) }
+                            // The card's own caption color is made for sheets, and too dark over a bright picture.
+                            Text(value.explainer.caption)
+                                .panelNote()
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.top, isWide ? (value == .shutter && line == nil ? 0 : 8) : 12)
+                        .padding(.horizontal, 10)
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                    }
                 }
-                .padding(.top, 12)
-                .padding(.horizontal, 10)
-                .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                // The same width with and without the drawing beside it, so opening it never rewraps a line.
+                .frame(maxWidth: isWide ? 288 : .infinity)
+
+                if isWide { Spacer(minLength: 16) }
+
+                if isWide, isHelpOpen {
+                    SideCard(explainer: value.explainer)
+                        .padding(.top, 4)
+                        .padding(.trailing, 10)
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                }
             }
         }
         .padding(.bottom, value == .shutter && line == nil && !isHelpOpen ? 0 : 8)
         .accessibilityElement(children: .contain)
     }
 
-    private func header(_ dial: ProDial?, isBlocked: Bool) -> some View {
-        HStack(alignment: .center, spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 0) {
-                    Text(value.title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                    HelpButton(explainer: value.explainer, isOpen: $isHelpOpen)
-                        .padding(.vertical, -8)
-                        .padding(.leading, -4)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    ZStack(alignment: .leading) {
-                        // Holds the widest number, so what follows never moves.
-                        number(value.widest).hidden()
-                        number(dial?.text ?? still)
-                    }
-                    if let detail = dial?.detail, !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 14, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.75))
-                            .lineLimit(1)
-                    }
-                }
+    private func ruler(_ dial: ProDial, isBlocked: Bool) -> some View {
+        ValueDial(
+            scale: dial.scale, value: dial.value, isFollowing: dial.isAuto == true,
+            name: value.title, spokenValue: dial.spoken, id: "vf.pro.dial.\(value.id)"
+        ) { next, isSettled in
+            draft = isSettled ? nil : next
+            store.setProValue(value, to: next, isSettled: isSettled, lead: lead)
+        }
+        .disabled(isBlocked)
+    }
+
+    private func heading(_ dial: ProDial?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Text(value.title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                HelpButton(explainer: value.explainer, isOpen: $isHelpOpen)
+                    .padding(.vertical, -8)
+                    .padding(.leading, -4)
             }
-            Spacer(minLength: 8)
-            if let isAuto = dial?.isAuto {
-                Button {
-                    WT.hapticSelect()
-                    store.setProAuto(value, !isAuto, lead: lead)
-                } label: {
-                    Text("Auto").stripPill(isOn: isAuto)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                ZStack(alignment: .leading) {
+                    // Holds the widest number, so what follows never moves.
+                    number(value.widest).hidden()
+                    number(dial?.text ?? still)
                 }
-                .buttonStyle(WitnessPressStyle())
-                .disabled(isBlocked || (!isAuto && holdsUntilStop))
-                .opacity(isBlocked || (!isAuto && holdsUntilStop) ? 0.4 : 1)
-                .accessibilityLabel("\(value.title) auto")
-                .accessibilityValue(isAuto ? "On" : "Off")
-                .accessibilityAddTraits(.isToggle)
-                .accessibilityIdentifier("vf.pro.auto.\(value.id)")
+                if let detail = dial?.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 14, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
             }
         }
-        .padding(.top, 8)
-        .padding(.horizontal, 10)
+    }
+
+    @ViewBuilder
+    private func autoButton(_ dial: ProDial?, isBlocked: Bool) -> some View {
+        if let isAuto = dial?.isAuto {
+            Button {
+                WT.hapticSelect()
+                store.setProAuto(value, !isAuto, lead: lead)
+            } label: {
+                Text("Auto").stripPill(isOn: isAuto)
+            }
+            .buttonStyle(WitnessPressStyle())
+            .disabled(isBlocked || (!isAuto && holdsUntilStop))
+            .opacity(isBlocked || (!isAuto && holdsUntilStop) ? 0.4 : 1)
+            .accessibilityLabel("\(value.title) auto")
+            .accessibilityValue(isAuto ? "On" : "Off")
+            .accessibilityAddTraits(.isToggle)
+            .accessibilityIdentifier("vf.pro.auto.\(value.id)")
+        }
     }
 
     private func number(_ text: ProText.Measure) -> some View {
@@ -450,7 +549,9 @@ private struct ValuePanel: View {
         }
         switch value {
         case .frameRate:
-            if lead.isTracking { return "Live ARKit Path offers only these frame rates." }
+            if lead.isTracking, !lead.rates.isEmpty {
+                return "\(store.filmsPreviz ? "Previz films" : "Live ARKit Path works") at \(ProText.choices(lead.rates)) fps."
+            }
             if lead.hasTwoCameras, lead.fastestAlone > 30 {
                 return "Two cameras film at up to 30. One camera reaches \(Setup.Camera.formatFPS(lead.fastestAlone))."
             }
@@ -500,6 +601,7 @@ private struct ValuePanel: View {
 private struct ShutterOptions: View {
     let store: WitnessStore
     let lead: LeadFormat
+    let isWide: Bool
 
     private var isSpeed: Bool { store.setup.light.speed > 0 }
 
@@ -542,6 +644,8 @@ private struct ShutterOptions: View {
             .accessibilityAddTraits(.isToggle)
             .accessibilityIdentifier("vf.pro.flicker")
         }
+        // In landscape the drawing opens on the right, so both stay on the left.
+        .fixedSize(horizontal: isWide, vertical: false)
         .padding(.horizontal, 10)
         .padding(.top, 4)
     }
