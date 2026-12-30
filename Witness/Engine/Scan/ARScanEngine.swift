@@ -176,6 +176,10 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private static let maxLampBrackets = 40
     private static let maxInMemoryColorKeyframes = 96
     private static let maxSavedKeyframes = 240
+    /// iPhone 16e: ARKit's world tracker only accepts 8-bit 4:2:0 / 4:2:2 camera buffers there. A 10-bit
+    /// HLG, HDR or Log tracking picture makes it fail to create its camera frame and crash inside ARKit,
+    /// so film sessions on that model always stay 8-bit SDR.
+    private static let requiresSDRTracking: Bool = GearDiscovery.deviceModel == "iPhone17,5"
 
     // MARK: - Dependencies & Queues
 
@@ -277,9 +281,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var pendingColorSpace: ColorDescriptor.Space?
     private var pendingColorSpaceDeadline: Double = 0
     /// Session-only Log/HLG fallbacks (NEVER persisted to UserDefaults!).
-    private var disabledLog2ForSession = false
-    private var disabledLogForSession = false
-    private var disabledHLGForSession = false
+    private var disabledLog2ForSession = ARScanEngine.requiresSDRTracking
+    private var disabledLogForSession = ARScanEngine.requiresSDRTracking
+    private var disabledHLGForSession = ARScanEngine.requiresSDRTracking
     private var preserveColorFallbacksAcrossClose = false
     private var openGeneration: UInt64 = 0
 
@@ -811,9 +815,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     private func resetSessionColorFallbacksOnQueue() {
-        disabledLogForSession = false
-        disabledLog2ForSession = false
-        disabledHLGForSession = false
+        disabledLogForSession = Self.requiresSDRTracking
+        disabledLog2ForSession = Self.requiresSDRTracking
+        disabledHLGForSession = Self.requiresSDRTracking
         preserveColorFallbacksAcrossClose = false
         stateLock.withLockUnchecked { $0.fallbackNote = nil }
     }
