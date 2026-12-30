@@ -26,6 +26,8 @@ struct DebugGalleryView: View {
         switch key {
         case "explainers":
             ExplainerGallery(page: arg)
+        case "prostrip", "looks", "controls":
+            ControlsGallery(kind: key, arg: arg, store: store, router: router)
         default:
             Text(name).foregroundStyle(WT.inkSecondary)
         }

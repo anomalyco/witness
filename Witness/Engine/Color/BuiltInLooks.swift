@@ -30,12 +30,12 @@ enum BuiltInLook: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .neutral: "Standard conversion to Rec.709"
         case .filmic: "Soft highlights that fade to white"
-        case .punch: "Crisp mid-tone contrast with steady colour"
+        case .punch: "Crisp mid-tone contrast with steady color"
         case .soft: "Lifted shadows and low contrast for checking exposure"
         case .warm: "Warmer white balance with golden highlights"
         case .cool: "Cooler white balance with crisp shadows"
         case .mono: "Black and white with gentle contrast"
-        case .bleach: "Muted colour and firm contrast"
+        case .bleach: "Muted color and firm contrast"
         }
     }
 

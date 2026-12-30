@@ -284,7 +284,7 @@ struct FormatPill: View {
 
     var body: some View {
         let camera = store.vfLeadCamera
-        let needsAttention = store.currentClash != nil || store.hasActiveDepthStepDown
+        let needsAttention = store.controlsNeedAttention
         Button {
             WT.hapticSelect()
             action()
