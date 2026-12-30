@@ -5122,17 +5122,16 @@ final class LiveWitnessBackend: WitnessBackend {
         var info = b.existingInfo
         let s = effectiveSetup()
         let model = LensCalibrationEngine.deviceModel
-        let hadPriorDropsByStream = (b.existingInfo["drops_by_stream"] as? [String: Int]) != nil
-        let priorLegacyDrops = (b.isAppend && !hadPriorDropsByStream)
-            ? max(0, (b.existingInfo["dropped"] as? NSNumber)?.intValue ?? 0)
-            : 0
+        let stored = Self.storedDrops(in: b.existingInfo)
+        let hadPriorDropsByStream = stored.byStream != nil
+        let priorLegacyDrops = (b.isAppend && !hadPriorDropsByStream) ? stored.legacyTotal : 0
         let dropsByStream: [String: Int] = {
-            var map = info["drops_by_stream"] as? [String: Int] ?? [:]
+            var map = stored.byStream ?? [:]
             // Exclude intentional thermal shedding to match `take/info.json` and `HealthEvaluator`.
             for st in b.streamStats { map[st.stream] = max(0, st.droppedFrames - st.thermalShed) }
             return map
         }()
-        let totalDrops = priorLegacyDrops + dropsByStream.values.reduce(0, +)
+        let totalDrops = SafeNumber.add(priorLegacyDrops, SafeNumber.sum(dropsByStream.values))
         let evaluated = HealthEvaluator.evaluate(HealthEvaluator.Input(
             streamStats: b.streamStats,
             mainStream: b.mainStream,
@@ -5278,16 +5277,22 @@ final class LiveWitnessBackend: WitnessBackend {
         return health
     }
 
+    /// Drop counts already stored in a take. An implausible number counts as missing, so adding to them cannot trap.
+    static func storedDrops(in info: [String: Any]) -> (byStream: [String: Int]?, legacyTotal: Int) {
+        let byStream = (info["drops_by_stream"] as? [String: Int])?.filter { SafeNumber.countRange.contains($0.value) }
+        let legacy = SafeNumber.int((info["dropped"] as? NSNumber)?.intValue ?? 0, in: SafeNumber.countRange) ?? 0
+        return (byStream, legacy)
+    }
+
     /// Mirrors `BundleLibrary.resolveHealthSummary` for legacy v1 bundles lacking `info["health"]`.
     private static func resolvePriorHealth(existingInfo: [String: Any], bundleURL: URL) -> (HealthGrade, String?) {
         if let raw = existingInfo["health"] as? String, let grade = HealthGrade(rawValue: raw) {
             return (grade, nil)
         }
         let priorDrops: Int = {
-            if let map = existingInfo["drops_by_stream"] as? [String: Int] {
-                return map.values.reduce(0, +)
-            }
-            return max(0, (existingInfo["dropped"] as? NSNumber)?.intValue ?? 0)
+            let stored = storedDrops(in: existingInfo)
+            if let map = stored.byStream { return SafeNumber.sum(map.values) }
+            return stored.legacyTotal
         }()
         if priorDrops > 0 {
             return (.drops, priorDrops == 1 ? "1 dropped frame" : "\(priorDrops) dropped frames")

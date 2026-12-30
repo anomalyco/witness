@@ -433,4 +433,22 @@ struct ClockAndDropTests {
         ))
         #expect(shortTake.grade == .clean)
     }
+
+    @MainActor
+    @Test("Stored drop counts outside the plausible range count as missing when a take is appended to")
+    func storedDropCounts() {
+        let huge = 4_611_686_018_427_387_904
+        let crafted = LiveWitnessBackend.storedDrops(in: ["drops_by_stream": ["a": huge, "b": huge, "face": 3]])
+        #expect(crafted.byStream == ["face": 3])
+        #expect(SafeNumber.add(crafted.legacyTotal, SafeNumber.sum((crafted.byStream ?? [:]).values)) == 3)
+
+        let legacy = LiveWitnessBackend.storedDrops(in: ["dropped": Int.max])
+        #expect(legacy.byStream == nil)
+        #expect(legacy.legacyTotal == 0)
+        #expect(LiveWitnessBackend.storedDrops(in: ["dropped": -4]).legacyTotal == 0)
+
+        let normal = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["back": 2, "room_depth": 5]])
+        #expect(normal.byStream == ["back": 2, "room_depth": 5])
+        #expect(normal.legacyTotal == 7)
+    }
 }
