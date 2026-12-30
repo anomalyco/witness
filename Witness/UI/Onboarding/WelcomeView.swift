@@ -92,7 +92,7 @@ struct WelcomeView: View {
     private func sceneState(in geo: GeometryProxy, isWide: Bool) -> OnboardingSceneState {
         var state = OnboardingSceneState()
         state.step = step
-        state.hasLiDAR = gear?.laser ?? false
+        state.hasLiDAR = gear?.laser
         state.layers = layers.filter { lit.contains($0.id) }.reduce(into: []) { $0.formUnion($1.scene) }
         state.isReleasingShutter = isLeaving && !reduceMotion
         #if DEBUG || targetEnvironment(simulator)
@@ -185,7 +185,7 @@ struct WelcomeView: View {
             PermissionRow(
                 symbol: "camera.aperture",
                 title: "Camera",
-                reason: "Films your shot and scans the space.",
+                reason: gear?.laser == true ? "Films your shot and scans the space." : "Films your shot.",
                 need: "Required",
                 state: permissionState(\.camera),
                 settingsID: "onboarding.settings_camera"
@@ -345,14 +345,14 @@ struct WelcomeView: View {
 
     /// `nil` until this iPhone's hardware is known.
     private var gear: Gear? {
-        store.didDiscoverGear ? store.gear : nil
+        #if DEBUG || targetEnvironment(simulator)
+        if debugFlags.contains("unknown") { return nil }
+        #endif
+        return store.didDiscoverGear ? store.gear : nil
     }
 
     private var layers: [RecordedLayer] {
-        #if DEBUG || targetEnvironment(simulator)
-        if debugFlags.contains("unknown") { return RecordedLayer.all(for: nil) }
-        #endif
-        return RecordedLayer.all(for: gear)
+        RecordedLayer.all(for: gear)
     }
 
     private struct Reveal: Equatable {

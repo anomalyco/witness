@@ -20,7 +20,8 @@ struct OnboardingLayers: OptionSet, Equatable, Sendable {
 struct OnboardingSceneState: Equatable {
     var step: OnboardingStep = .welcome
     var layers: OnboardingLayers = []
-    var hasLiDAR = true
+    /// `nil` until this iPhone's hardware has been read.
+    var hasLiDAR: Bool?
     /// Where the subject may sit, in points. Text owns the rest.
     var stage: CGRect = .zero
     /// The drawing fades out along this edge, in points, so text sits on black.
@@ -320,6 +321,10 @@ struct OnboardingDirector {
     static let bare = Reading(0, 0, 0, 0)
     /// Without LiDAR the space is a sparse cloud of tracked points over the drawing.
     static let sparse = Reading(0, 0, 0.5, 0)
+    /// The same points where tracking finds them: in the picture, turned down so they show.
+    static let tracked = Reading(0.30, 0, 0.70, 0)
+    /// And with just enough of the drawing to stand the camera's path in.
+    static let solved = Reading(0, 0, 0.75, 0)
 
     struct Front {
         var origin = SIMD3<Float>.zero
@@ -345,6 +350,8 @@ struct OnboardingDirector {
     private(set) var base = Self.picture
     private(set) var fronts: [Front] = []
     private(set) var pointShare: Float = 1
+    /// The first beat's sparse points are seen from close by, so they are kept whole.
+    private(set) var standsPointsClear = false
 
     // The phone and what it shows
     private(set) var phoneAt = OnboardingSpring(0.04)
@@ -352,6 +359,8 @@ struct OnboardingDirector {
     private(set) var pathFrom: Float = 0
     private(set) var pathTo: Float = 0
     private(set) var pathShown = OnboardingSpring(0)
+    /// The views left behind at the keys of the path.
+    private(set) var keyViews = OnboardingSpring(0)
     private(set) var phoneShown = OnboardingSpring(0)
     private(set) var filming = OnboardingSpring(0)
     private(set) var frontView = OnboardingSpring(0)
@@ -389,6 +398,8 @@ struct OnboardingDirector {
     private var isStill = false
     private var beatAge: Float = 0
     private var heroCue = 0
+    /// Decided as the first cue starts, so a round never changes story part way.
+    private var heroHasLiDAR = true
     private var redraws = 1
 
     var isShut: Bool { shutter == .shut }
@@ -412,7 +423,7 @@ struct OnboardingDirector {
             isStill = still
             state = next
             flight.snap(Float(i))
-            exposure.target = 1
+            exposure.target = waitsForHardware ? 0 : 1
             if still { composeStill() } else { enter(next.step, first: true) }
             if !still { applyLayers(from: []) }
             needsRedraw()
@@ -421,7 +432,8 @@ struct OnboardingDirector {
         guard next != state else { return }
         if still {
             // Fade out, change the still, fade in.
-            if next.step != state.step || next.layers != state.layers {
+            let changesHero = next.step == .welcome && next.hasLiDAR != state.hasLiDAR
+            if next.step != state.step || next.layers != state.layers || changesHero {
                 pending = next
                 exposure.target = next.step != state.step ? 0 : exposure.value
             } else {
@@ -448,6 +460,7 @@ struct OnboardingDirector {
     private mutating func enter(_ step: OnboardingStep, first: Bool) {
         beatAge = 0
         flight.target = Float(step.rawValue)
+        keyViews.target = 0
         switch step {
         case .welcome:
             heroCue = 0
@@ -500,8 +513,9 @@ struct OnboardingDirector {
             pathShown.snap(1)
             phoneSpeed = 1.5
             phoneAt.target = Self.recordingRest
-            if !state.hasLiDAR {
+            if state.hasLiDAR != true {
                 pointShare = 0.16
+                standsPointsClear = false
                 sweep(.fromPhone, to: Self.sparse, 1.8)
             }
         }
@@ -548,6 +562,14 @@ struct OnboardingDirector {
         (4.3, .across, mesh, 1.8),
         (13.6, .fromPhone, picture, 1.9),
     ]
+    /// Without LiDAR, at the same times: tracking finds points in the picture, the picture falls away
+    /// and they stay where they are in the room, then the phone films its way through them.
+    private static let trackedCues: [(at: Float, sweep: Sweep, reading: Reading, duration: Float)] = [
+        (1.0, .fromPhone, tracked, 1.9),
+        (2.7, .down, points, 1.7),
+        (4.3, .across, solved, 1.8),
+        (13.6, .fromPhone, picture, 1.9),
+    ]
     private static let heroLoop: Float = 15.4
 
     private(set) var phonePosition = SIMD3<Float>(-1.20, 1.98, -0.95)
@@ -571,6 +593,7 @@ struct OnboardingDirector {
             phoneAt.step(dt, phoneSpeed)
             phoneShown.step(dt, 7)
             pathShown.step(dt, 7)
+            keyViews.step(dt, 7)
             filming.step(dt, 5)
             frontView.step(dt, 5)
             frontDepth.step(dt, 4)
@@ -590,6 +613,13 @@ struct OnboardingDirector {
     }
 
     private mutating func stepHero(_ dt: Float) {
+        if heroCue == 0 {
+            // The picture is true of every iPhone, so it stays up until we know which one this is.
+            if state.hasLiDAR == nil { beatAge = min(beatAge, Self.heroCues[0].at - 0.01) }
+            heroHasLiDAR = state.hasLiDAR ?? false
+            standsPointsClear = !heroHasLiDAR
+        }
+        let cues = heroHasLiDAR ? Self.heroCues : Self.trackedCues
         let before = beatAge - dt
         if before < 4.6, beatAge >= 4.6 {
             // The phone draws the path as it travels.
@@ -600,6 +630,7 @@ struct OnboardingDirector {
             phoneShown.target = 1
             phoneSpeed = 1.0
             phoneAt.target = 0.80
+            keyViews.target = heroHasLiDAR ? 0 : 1
         }
         if beatAge > 9.5, beatAge < 14 {
             // Then eases back, clear of the balls.
@@ -610,11 +641,17 @@ struct OnboardingDirector {
         if before < 14.0, beatAge >= 14.0 {
             phoneShown.target = 0
             pathShown.target = 0
+            keyViews.target = 0
             filming.target = 0
         }
-        if heroCue < Self.heroCues.count, beatAge >= Self.heroCues[heroCue].at {
-            let cue = Self.heroCues[heroCue]
-            pointShare = 1
+        if !heroHasLiDAR {
+            // Tracking finds more of the room as the phone moves through it.
+            let found = 0.09 + 0.06 * smoothstep(4.8, 9.5, beatAge)
+            pointShare += (found - pointShare) * min(dt * 6, 1)
+        }
+        if heroCue < cues.count, beatAge >= cues[heroCue].at {
+            let cue = cues[heroCue]
+            if heroHasLiDAR { pointShare = 1 }
             sweep(cue.sweep, to: cue.reading, cue.duration)
             heroCue += 1
         }
@@ -633,14 +670,18 @@ struct OnboardingDirector {
             pending = nil
             flight.snap(Float(next.step.rawValue))
             composeStill()
-            exposure.target = 1
+            exposure.target = waitsForHardware ? 0 : 1
             needsRedraw()
         }
     }
 
-    /// One composed frame per beat: the four readings side by side, the whole recording, the lens.
+    /// The first still differs between iPhones, so it fades in once we know which one this is.
+    private var waitsForHardware: Bool { isStill && state.step == .welcome && state.hasLiDAR == nil }
+
+    /// One composed frame per beat: the readings side by side, the whole recording, the lens.
     private mutating func composeStill() {
         fronts.removeAll(keepingCapacity: true)
+        standsPointsClear = false
         pathFrom = 0
         clock = 2.2
         filming.snap(0)
@@ -649,11 +690,20 @@ struct OnboardingDirector {
         focus.snap(0)
         sound.snap(0)
         pathShown.snap(0)
+        keyViews.snap(0)
         phoneShown.snap(0)
         switch state.step {
         case .welcome:
+            var cuts = [(Self.points, Float(41.35)), (Self.depth, 40.45), (Self.picture, 39.35)]
             base = Self.mesh
-            for (reading, cut) in [(Self.points, Float(41.35)), (Self.depth, 40.45), (Self.picture, 39.35)] {
+            if state.hasLiDAR != true {
+                cuts = [(Self.tracked, 40.85), (Self.picture, 39.7)]
+                base = Self.solved
+                pointShare = 0.15
+                standsPointsClear = true
+                keyViews.snap(1)
+            }
+            for (reading, cut) in cuts {
                 var front = Front()
                 front.origin = SIMD3(-40 * 0.79, 1, 40 * 0.61)
                 front.from = cut
@@ -666,7 +716,7 @@ struct OnboardingDirector {
             pathShown.snap(1)
             phoneShown.snap(1)
         case .records:
-            base = state.hasLiDAR && state.layers.contains(.depth) ? Self.depth : Self.bare
+            base = state.hasLiDAR == true && state.layers.contains(.depth) ? Self.depth : Self.bare
             phoneAt.snap(Self.recordingRest)
             phoneShown.snap(1)
             pathTo = Self.recordingRest
@@ -674,7 +724,7 @@ struct OnboardingDirector {
             if state.layers.contains(.frontDepth) { frontDepth.snap(1) }
             if state.layers.contains(.motion) {
                 pathShown.snap(1)
-                if !state.hasLiDAR { pointShare = 0.16; base = Self.sparse }
+                if state.hasLiDAR != true { pointShare = 0.16; base = Self.sparse }
             }
             if state.layers.contains(.sound) { sound.snap(1) }
             if state.layers.contains(.lens) { focus.snap(1) }
@@ -938,6 +988,7 @@ private struct FrameUniforms {
     var frontPlace = (SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero)
     var frontReading = (SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero)
     var points = SIMD4<Float>.zero
+    var marks = SIMD4<Float>.zero
 }
 
 private struct LineUniforms {
@@ -955,6 +1006,7 @@ private struct IrisUniforms {
 }
 
 /// Seven draws at most: surfaces, points, set edges, path, phone body, phone lines, shutter.
+/// Without LiDAR the first beat adds a small one for each view left along the path.
 private final class OnboardingRenderer: @unchecked Sendable {
     let room = OnboardingRoom()
 
@@ -973,6 +1025,9 @@ private final class OnboardingRenderer: @unchecked Sendable {
     private let edges: MTLBuffer
     private let path: MTLBuffer
     private let phone: MTLBuffer
+    /// Where the path has its keys, and which of the phone's lines are its view.
+    private let keys: [OnboardingLine]
+    private let viewLines: Range<Int>
 
     init?(device: MTLDevice, colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat, sampleCount: Int) {
         guard let queue = device.makeCommandQueue(), let library = device.makeDefaultLibrary() else { return nil }
@@ -1040,6 +1095,9 @@ private final class OnboardingRenderer: @unchecked Sendable {
         self.edges = edges
         self.path = path
         self.phone = phone
+        keys = room.path.filter { $0.start == $0.end && $0.width > 1 }
+        let first = room.phone.firstIndex { $0.group == 1 } ?? 0
+        viewLines = first..<(room.phone[first...].firstIndex { $0.group != 1 } ?? first)
     }
 
     private static let lens = SIMD2<Float>(0.27, 0.46)
@@ -1122,6 +1180,7 @@ private final class OnboardingRenderer: @unchecked Sendable {
         f.points = scene.pointShare < 0.9
             ? SIMD4(scene.pointShare, 2.2, 2.2, Float(view.safeAreaInsets.top) * scale)
             : SIMD4(scene.pointShare, 1.7, 1.4, Float(view.safeAreaInsets.top) * scale)
+        if scene.standsPointsClear { f.marks.x = 1 / (scene.pose.focal * scale) }
         for (i, front) in scene.fronts.enumerated() {
             let place = SIMD4(front.origin, front.radius)
             switch i {
@@ -1179,6 +1238,7 @@ private final class OnboardingRenderer: @unchecked Sendable {
             red.trim = SIMD4(scene.pathFrom, scene.pathTo, 1, 1)
             draw(path, count: room.path.count, &red, encoder)
         }
+        if scene.keyViews.value > 0.01 { drawKeyViews(scene, encoder) }
         if phoneShown > 0.01 {
             lines.tint = SIMD4(0.949, 0.949, 0.937, phoneShown)
             let reach = simd_distance(scene.phonePosition, OnboardingCameraPath.subject)
@@ -1189,10 +1249,28 @@ private final class OnboardingRenderer: @unchecked Sendable {
         }
     }
 
+    /// Where the camera was and which way it looked, at each key the phone has passed.
+    @MainActor
+    private func drawKeyViews(_ scene: OnboardingDirector, _ encoder: MTLRenderCommandEncoder) {
+        for key in keys {
+            // Opens once the phone is clear of the key, and gives way when the phone comes back to it.
+            let open = smoothstep(0.03, 0.10, scene.pathTo - key.start)
+                * smoothstep(0.04, 0.10, abs(scene.phoneAt.value - key.start))
+            guard open > 0.01 else { continue }
+            var style = LineUniforms()
+            style.model = OnboardingPose.placement(at: SIMD3(key.ax, key.ay, key.az), facing: OnboardingCameraPath.subject)
+            style.tint = SIMD4(1, 0.271, 0.227, scene.keyViews.value)
+            style.trim = SIMD4(1, 0, 2, 1)
+            style.lens = SIMD4(Self.lens.x, Self.lens.y, 0.24 * open, 0)
+            style.groupsA = SIMD4(0, open, 0, 0)
+            draw(phone, from: viewLines.lowerBound, count: viewLines.count, &style, encoder)
+        }
+    }
+
     private func draw(
-        _ buffer: MTLBuffer, count: Int, _ style: inout LineUniforms, _ encoder: MTLRenderCommandEncoder
+        _ buffer: MTLBuffer, from first: Int = 0, count: Int, _ style: inout LineUniforms, _ encoder: MTLRenderCommandEncoder
     ) {
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(buffer, offset: first * MemoryLayout<OnboardingLine>.stride, index: 0)
         encoder.setVertexBytes(&style, length: MemoryLayout<LineUniforms>.stride, index: 2)
         encoder.setFragmentBytes(&style, length: MemoryLayout<LineUniforms>.stride, index: 2)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)

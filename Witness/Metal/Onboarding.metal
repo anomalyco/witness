@@ -38,6 +38,7 @@ struct onb_Frame {
     float4 frontPlace[4];   // origin xyz, radius (0 = unused)
     float4 frontReading[4];
     float4 points;      // share shown, size pt, strength, status bar height px
+    float4 marks;       // metres per px at one metre, to stand sparse points clear of their surface. 0 leaves them.
 };
 
 struct onb_Surface {
@@ -62,7 +63,7 @@ struct onb_Line {
 struct onb_LineStyle {
     float4x4 model;
     float4 tint;        // rgb, alpha
-    float4 trim;        // from, to, kind (0 set, 1 path, 2 phone), body scale
+    float4 trim;        // from, to, kind (0 set, 1 path, 2 phone), body scale. For the phone: how far its view is held open
     float4 lens;        // tan half width, tan half height, picture plane m, focus m
     float4 groupsA;
     float4 groupsB;
@@ -413,7 +414,7 @@ vertex onb_LineOut onb_line_vertex(
             a *= style.trim.w;
             b *= style.trim.w;
         } else if (group == 1) {
-            float2 open = lens * f.phone.w;
+            float2 open = lens * max(f.phone.w, style.trim.x);
             a = float3(a.xy * open * a.z, -a.z) * style.lens.z;
             b = float3(b.xy * open * b.z, -b.z) * style.lens.z;
         } else if (group == 2 || group == 3) {
@@ -560,11 +561,18 @@ vertex onb_PointOut onb_point_vertex(
     out.diameter = 1.0f;
     out.alpha = 0.0f;
 
-    float show = onb_reading(p, f, 0.05f).z * smoothstep(0.0f, 0.02f, f.points.x - pt.seed);
+    // Seen from the side, the bench top would gather sparse points into a solid patch.
+    bool sparse = f.marks.x > 0.0f;
+    bool onBench = n.y > 0.5f && p.y > 0.5f && p.y < 1.0f;
+    float share = f.points.x * (sparse && onBench ? 0.45f : 1.0f);
+
+    float show = onb_reading(p, f, 0.05f).z * smoothstep(0.0f, 0.02f, share - pt.seed);
     if (f.phone.w > 0.001f && show > 0.01f) {
-        // The phone's picture is solid, so it has no points on it.
+        // The phone's picture is solid, so it has no points on it. Nor do the far sides of the balls in it.
         float2 filmed = onb_filmed(p, n, f);
-        show *= 1.0f - filmed.x * step(0.0f, filmed.y);
+        float toBall = min(distance(p, onb_chromeBall.xyz), distance(p, onb_greyBall.xyz));
+        float solid = sparse && toBall < onb_greyBall.w + 0.01f ? 1.0f : filmed.x;
+        show *= 1.0f - solid * step(0.0f, filmed.y);
     }
     if (show <= 0.01f) { return out; }
 
@@ -592,6 +600,14 @@ vertex onb_PointOut onb_point_vertex(
     out.position = clip;
     out.size = clamp(f.points.y * f.viewport.z * clamp(4.2f / clip.w, 0.55f, 1.8f) * (1.0f + 0.5f * fresh), 1.6f, 14.0f);
     out.diameter = out.size;
+    if (sparse) {
+        // Sparse points are big enough for a floor seen at a shallow angle to cut them in half.
+        float3 toEye = normalize(f.eye.xyz - p);
+        float facing = dot(n, toEye);
+        float slope = sqrt(saturate(1.0f - facing * facing)) / max(facing, 0.05f);
+        float lift = facing > 0.0f ? min(0.5f * out.size * f.marks.x * clip.w * slope, 0.12f) : 0.0f;
+        out.position = f.viewProj * float4(p + toEye * lift, 1.0f);
+    }
     out.alpha = saturate((0.30f + 1.05f * light + 0.5f * fresh) * show * f.points.z) * floorFade * onb_ends(p);
     return out;
 }
