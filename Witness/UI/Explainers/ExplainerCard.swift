@@ -127,12 +127,12 @@ extension Explainer {
         case .stabilization: .placeholder(self)
 
         // Capture for VFX
-        case .tracking: .placeholder(self)
-        case .hdri: .placeholder(self)
-        case .scan3D: .placeholder(self)
-        case .previz: .placeholder(self)
-        case .cleanPlate: .placeholder(self)
-        case .lensCalibration: .placeholder(self)
+        case .tracking: .tracking
+        case .hdri: .hdri
+        case .scan3D: .scan3D
+        case .previz: .previz
+        case .cleanPlate: .cleanPlate
+        case .lensCalibration: .lensCalibration
         }
     }
 }

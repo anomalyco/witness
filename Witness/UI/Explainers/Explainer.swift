@@ -38,14 +38,14 @@ enum Explainer: String, CaseIterable, Identifiable, Sendable {
         case .aperture: "A wider opening lets in more light and blurs the background."
         case .frameRate: "Pictures per second. More of them gives smoother slow motion."
         case .logAndLooks: "The file stays flat to keep detail. A look only changes the screen."
-        case .bothCameras: "Films front and back together, and measures distance."
+        case .bothCameras: "Films front and back together, with depth where your phone has it."
         case .stabilization: "Smooths shaky hands by cropping in. Leave it off for 3D tracking."
-        case .tracking: "Records your phone’s path, so 3D objects stay in place."
-        case .hdri: "Captures the light all around, so 3D objects match it."
-        case .scan3D: "Measures the room in 3D, so effects fit the real space."
-        case .previz: "Pins markers in the room to plan shots and measure distances."
-        case .cleanPlate: "The same shot with nobody in it, for removing things later."
-        case .lensCalibration: "Measures how your lens bends straight lines, so 3D lines up."
+        case .tracking: "Records your phone’s path, so 3D objects you add stay in place."
+        case .hdri: "Captures the light all around, so 3D objects you add match the room."
+        case .scan3D: "Models the room and its light, so 3D objects can land and cast shadows."
+        case .previz: "Pins markers to the floor to plan shots and measure distances."
+        case .cleanPlate: "The same shot with nobody in it, for erasing people or things later."
+        case .lensCalibration: "Measures how your lens bends straight lines, so 3D fits the picture."
         }
     }
 }
