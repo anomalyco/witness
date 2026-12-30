@@ -50,6 +50,7 @@ final class LiveWitnessBackend: WitnessBackend {
         var thermalShedStreams: [String] = []
         var roomToneSpikes: Int = 0
         var fallbackNote: String?
+        var missingDepthStreams: [String] = []
         var endedBy: String?
         var hasHDRI: Bool
         var hasRoomTone: Bool
@@ -3835,6 +3836,7 @@ final class LiveWitnessBackend: WitnessBackend {
         countdownTask = Task { @MainActor [weak self] in
             for n in stride(from: secs, through: 1, by: -1) {
                 guard let self, !Task.isCancelled else { return }
+                if n == secs { self.store.dismissDepthToast() }
                 self.store.phase = .countdown(n)
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -3872,6 +3874,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let pressed = ClockSync.hostTimeNow()
         let modeLabel = store.doItAll.active ? "Do It All" : (store.mode == .dual ? "Dual" : store.ways.now.name)
         let diaGen = doItAllGeneration
+        store.dismissDepthToast()
         store.phase = .preparing
         store.liveMarkers = []
         store.elapsedSeconds = 0
@@ -3902,6 +3905,7 @@ final class LiveWitnessBackend: WitnessBackend {
             var prevScriptSnapshot: ScriptSnapshot?
             var prevMainKind = ""
             var prevMainStream: String?
+            var prevMissingDepthStreams: [String] = []
             var prevScanPosition = "none"
             var prevPracticalUsed = false
             var prevPracticalStart: Double?
@@ -3977,6 +3981,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 prevScriptSnapshot = bundle.scriptSnapshot
                 prevMainKind = bundle.mainKind
                 prevMainStream = bundle.mainStream
+                prevMissingDepthStreams = bundle.missingDepthStreams
                 prevScanPosition = bundle.scanPosition
                 prevPracticalUsed = bundle.practicalLightUsed
                 prevPracticalStart = bundle.practicalLightStartHost
@@ -4027,7 +4032,8 @@ final class LiveWitnessBackend: WitnessBackend {
                         script: script, takeNumber: number, scrollMode: initialMode, capturedAt: bundle.startedAt
                     )
                 }
-                self.writeBundleInfo(bundle, unfinished: true)
+                bundle.missingDepthStreams = self.store.hasActiveDepthStepDown ? self.store.lastDepthStepDown.streamKeys : []
+                self.writeBundleInfo(bundle, unfinished: true, openingNote: self.store.telemetry.activeFallbackNote)
                 self.writeMetadataSidecars(into: bundle)
 
                 self.beginCaptureToken()
@@ -4059,6 +4065,8 @@ final class LiveWitnessBackend: WitnessBackend {
                         pressedHost: pressed, backRotation: backRot, rotationSource: rotSrc,
                         journal: bundle.journal, isInternalStorage: !bundle.isExternal
                     )
+                    // Starting can reopen the session. Keep the result with this take through later mode changes.
+                    bundle.missingDepthStreams = self.store.lastDepthStepDown.streamKeys
                     self.activePartKind = "take_av"
                 }
                 #endif
@@ -4106,6 +4114,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     b.scriptSnapshot = prevScriptSnapshot
                     b.mainKind = prevMainKind
                     b.mainStream = prevMainStream
+                    b.missingDepthStreams = prevMissingDepthStreams
                     b.scanPosition = prevScanPosition
                     b.practicalLightUsed = prevPracticalUsed
                     b.practicalLightStartHost = prevPracticalStart
@@ -4155,6 +4164,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let modeLabel = store.doItAll.active ? "Do It All" : (scanFirst ? store.ways.now.name : (isFace ? "Face Scan" : "3D Scan"))
         let wanted = scanFirst || store.doItAll.active ? "take" : "scan"
         let diaGen = doItAllGeneration
+        store.dismissDepthToast()
         store.phase = .preparing
         store.elapsedSeconds = 0
         store.telemetry.liveDropsTotal = 0
@@ -5108,7 +5118,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     @discardableResult
-    private func writeBundleInfo(_ b: ActiveBundle, unfinished: Bool) -> TakeHealth {
+    private func writeBundleInfo(_ b: ActiveBundle, unfinished: Bool, openingNote: String? = nil) -> TakeHealth {
         var info = b.existingInfo
         let s = effectiveSetup()
         let model = LensCalibrationEngine.deviceModel
@@ -5139,7 +5149,8 @@ final class LiveWitnessBackend: WitnessBackend {
             unfinished: unfinished,
             finalizeFailed: b.finalizeFailed,
             mainWrittenFrames: b.mainWrittenFrames,
-            writeErrors: b.writeErrors
+            writeErrors: b.writeErrors,
+            missingDepthStreams: b.missingDepthStreams
         ))
         let health: TakeHealth
         if b.isAppend {
@@ -5219,7 +5230,7 @@ final class LiveWitnessBackend: WitnessBackend {
         if !b.isAppend || info["setup"] == nil, let sd = s.dictionary {
             info["setup"] = sd
         }
-        if let fb = b.fallbackNote { info["lighter_than_chosen"] = fb }
+        if let fb = openingNote ?? b.fallbackNote { info["lighter_than_chosen"] = fb }
         if let v = b.verdict { info["verdict"] = JudgeEngine.dictionary(from: v) }
         if let ended = b.endedBy { info["ended_by"] = ended }
         if (!b.isAppend || info["place"] == nil), let loc = sensors.latestLocation {
@@ -8589,6 +8600,9 @@ final class LiveWitnessBackend: WitnessBackend {
             fallback = [fallback, "without LiDAR"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         }
         store.telemetry.activeFallbackNote = fallback
+        store.updateDepthStepDown(res.requestedDepth.missing(
+            hasRoomDepth: res.hasRoomDepth, hasFaceDepth: res.hasFaceDepth
+        ))
         store.audioRoute = res.audioRoute
         store.focusLocked = res.aeafLocked
         store.reading.aeLocked = res.aeafLocked

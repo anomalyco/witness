@@ -244,7 +244,7 @@ struct LensSwitcherPill: View {
 
 // MARK: - Format Pill
 
-/// "4K 30 · 42m". Opens Controls. A yellow dot means the current settings clash.
+/// "4K 30 · 42m". Opens Controls. A yellow dot flags a settings clash or missing depth.
 struct FormatPill: View {
     let store: WitnessStore
     let action: () -> Void
@@ -263,10 +263,10 @@ struct FormatPill: View {
 
     var body: some View {
         let picture = store.vfLeadCamera.picture
-        let hasClash = store.currentClash != nil
+        let needsAttention = store.currentClash != nil || store.hasActiveDepthStepDown
         Button(action: action) {
             HStack(spacing: 7) {
-                if hasClash {
+                if needsAttention {
                     Circle()
                         .fill(WT.warn)
                         .frame(width: 7, height: 7)
@@ -292,7 +292,7 @@ struct FormatPill: View {
         .buttonStyle(.plain)
         .glassEffect(WT.interactiveGlass, in: .capsule)
         .accessibilityLabel("Video format \(picture)")
-        .accessibilityValue([remaining?.spoken, hasClash ? "Settings need attention" : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue([remaining?.spoken, needsAttention ? "Settings need attention" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint("Opens Controls")
         .accessibilityIdentifier("vf.status_pill")
     }

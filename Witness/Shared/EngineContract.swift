@@ -189,6 +189,29 @@ enum OptionalPermission: String, Sendable {
     case location, motion, speech, photos, externalStorage
 }
 
+/// The depth streams requested by a camera rig or missing from the opened session.
+struct CaptureDepth: Equatable, Sendable {
+    var room = false
+    var face = false
+
+    func missing(hasRoomDepth: Bool, hasFaceDepth: Bool) -> Self {
+        Self(room: room && !hasRoomDepth, face: face && !hasFaceDepth)
+    }
+
+    var streamKeys: [String] {
+        [room ? "room_depth" : nil, face ? "face_depth" : nil].compactMap { $0 }
+    }
+
+    var toast: String? {
+        switch (room, face) {
+        case (true, true): "LiDAR and face depth off for this camera setup"
+        case (true, false): "LiDAR off for this camera setup"
+        case (false, true): "Face depth off for this camera setup"
+        case (false, false): nil
+        }
+    }
+}
+
 /// Observable state shared by the capture engine and the UI.
 /// High-frequency video frames & audio/IMU samples bypass SwiftUI via `frameHub` and `meterHub`.
 @MainActor
@@ -275,6 +298,7 @@ final class WitnessStore {
     var focusPoint: CGPoint?
     var focusLocked: Bool = false
     var hasSecondaryFeed: Bool = false
+    private(set) var lastDepthStepDown = CaptureDepth()
     var activePreviewAspect: CGFloat = 16.0 / 9.0
     var statusToast: String?
 
@@ -381,6 +405,26 @@ final class WitnessStore {
 
     func showToast(_ message: String) {
         statusToast = message
+    }
+
+    // Keep the last camera result across pauses and mode changes so returning doesn't repeat the toast.
+    var hasActiveDepthStepDown: Bool {
+        guard case .avCapture = sessionOwner else { return false }
+        return lastDepthStepDown.room || lastDepthStepDown.face
+    }
+
+    func updateDepthStepDown(_ dropped: CaptureDepth) {
+        guard dropped != lastDepthStepDown else { return }
+        dismissDepthToast()
+        lastDepthStepDown = dropped
+        if case .countdown = phase { return }
+        if !phase.isActivelyRecording, !phase.isWaiting, let message = dropped.toast {
+            showToast(message)
+        }
+    }
+
+    func dismissDepthToast() {
+        if let message = lastDepthStepDown.toast, statusToast == message { statusToast = nil }
     }
 
     func hostTimeNow() -> Double {

@@ -77,6 +77,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var fallbackNote: String?
         var leadRole: String
         var hasSecondaryFeed: Bool
+        var requestedDepth: CaptureDepth
         var hasFaceDepth: Bool
         var hasRoomDepth: Bool
         var previewAspect: CGFloat
@@ -6768,6 +6769,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             fallbackNote: snap.fallbackNote,
             leadRole: snap.lead.rawValue,
             hasSecondaryFeed: snap.eyes.count > 1,
+            requestedDepth: CaptureDepth(room: built?.want.lidar == true, face: built?.want.depth == true),
             hasFaceDepth: snap.faceDepthOut?.connection(with: .depthData) != nil,
             hasRoomDepth: snap.roomDepthOut?.connection(with: .depthData) != nil,
             previewAspect: aspect,

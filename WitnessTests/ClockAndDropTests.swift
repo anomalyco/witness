@@ -177,6 +177,165 @@ struct ClockAndDropTests {
         #expect(!coach.isLearned(.moreLight))
     }
 
+    @Test("A take without the requested room depth warns even without a depth writer")
+    func missingRoomDepth() throws {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: ["room_depth"]))
+        #expect(health.grade == .warn)
+        #expect(health.issues.count == 1)
+        let issue = try #require(health.issues.first)
+        #expect(issue.code == "depth_step_down")
+        #expect(issue.severity == .warn)
+        #expect(issue.stream == "room_depth")
+        #expect(issue.title == "Room depth was on but not recorded")
+        #expect(health.summary == issue.title)
+    }
+
+    @Test("Missing face depth uses the existing front depth name")
+    func missingFaceDepth() throws {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: ["face_depth"]))
+        #expect(health.grade == .warn)
+        #expect(health.issues.count == 1)
+        let issue = try #require(health.issues.first)
+        #expect(issue.code == "depth_step_down")
+        #expect(issue.severity == .warn)
+        #expect(issue.stream == "face_depth")
+        #expect(issue.title == "Front depth was on but not recorded")
+        #expect(health.summary == issue.title)
+    }
+
+    @Test("Losing both depth streams produces two distinct warnings")
+    func missingBothDepthStreams() {
+        let requested = CaptureDepth(room: true, face: true)
+        let dropped = requested.missing(hasRoomDepth: false, hasFaceDepth: false)
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: dropped.streamKeys))
+        #expect(health.grade == .warn)
+        #expect(health.summary == "2 warnings")
+        #expect(health.issues.compactMap(\.stream) == ["room_depth", "face_depth"])
+        #expect(Set(health.issues.map(\.id)).count == 2)
+        #expect(health.issues.allSatisfy { $0.code == "depth_step_down" && $0.severity == .warn })
+    }
+
+    @Test("An empty depth step-down leaves a clean take unchanged")
+    func noMissingDepth() {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: []))
+        #expect(health == HealthEvaluator.evaluate(.init()))
+        #expect(health.grade == .clean)
+        #expect(health.summary == HealthEvaluator.cleanSummary)
+        #expect(health.issues.isEmpty)
+    }
+
+    @Test("A depth warning preserves a worse grade and its summary")
+    func missingDepthWithFailedVideo() {
+        let health = HealthEvaluator.evaluate(.init(mainWrittenFrames: 0, missingDepthStreams: ["room_depth"]))
+        #expect(health.grade == .drops)
+        #expect(health.summary == "No video was recorded")
+        #expect(health.issues.contains { $0.code == "zero_frames" })
+        #expect(health.issues.contains { $0.code == "depth_step_down" && $0.stream == "room_depth" })
+    }
+
+    @Test("Recovery preserves an unfinished take's depth warning")
+    func recoverDepthStepDown() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let url = bundle.appending(path: "info.json")
+        let health = HealthEvaluator.evaluate(.init(unfinished: true, missingDepthStreams: ["room_depth"]))
+        try SafeJSON.writeThrowing([
+            "unfinished": true,
+            "health": health.grade.rawValue,
+            "health_issues": health.issues.compactMap(SafeJSON.dictionary(from:))
+        ] as [String: Any], to: url)
+
+        let report = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(report != nil)
+        let info = try #require(SafeJSON.readDictionary(from: url))
+        let issues = try #require(info["health_issues"] as? [[String: Any]])
+        #expect(issues.contains { $0["code"] as? String == "depth_step_down" && $0["stream"] as? String == "room_depth" })
+        #expect(issues.filter { $0["code"] as? String == "recovered_orphan" }.count == 1)
+    }
+
+    @Test("Only depth connections requested by the active rig can be missing")
+    func requestedCameraDepth() {
+        let gear = Gear.simulatorProfile
+        let frontOnly = Setup { $0.lidar = true; $0.room.on = false }
+        // Toggling LiDAR changes the engine's requested rig only when a rear camera participates.
+        let requestsRoom = !AVCaptureEngine.isSameRig(
+            frontOnly, frontA: true, frontOnly.with { $0.lidar = false }, frontB: true, gear: gear
+        )
+        let front = CaptureDepth(room: requestsRoom, face: frontOnly.depth)
+        #expect(front.missing(hasRoomDepth: false, hasFaceDepth: true).streamKeys.isEmpty)
+
+        let both = frontOnly.with { $0.room.on = true }
+        let requestsBoth = !AVCaptureEngine.isSameRig(
+            both, frontA: true, both.with { $0.lidar = false }, frontB: true, gear: gear
+        )
+        let requested = CaptureDepth(room: requestsBoth, face: both.depth)
+        #expect(requested.missing(hasRoomDepth: false, hasFaceDepth: true).streamKeys == ["room_depth"])
+        #expect(requested.missing(hasRoomDepth: true, hasFaceDepth: false).streamKeys == ["face_depth"])
+        #expect(requested.missing(hasRoomDepth: true, hasFaceDepth: true).streamKeys.isEmpty)
+
+        var smooth = frontOnly
+        VideoQualityPreset.smoothMotion.apply(to: &smooth, gear: gear)
+        let disabled = CaptureDepth(room: smooth.lidar, face: smooth.depth)
+        #expect(disabled.missing(hasRoomDepth: false, hasFaceDepth: false).streamKeys.isEmpty)
+    }
+
+    @Test("Depth warnings follow open results, survive mode returns and stay quiet while recording")
+    @MainActor
+    func depthStepDownFeedback() {
+        let store = WitnessStore()
+        store.sessionOwner = .avCapture(multiCam: true)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == "LiDAR off for this camera setup")
+        #expect(store.hasActiveDepthStepDown)
+        store.dismissDepthToast()
+        store.sessionOwner = .arWorld(purpose: "film")
+        #expect(!store.hasActiveDepthStepDown)
+        store.sessionOwner = .avCapture(multiCam: true)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+        #expect(store.hasActiveDepthStepDown)
+        store.updateDepthStepDown(.init(room: true, face: true))
+        #expect(store.statusToast == "LiDAR and face depth off for this camera setup")
+        store.updateDepthStepDown(.init(face: true))
+        #expect(store.statusToast == "Face depth off for this camera setup")
+        store.updateDepthStepDown(.init())
+        #expect(store.statusToast == nil)
+        #expect(!store.hasActiveDepthStepDown)
+        store.updateDepthStepDown(.init(face: true))
+        #expect(store.statusToast == "Face depth off for this camera setup")
+        store.dismissDepthToast()
+        store.phase = .preparing
+        store.updateDepthStepDown(.init(room: true, face: true))
+        #expect(store.statusToast == nil)
+        store.phase = .recording
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+    }
+
+    @Test("Countdown skips the depth toast without replaying it on return to idle")
+    @MainActor
+    func countdownSkipsDepthToast() {
+        let store = WitnessStore()
+        store.phase = .countdown(3)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown.streamKeys == ["room_depth"])
+        store.phase = .idle
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+    }
+
+    @Test("Dismissing a depth toast preserves an unrelated message")
+    @MainActor
+    func dismissDepthToastKeepsOtherToast() {
+        let store = WitnessStore()
+        store.updateDepthStepDown(.init(face: true))
+        store.showToast("Scan cancelled")
+        store.dismissDepthToast()
+        #expect(store.statusToast == "Scan cancelled")
+    }
+
     @Test("HealthEvaluator flags silent depth gaps without false positives")
     func healthEvaluatorDepthGaps() {
         func stat(

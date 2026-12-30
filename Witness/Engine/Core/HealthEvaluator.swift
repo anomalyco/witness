@@ -244,6 +244,7 @@ enum HealthEvaluator {
         var finalizeFailed: Bool = false
         var mainWrittenFrames: Int? = nil
         var writeErrors: [String] = []
+        var missingDepthStreams: [String] = []
     }
 
     static let cleanSummary = "Good take. No problems found."
@@ -405,6 +406,17 @@ enum HealthEvaluator {
         }
 
         issues.append(contentsOf: depthGapIssues(streamStats: input.streamStats, mainStream: input.mainStream))
+
+        for stream in input.missingDepthStreams {
+            issues.append(HealthIssue(
+                code: "depth_step_down",
+                severity: .warn,
+                title: "\(streamName(stream)) was on but not recorded",
+                detail: "The camera opened without this depth stream.",
+                stream: stream,
+                atSeconds: nil
+            ))
+        }
 
         if input.audioExpected, let peak = input.audioPeakLinear, peak.isFinite, peak < 0.002 {
             issues.append(HealthIssue(
