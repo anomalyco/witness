@@ -187,6 +187,7 @@ enum TakeRecovery {
         for u in remaining where u.pathExtension.lowercased() == "csv" {
             let fn = u.lastPathComponent.lowercased()
             let isDepth = fn.hasSuffix("_depth.csv") || fn.hasSuffix("_depth_confidence.csv")
+                || fn == "room_disparity.csv"
             let binURL = isDepth ? u.deletingPathExtension().appendingPathExtension("bin") : nil
             // Keep the entire index, including its last row, until we have the corresponding data.
             if let binURL, !BundleFile.isRegular(binURL) { continue }

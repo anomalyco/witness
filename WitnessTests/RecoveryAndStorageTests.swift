@@ -42,6 +42,11 @@ struct RecoveryAndStorageTests {
         let depthCSV = WitnessCSV.depth + "\n0,100.0,0,16,4,2,f16\n1,100.03,16,12,4,2,f16\n2,100.06,9223372036854775800,100,4,2,f16\n"
         try Data(depthCSV.utf8).write(to: takeDir.appending(path: "face_depth.csv"))
 
+        // The relative disparity stream has the same index: 1 valid row and 1 orphan row.
+        try Data(repeating: 0x42, count: 4).write(to: takeDir.appending(path: "room_disparity.bin"))
+        let disparityCSV = WitnessCSV.depth + "\n0,100.0,0,4,1,1,disparity_f16\n1,100.03,4,4,1,1,disparity_f16\n"
+        try Data(disparityCSV.utf8).write(to: takeDir.appending(path: "room_disparity.csv"))
+
         // Valid 24-bit WAV whose RIFF and data sizes are then zeroed (simulating crash mid-write) + 1 trailing partial byte.
         let wavURL = audioDir.appending(path: "front.wav")
         let samples = (0..<4800).map { Float(sin(2 * .pi * 440.0 * Double($0) / 48_000.0) * 0.25) }
@@ -72,6 +77,8 @@ struct RecoveryAndStorageTests {
         // Orphan depth rows pruned (including overflow row).
         let fixedDepth = try String(contentsOf: takeDir.appending(path: "face_depth.csv"), encoding: .utf8)
         #expect(fixedDepth.split(separator: "\n").count == 2)
+        let fixedDisparity = try String(contentsOf: takeDir.appending(path: "room_disparity.csv"), encoding: .utf8)
+        #expect(fixedDisparity.split(separator: "\n").count == 2)
 
         // WAV header repaired & partial byte truncated.
         let fixedWAV = try Data(contentsOf: wavURL)
