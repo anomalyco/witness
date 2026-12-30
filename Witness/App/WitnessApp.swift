@@ -828,6 +828,10 @@ struct WitnessApp: App {
 
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("-previz") { backend.setPreviz(true) }
+        // `-look filmic` picks a built-in look the way the picker does.
+        if let i = arguments.firstIndex(of: "-look"), i + 1 < arguments.count {
+            backend.selectLUT(filename: "builtin:\(arguments[i + 1])")
+        }
         if arguments.contains("-prostrip") {
             router.isProStripOn = true
             // Only for this launch.
