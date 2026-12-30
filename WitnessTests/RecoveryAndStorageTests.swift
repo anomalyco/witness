@@ -1439,4 +1439,282 @@ struct RecoveryAndStorageTests {
         #expect(ProjectCatalog.activeProjectID(lastActiveID: "missing", summaries: summaries, now: boundary) == nil)
         #expect(ProjectCatalog.activeProjectID(lastActiveID: empty.id, summaries: summaries, now: date) == nil)
     }
+
+    @Test("Projects move, rename, export and release recordings without invalidating manifests")
+    @MainActor
+    func projectLifecycle() async throws {
+        let root = try makeTempDir()
+        let suite = "projects-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        let files = ProjectStore(documentsRoot: root)
+        let first = try projectBundle(in: root, at: projectMidnight, info: ["script_id": "kitchen"])
+        let second = try projectBundle(in: root, at: projectMidnight.addingTimeInterval(1))
+        for take in [first, second] {
+            let manifest = await ManifestEngine.generate(for: take.url)
+            try #require(manifest.state == .valid)
+        }
+        await backend.refreshLibrary()
+        let project = try #require(await backend.createProject(name: "  Night shoot  "))
+        #expect(project.name == "Night shoot")
+        #expect(files.list() == [project])
+        #expect(store.activeProject?.project == project)
+        #expect(defaults.string(forKey: "witness.activeProject.v1") == project.id)
+        let linked = try #require(await backend.moveRecording(first, toProject: project.id))
+        #expect(linked.projectID == project.id && linked.projectName == project.name)
+        let cleared = try #require(await backend.moveRecording(linked, toProject: nil))
+        #expect(cleared.projectID == nil && cleared.projectName == nil && cleared.scriptID == "kitchen")
+        #expect(store.activeProject?.recordings.isEmpty == true)
+        for take in [cleared, second] {
+            _ = try #require(await backend.moveRecording(take, toProject: project.id))
+        }
+        await backend.setChecklistRow(.lighting, skipped: true, inProject: project.id)
+        await backend.renameProject(id: project.id, to: "Kitchen")
+        #expect(files.list().first?.name == "Kitchen")
+        #expect(store.activeProject?.project.skipped == [.lighting])
+        #expect(store.activeProject?.recordings.count == 2)
+        let archive = try await backend.exportProject(id: project.id)
+        defer { try? FileManager.default.removeItem(at: archive) }
+        let contents = try Data(contentsOf: archive)
+        for take in [first, second] {
+            let data = try #require(SafeJSON.readDictionary(from: take.url.appending(path: "info.json")))
+            #expect(data["project_name"] as? String == "Kitchen")
+            #expect(data["project_id"] as? String == project.id)
+            let report = await ManifestEngine.verify(for: take.url)
+            #expect(report.state == .valid)
+            #expect(contents.range(of: Data("\(take.url.lastPathComponent)/info.json".utf8)) != nil)
+        }
+        await backend.deleteProject(id: project.id, deleteRecordings: false)
+        #expect(files.list().isEmpty && store.activeProjectID == nil)
+        #expect(store.recordings.count == 2)
+        #expect(store.projectSummaries.count == 1 && store.projectSummaries.first?.isImplicit == true)
+        for take in store.recordings {
+            #expect(take.projectID == nil && take.projectName == nil)
+            let report = await ManifestEngine.verify(for: take.url)
+            #expect(report.state == .valid)
+        }
+        let existing = store.projectSummaries.map(\.project)
+        let next = try #require(await backend.createProject(name: " \n "))
+        #expect(next.name == ProjectCatalog.defaultName(for: next.createdAt, existing: existing))
+        _ = try #require(await backend.moveRecording(first, toProject: next.id))
+        await backend.deleteProject(id: next.id, deleteRecordings: true)
+        #expect(!FileManager.default.fileExists(atPath: first.url.path))
+        #expect(FileManager.default.fileExists(atPath: second.url.path))
+        #expect(store.recordings.map(\.id) == [second.id])
+        #expect(files.list().isEmpty && store.activeProjectID == nil)
+    }
+
+    @Test("Selecting a day immediately gives it an ID and changes only the project fields on disk")
+    @MainActor
+    func materializeProjectDay() async throws {
+        let root = try makeTempDir()
+        let suite = "project-day-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        let files = ProjectStore(documentsRoot: root)
+        let takes = try [0.0, 5.0].map { offset in
+            try projectBundle(in: root, at: projectMidnight.addingTimeInterval(offset), info: [
+                "notes": "A", "flagged": true, "script_id": "scene", "custom": ["index": offset]
+            ])
+        }
+        let originals = try takes.map { take in
+            try #require(SafeJSON.readDictionary(from: take.url.appending(path: "info.json")))
+        }
+        for take in takes { _ = await ManifestEngine.generate(for: take.url) }
+        await backend.refreshLibrary()
+        let day = try #require(store.projectSummaries.first)
+        #expect(day.isImplicit && files.list().isEmpty)
+        backend.setActiveProject(id: day.id)
+        let active = try #require(store.activeProject)
+        #expect(!active.isImplicit && active.id != day.id)
+        #expect(active.recordings.count == 2)
+        await backend.refreshLibrary()
+        #expect(files.list().map(\.id) == [active.id])
+        for (take, original) in zip(takes, originals) {
+            var info = try #require(SafeJSON.readDictionary(from: take.url.appending(path: "info.json")))
+            let id = info.removeValue(forKey: "project_id") as? String
+            let name = info.removeValue(forKey: "project_name") as? String
+            #expect(id == active.id && name == day.project.name)
+            #expect(NSDictionary(dictionary: original).isEqual(to: info))
+            let report = await ManifestEngine.verify(for: take.url)
+            #expect(report.state == .valid)
+        }
+        backend.setActiveProject(id: nil)
+        #expect(defaults.string(forKey: "witness.activeProject.v1") == nil)
+        try files.delete(id: active.id)
+        await backend.refreshLibrary()
+        #expect(store.projects.isEmpty && store.projectSummaries.first?.id == active.id)
+        await backend.setChecklistRow(.scan, skipped: true, inProject: active.id)
+        #expect(files.list().first?.id == active.id && files.list().first?.skipped == [.scan])
+        await backend.setChecklistRow(.scan, skipped: false, inProject: active.id)
+        #expect(files.list().first?.skipped.isEmpty == true)
+    }
+
+    @Test("A discarded first capture drops the new project; a later cancellation keeps recorded work")
+    @MainActor
+    func automaticRecordingProjects() async throws {
+        let root = try makeTempDir()
+        let suite = "project-first-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        let files = ProjectStore(documentsRoot: root)
+        var info: [String: Any] = ["format": "witness", "version": 2]
+        let cancelled = try SafeJSON.createBundleFolder(in: root)
+        backend.stampProject(in: &info, at: cancelled)
+        let initial = try #require(store.activeProject)
+        #expect(info["project_id"] as? String == initial.id)
+        #expect(info["project_name"] as? String == initial.project.name)
+        await backend.discardNewBundle(at: cancelled)
+        #expect(files.list().isEmpty && store.activeProjectID == nil && store.projectSummaries.isEmpty)
+        let saved = try SafeJSON.createBundleFolder(in: root)
+        backend.stampProject(in: &info, at: saved)
+        try SafeJSON.writeThrowing(info, to: saved.appending(path: "info.json"))
+        backend.confirmProjectRecording(at: saved)
+        let active = try #require(store.activeProjectID)
+        let other = try SafeJSON.createBundleFolder(in: root)
+        backend.stampProject(in: &info, at: other)
+        #expect(info["project_id"] as? String == active)
+        await backend.discardNewBundle(at: other)
+        await backend.refreshLibrary()
+        #expect(files.list().map(\.id) == [active])
+        #expect(store.activeProject?.recordings.map(\.id) == [saved.path])
+        let reopened = WitnessStore()
+        let next = LiveWitnessBackend(store: reopened, storage: storage, projectDefaults: defaults)
+        await next.refreshLibrary()
+        #expect(reopened.activeProjectID == active)
+        next.setActiveProject(id: nil)
+        await next.refreshLibrary()
+        #expect(reopened.activeProjectID == nil)
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("The scan shutter stamps a new bundle, and a post-take scan keeps its original project")
+    @MainActor
+    func scanRecordingProjects() async throws {
+        let root = try makeTempDir()
+        let suite = "project-scan-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.ntpSync = false
+        store.mode = .scan
+        store.scanSubmode = .lidar
+        store.isFront = true
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        let files = ProjectStore(documentsRoot: root)
+        let previousID = UUID().uuidString
+        let deadline = ContinuousClock.now + .seconds(10)
+
+        backend.triggerPrimaryAction()
+        while store.phase == .preparing && .now < deadline { await Task.yield() }
+        try #require(store.phase == .scanning)
+        let first = store.activeProject
+        let opened = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "witness" }
+        let info = opened.flatMap { SafeJSON.readDictionary(from: $0.appending(path: "info.json")) }
+        backend.cancelPendingAction()
+        while store.phase != .idle && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .idle)
+        let created = try #require(first)
+        #expect(info?["project_id"] as? String == created.id)
+        #expect(info?["project_name"] as? String == created.project.name)
+        #expect(info?["unfinished"] as? Bool == true)
+        #expect(files.list().isEmpty && store.activeProjectID == nil && store.recordings.isEmpty)
+
+        let take = try projectBundle(in: root, at: projectMidnight, info: [
+            "project_id": previousID, "project_name": "Earlier", "parts": ["take"]
+        ])
+        let manifest = await ManifestEngine.generate(for: take.url)
+        try #require(manifest.state == .valid)
+        await backend.refreshLibrary()
+        let current = try #require(await backend.createProject(name: "New shoot"))
+        backend.startPostTakeScan(for: take)
+        #expect(store.appendTarget?.id == take.id && store.toolCapture == .spaceScan)
+        backend.triggerPrimaryAction()
+        while store.phase == .preparing && .now < deadline { await Task.yield() }
+        try #require(store.phase == .scanning)
+        let reopened = SafeJSON.readDictionary(from: take.url.appending(path: "info.json"))
+        backend.cancelPendingAction()
+        while store.phase != .idle && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .idle)
+        #expect(reopened?["project_id"] as? String == previousID)
+        #expect(reopened?["project_name"] as? String == "Earlier")
+        #expect(reopened?["unfinished"] as? Bool == true)
+        #expect(store.activeProjectID == current.id && files.list() == [current])
+        let verified = await ManifestEngine.verify(for: take.url)
+        #expect(verified.state == .valid)
+        backend.pauseForModal(allowPassiveCalibration: false)
+        backend.endToolCapture()
+        #expect(store.appendTarget == nil && store.mode == store.captureMode && store.isFront)
+    }
+
+    @Test("A standalone chart starts a project and closing an empty Guided Set leaves no new project")
+    @MainActor
+    func standaloneRecordingProjects() async throws {
+        let root = try makeTempDir()
+        let suite = "project-chart-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.ntpSync = false
+        store.mode = .hdri
+        store.hdriSubmode = .chart
+        store.isSessionReady = true
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        let files = ProjectStore(documentsRoot: root)
+        let deadline = ContinuousClock.now + .seconds(10)
+        backend.triggerPrimaryAction()
+        // The modal pause is deferred until the standalone capture and its library refresh finish.
+        backend.pauseForModal(allowPassiveCalibration: false)
+        while store.isSessionReady && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!store.isSessionReady && store.phase == .idle)
+        let chart = try #require(store.recordings.first)
+        let saved = try #require(store.activeProject)
+        #expect(chart.hasCleanPlate && chart.projectID == saved.id && chart.projectName == saved.project.name)
+        #expect(saved.recordings.map(\.id) == [chart.id])
+        let report = await ManifestEngine.verify(for: chart.url)
+        #expect(report.state == .valid)
+        backend.endToolCapture()
+        backend.setActiveProject(id: nil)
+        backend.beginToolCapture(.guidedSet)
+        try #require(store.doItAll.active)
+        let empty = try #require(store.doItAll.bundleURL)
+        let info = SafeJSON.readDictionary(from: empty.appending(path: "info.json"))
+        #expect(info?["project_id"] as? String == store.activeProjectID && store.activeProjectID != saved.id)
+        backend.endToolCapture()
+        while store.mode == .doItAll && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.mode == store.captureMode && store.activeProjectID == nil)
+        #expect(!FileManager.default.fileExists(atPath: empty.path))
+        #expect(files.list().map(\.id) == [saved.id] && store.recordings.map(\.id) == [chart.id])
+    }
+    #endif
 }

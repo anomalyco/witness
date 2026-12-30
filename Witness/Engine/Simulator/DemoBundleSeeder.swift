@@ -909,13 +909,24 @@ actor DemoBundleSeeder {
         let need3 = force || !isComplete(u3)
         guard need1 || need2 || need3 else { return }
 
+        let projects = ProjectStore(documentsRoot: root)
+        let id = "44444444-0400-4000-8000-000000000004"
+        let saved = projects.list().first { $0.id == id }
+        let scene = saved ?? Project(
+            id: id, name: "Scene 4", createdAt: SafeJSON.parseBundleDate(from: demo2Name) ?? .now,
+            updatedAt: SafeJSON.parseBundleDate(from: demo1Name) ?? .now
+        )
+        if saved == nil, need1 || need2 {
+            do { try projects.save(scene) }
+            catch { AppLogger.warn("seeder", "Could not save the sample project.") }
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         await withTaskGroup(of: Void.self) { group in
             if need1 {
-                group.addTask { await buildStaged(at: u1, in: root) { await buildSC04AT2(at: $0) } }
+                group.addTask { await buildStaged(at: u1, in: root) { await buildSC04AT2(at: $0, project: scene) } }
             }
             if need2 {
-                group.addTask { await buildStaged(at: u2, in: root) { await buildSC04BT1(at: $0) } }
+                group.addTask { await buildStaged(at: u2, in: root) { await buildSC04BT1(at: $0, project: scene) } }
             }
             if need3 {
                 group.addTask { await buildStaged(at: u3, in: root) { await buildSC03CT4(at: $0) } }
@@ -926,7 +937,7 @@ actor DemoBundleSeeder {
 
     // MARK: - Bundle 1: SC04-A T2 (CLEAN, flagged, 4K 30 · Log 2, full Do-It-All)
 
-    private static func buildSC04AT2(at dir: URL) async {
+    private static func buildSC04AT2(at dir: URL, project: Project) async {
         let fm = FileManager.default
         try? fm.removeItem(at: dir)
         let takeDir = dir.appending(path: "take")
@@ -1132,6 +1143,7 @@ actor DemoBundleSeeder {
 
         let rootInfo: [String: Any] = [
             "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "phone front", "main_video": "take/face.mov",
             "main_camera": "iPhone 18 Pro front camera", "main_lens": "",
             "mode": "Do It All", "wanted": "take", "format_summary": "4K 30 · Log 2",
@@ -1218,7 +1230,7 @@ actor DemoBundleSeeder {
 
     // MARK: - Bundle 2: SC04-B T1 (WARN, Other camera, 4K 30 · Log, 1 exp shift + 1 room-tone spike)
 
-    private static func buildSC04BT1(at dir: URL) async {
+    private static func buildSC04BT1(at dir: URL, project: Project) async {
         let fm = FileManager.default
         try? fm.removeItem(at: dir)
         let takeDir = dir.appending(path: "take")
@@ -1328,6 +1340,7 @@ actor DemoBundleSeeder {
 
         SafeJSON.write([
             "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "other camera",
             "main_camera": "Sony a6700", "main_lens": "Sony 15mm f/1.4 G",
             "mode": "Other camera", "wanted": "take", "format_summary": "4K 30 · Log",

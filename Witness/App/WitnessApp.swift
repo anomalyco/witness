@@ -238,7 +238,6 @@ struct WitnessApp: App {
         }
         #endif
         Self.configureInitialOnboarding(launch: initialStore.launch, router: initialRouter)
-        Self.configureOpeningMode(initialStore)
         _store = State(initialValue: initialStore)
         _router = State(initialValue: initialRouter)
     }
@@ -269,18 +268,6 @@ struct WitnessApp: App {
             router.onboardingStep = .welcome
             router.showOnboarding = true
         }
-    }
-
-    /// Opens straight in the mode the person chose. This runs before the camera starts, so nothing
-    /// switches on screen. Another camera needs no work here: its preset already carries it.
-    @MainActor
-    private static func configureOpeningMode(_ store: WitnessStore) {
-        #if DEBUG || targetEnvironment(simulator)
-        if store.launch.mode != nil || store.launch.setupMode != nil { return }
-        #endif
-        guard store.setupMode.openingMode == .scan else { return }
-        store.mode = .scan
-        store.scanSubmode = store.setupMode.openingScan(gear: store.gear) ?? .room
     }
 
     /// Moves off a scan type this iPhone cannot run, once its hardware is known.

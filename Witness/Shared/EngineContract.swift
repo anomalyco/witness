@@ -141,6 +141,16 @@ protocol WitnessBackend: AnyObject {
     /// Packages multiple script takes into a temporary shareable ZIP archive (for Export Best / Export All).
     func exportScriptTakes(_ bundles: [RecordingBundle], scriptTitle: String, label: String) async throws -> URL
 
+    // Recording projects
+    func refreshProjects() async
+    func setActiveProject(id: String?)
+    @discardableResult func createProject(name: String?) async -> Project?
+    func renameProject(id: String, to name: String) async
+    func deleteProject(id: String, deleteRecordings: Bool) async
+    @discardableResult func moveRecording(_ bundle: RecordingBundle, toProject id: String?) async -> RecordingBundle?
+    func setChecklistRow(_ kind: ProjectChecklistKind, skipped: Bool, inProject id: String) async
+    func exportProject(id: String) async throws -> URL
+
     // LUT library
     func refreshLUTs()
     func importLUT(from url: URL) async throws -> LUTItem
@@ -356,6 +366,14 @@ final class WitnessStore {
 
     // Library, storage, export, offload, recovery
     var recordings: [RecordingBundle] = []
+    var projects: [Project] = []
+    var projectSummaries: [ProjectSummary] = []
+    /// Nil means the next new recording starts a project.
+    var activeProjectID: String?
+    var activeProject: ProjectSummary? {
+        guard let activeProjectID else { return nil }
+        return projectSummaries.first { $0.id == activeProjectID }
+    }
     var isLoadingLibrary: Bool = false
     var latestThumbnail: UIImage?
     var autoSaveProgress: Double? // observable (fixes v1 Saver bug!)

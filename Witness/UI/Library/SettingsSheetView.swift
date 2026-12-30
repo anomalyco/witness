@@ -75,9 +75,7 @@ struct SettingsSheetView: View {
     // MARK: - Setup
 
     private var setupChoices: [AppSetupMode] {
-        AppSetupMode.allCases.filter { mode in
-            mode != .scan || store.isSimulated || !store.didDiscoverGear || !store.scanChoices.isEmpty
-        }
+        AppSetupMode.allCases.filter { $0 != .scan }
     }
 
     private var setupSection: some View {

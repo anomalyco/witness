@@ -118,10 +118,11 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Subsystems
 
-    private unowned let store: WitnessStore
+    unowned let store: WitnessStore
     private let clockSync = ClockSync()
     private let coordinator = SessionCoordinator()
-    private let storage = StorageManager()
+    private let storage: StorageManager
+    var projectState: ProjectState
     private let lutLibrary = LUTLibrary()
     private let coach = CoachEngine()
     private let syncTone = SyncTonePlayer()
@@ -179,9 +180,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     /// Where to return when a job opened from Tools ends.
     private struct ToolOrigin {
-        var mode: CaptureMode
         var scan: ScanSubmode
-        var hdri: HDRISubmode
         var isFront: Bool
     }
 
@@ -496,8 +495,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Init / Deinit
 
-    init(store: WitnessStore) {
+    init(store: WitnessStore, storage: StorageManager = StorageManager(), projectDefaults: UserDefaults = .standard) {
         self.store = store
+        self.storage = storage
+        self.projectState = ProjectState(files: ProjectStore(documentsRoot: storage.internalRoot), defaults: projectDefaults)
         let sensors = SensorEngine(meterHub: store.meterHub)
         self.sensors = sensors
         self.audioTools = AudioToolsEngine(meterHub: store.meterHub)
@@ -562,6 +563,7 @@ final class LiveWitnessBackend: WitnessBackend {
             UserDefaults.standard.removeObject(forKey: Self.acamDefaultsKey)
             UserDefaults.standard.removeObject(forKey: Self.slateDefaultsKey)
             UserDefaults.standard.removeObject(forKey: Self.activeScriptDefaultsKey)
+            projectState.defaults.removeObject(forKey: Self.activeProjectDefaultsKey)
             UserDefaults.standard.removeObject(forKey: BothCamerasPreference.defaultsKey)
             store.recordBothCameras = BothCamerasPreference.saved()
             store.activeScriptID = nil
@@ -691,10 +693,14 @@ final class LiveWitnessBackend: WitnessBackend {
             let gear = await GearDiscovery.discover(gearPath: gearPath)
             guard let self else { return gear }
             self.store.gear = gear
+            self.rebuildProjectSummaries()
             self.store.didDiscoverGear = true
             self.isDiscoveringGear = false
             self.gearDiscoveryTask = nil
             self.audioTools.updateCapabilities(supportsFOA: gear.supportsFOA, supportsStereo: gear.supportsStereoAudio)
+            if self.store.mode == .scan, !self.canOpenScan(self.store.scanSubmode) {
+                self.returnFromTool(to: self.toolOrigin ?? self.defaultToolOrigin())
+            }
             self.settleCaptureMode()
             if let pending = self.pendingSetupMode {
                 // Every caller reconciles after discovery, so the cameras still open only once.
@@ -722,11 +728,7 @@ final class LiveWitnessBackend: WitnessBackend {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    private func isBundleExcludedFromRecovery(_ url: URL) -> Bool {
-        let p = Self.normalizedPath(url)
-        if finalizingBundlePaths.contains(p) || recoveringBundlePaths.contains(p) || sideCaptureJournals[p] != nil {
-            return true
-        }
+    func isBundleExcludedFromRecovery(_ url: URL) -> Bool {
         let liveURLs: [URL?] = [
             activeBundle?.url,
             activeAudioTargetBundleURL,
@@ -735,6 +737,13 @@ final class LiveWitnessBackend: WitnessBackend {
             activeRoomPlanBundleURL,
             store.appendTarget?.url,
         ]
+        // Selecting a day can check many recordings; avoid resolving their paths on an idle camera.
+        if finalizingBundlePaths.isEmpty, recoveringBundlePaths.isEmpty, sideCaptureJournals.isEmpty,
+           liveURLs.allSatisfy({ $0 == nil }) { return false }
+        let p = Self.normalizedPath(url)
+        if finalizingBundlePaths.contains(p) || recoveringBundlePaths.contains(p) || sideCaptureJournals[p] != nil {
+            return true
+        }
         for candidate in liveURLs {
             if let candidate, Self.normalizedPath(candidate) == p { return true }
         }
@@ -1516,6 +1525,7 @@ final class LiveWitnessBackend: WitnessBackend {
             showBlockedTransitionToast(action: "switching modes")
             return
         }
+        if mode == .scan, store.didDiscoverGear, !canOpenScan(store.scanSubmode) { return }
         let prev = store.mode
         guard prev != mode else { return }
 
@@ -1648,11 +1658,20 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    private func canOpenScan(_ sub: ScanSubmode) -> Bool {
+        guard store.gear.supports(sub) else {
+            store.showToast("\(ToolCapture.scan(sub).title) isn't available on this iPhone")
+            return false
+        }
+        return true
+    }
+
     func selectScanSubmode(_ sub: ScanSubmode) {
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching scan modes")
             return
         }
+        if store.didDiscoverGear, !canOpenScan(sub) { return }
         let prevSub = store.scanSubmode
         guard prevSub != sub else { return }
         let hadError = (store.sessionError != nil)
@@ -1661,6 +1680,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.sessionError = nil
         if store.mode == .scan {
             detachLeavingSpatialPreviews(fromMode: store.mode, fromScan: prevSub)
+            refreshScanStage()
             store.focusPoint = nil
             resetLockUIState()
             store.frameHub.clearAll()
@@ -1710,25 +1730,25 @@ final class LiveWitnessBackend: WitnessBackend {
     func selectViewfinderMode(_ mode: ViewfinderMode) {
         switch mode {
         case .capture:
+            if store.toolCapture != nil { endToolCapture(); return }
             guard store.mode != .take, store.mode != .dual else { return }
             selectMode(store.captureMode)
         case .scan:
-            selectMode(.scan)
+            beginToolCapture(.scan(store.scanSubmode))
         case .light:
-            if store.mode == .hdri {
-                selectHDRISubmode(.probe)
-            } else {
-                enterHDRI(.probe)
-            }
+            beginToolCapture(.hdri)
         }
     }
 
-    /// Opens a Light sub-mode with a single session change.
-    private func enterHDRI(_ sub: HDRISubmode) {
-        if !store.doItAll.active, canTransitionSession(allowCancelCountdown: true) {
-            store.hdriSubmode = sub
+    private func enterScan(_ sub: ScanSubmode) {
+        guard canOpenScan(sub) else { return }
+        if store.mode == .scan {
+            selectScanSubmode(sub)
+        } else {
+            store.scanSubmode = sub
+            store.scanProgress = ScanProgress()
+            selectMode(.scan)
         }
-        selectMode(.hdri) // Explains itself when something is still running.
     }
 
     private func captureSnapshot() -> CaptureSnapshot {
@@ -1833,6 +1853,7 @@ final class LiveWitnessBackend: WitnessBackend {
             showBlockedTransitionToast(action: "changing setup")
             return
         }
+        let mode: AppSetupMode = mode == .scan ? .solo : mode
         store.setupMode = mode
         guard store.didDiscoverGear else {
             pendingSetupMode = mode
@@ -1870,7 +1891,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let scan = mode.openingScan(gear: gear)
         if let scan { store.scanSubmode = scan }
         store.scanProgress = ScanProgress()
-        store.mode = mode.openingMode == .scan && scan != nil ? .scan : store.captureMode
+        store.mode = store.captureMode
         store.isFront = false
         publishCaptureChange(from: old)
         AppLogger.info("session", "setup -> \(mode.rawValue) (mode=\(store.mode.rawValue), preset=\(mode.wayID))")
@@ -1887,26 +1908,24 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         // Going from one tool to another still returns to where the first one started.
-        if store.toolCapture == nil || toolOrigin == nil {
-            toolOrigin = ToolOrigin(
-                mode: store.toolCapture == nil && store.mode != .audio ? store.mode : store.captureMode,
-                scan: store.scanSubmode,
-                hdri: .probe,
-                isFront: store.isFront
-            )
-        }
+        let origin = toolOrigin ?? defaultToolOrigin()
         switch tool {
         case .guidedSet:
             startDoItAll()
-            if store.toolCapture == nil { toolOrigin = nil }
-        case .cleanPlate, .chart:
-            let sub: HDRISubmode = tool == .chart ? .chart : .cleanPlate
+        case .roomScan: enterScan(.room)
+        case .spaceScan: enterScan(.lidar)
+        case .objectScan: enterScan(.object)
+        case .faceScan: enterScan(.face)
+        case .hdri, .cleanPlate, .chart:
+            let sub: HDRISubmode = tool == .hdri ? .probe : (tool == .chart ? .chart : .cleanPlate)
             if store.mode == .hdri {
                 selectHDRISubmode(sub)
             } else {
-                enterHDRI(sub)
+                store.hdriSubmode = sub
+                selectMode(.hdri)
             }
         }
+        if store.toolCapture == tool { toolOrigin = origin }
     }
 
     func endToolCapture() {
@@ -1924,29 +1943,28 @@ final class LiveWitnessBackend: WitnessBackend {
             showBlockedTransitionToast(action: "closing this tool")
             return
         }
-        let origin = toolOrigin ?? defaultToolOrigin()
-        if origin.mode == .hdri, store.mode == .hdri {
-            toolOrigin = nil
-            selectHDRISubmode(origin.hdri)
-            return
-        }
-        returnFromTool(to: origin)
+        returnFromTool(to: toolOrigin ?? defaultToolOrigin())
         restartForCaptureChange()
     }
 
     private func defaultToolOrigin() -> ToolOrigin {
-        ToolOrigin(mode: store.captureMode, scan: store.scanSubmode, hdri: .probe, isFront: store.isFront)
+        ToolOrigin(scan: store.scanSubmode, isFront: store.isFront)
     }
 
     /// Puts the mode, scan type and cameras back. The caller restarts the session.
     private func returnFromTool(to origin: ToolOrigin) {
         let old = captureSnapshot()
+        let previousScan = store.scanSubmode
+        if activeHDRIBundleURL != nil || store.mode == .hdri { resetHDRISession() }
         toolOrigin = nil
+        store.appendTarget = nil
         store.scanSubmode = origin.scan
-        store.hdriSubmode = origin.hdri
+        store.hdriSubmode = .probe
+        restoreCameraPreset()
         store.isFront = store.setup.beside ? false : origin.isFront
         // Record Both Cameras may have changed while the tool was open.
-        store.mode = origin.mode == .take || origin.mode == .dual ? store.captureMode : origin.mode
+        store.mode = store.captureMode
+        detachLeavingSpatialPreviews(fromMode: old.mode, fromScan: previousScan)
         publishCaptureChange(from: old)
     }
 
@@ -2193,6 +2211,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     func selectWay(_ wayID: String) {
         guard canTransitionSession(allowCancelCountdown: true) else { return }
+        if store.ways.all.first(where: { $0.id == wayID })?.setup.what == .scan, !canOpenScan(.lidar) { return }
         let old = store.setup
         store.ways.select(wayID)
         if store.setup.beside {
@@ -3497,7 +3516,10 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func startAppendCapture(into bundle: RecordingBundle, mode: CaptureMode, submode: String?) {
-        guard canTransitionSession() else { return }
+        guard canTransitionSession() else {
+            showBlockedTransitionToast(action: "adding to a recording")
+            return
+        }
         guard !store.doItAll.active else {
             store.showToast("End Guided Set Capture first")
             return
@@ -3506,27 +3528,27 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("That recording is no longer available")
             return
         }
-        store.postTakeBanner = nil
-        // Ensure any existing `scan_shares_space` is cleared once a new scan/take is appended after pause/reset.
-        lastARSessionActive = false
-        if let sub = submode?.lowercased() {
-            switch mode {
-            case .scan:
-                if let s = ScanSubmode(rawValue: sub) { store.scanSubmode = s }
-            case .hdri:
-                if let s = HDRISubmode(rawValue: sub) { store.hdriSubmode = s }
-            case .audio:
-                if let s = AudioSubmode(rawValue: sub) { store.audioSubmode = s }
-            default: break
-            }
-        }
-        if store.mode == mode {
-            reconcileSession(forceRestart: true)
+        let sub = submode?.lowercased()
+        if mode == .scan || mode == .hdri {
+            let scan = sub.flatMap(ScanSubmode.init(rawValue:)) ?? store.scanSubmode
+            let hdri = sub.flatMap(HDRISubmode.init(rawValue:)) ?? .probe
+            guard let job = ToolCapture.current(mode: mode, scan: scan, hdri: hdri) else { return }
+            beginToolCapture(job)
+            guard store.toolCapture == job else { return }
+            if let current = activeHDRIBundleURL, !Self.sameBundleURL(current, bundle.url) { resetHDRISession() }
         } else {
-            selectMode(mode)
+            if mode == .audio, let sub, let audio = AudioSubmode(rawValue: sub) { store.audioSubmode = audio }
+            if store.mode == mode {
+                reconcileSession(forceRestart: true)
+            } else {
+                selectMode(mode)
+            }
         }
         guard WitnessStore.keepsAppendTarget(from: mode, to: store.mode) else { return }
         store.appendTarget = bundle
+        store.postTakeBanner = nil
+        // Ensure any existing `scan_shares_space` is cleared once a new scan/take is appended after pause/reset.
+        lastARSessionActive = false
         store.showToast("Adding to \(bundle.slateCode ?? bundle.name)")
     }
 
@@ -3551,6 +3573,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let steps = store.doItAll.availableSteps(for: store.gear)
         do {
             let b = try openOrReuseBundle(modeName: "Do It All", wanted: "take", forceNew: forceNew)
+            if !b.isAppend { writeBundleInfo(b, unfinished: true) }
             doItAllGeneration &+= 1
             lastMatchedExposure = nil
             hdriEngine.setMatchedExposure(nil)
@@ -4410,10 +4433,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 activeBundle = nil
                 store.activeBundleName = nil
             }
-            let orphanURL = b.url
-            await Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: orphanURL)
-            }.value
+            await discardNewBundle(at: b.url)
         }
     }
 
@@ -4735,6 +4755,7 @@ final class LiveWitnessBackend: WitnessBackend {
             isAppend: false, mainKind: wanted == "scan" ? "" : mainKind,
             modeName: modeName, wanted: wanted
         )
+        stampProject(in: &b.existingInfo, at: url)
         b.journal = try? TakeJournal(bundleURL: url, append: false)
         b.journal?.record(.begin, fields: ["bundle_id": bid, "mode": modeName, "main": b.mainKind])
         b.eventsWriter = try? AsyncTableWriter(url: url.appending(path: "events.csv"), header: WitnessCSV.events, append: false)
@@ -4866,6 +4887,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         guard FileManager.default.fileExists(atPath: url.path) else {
             await closingJournal?.closeWithoutCommit()
+            if effectiveIsNew && shouldClose { await discardNewBundle(at: url) }
             return
         }
         if !succeeded && effectiveIsNew && shouldClose {
@@ -4874,9 +4896,7 @@ final class LiveWitnessBackend: WitnessBackend {
             }.value
             if isEmpty {
                 await closingJournal?.closeWithoutCommit()
-                await Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: url)
-                }.value
+                await discardNewBundle(at: url)
                 return
             }
         }
@@ -4893,6 +4913,7 @@ final class LiveWitnessBackend: WitnessBackend {
             ])
         }
         guard shouldClose else { return }
+        if effectiveIsNew { confirmProjectRecording(at: url) }
         let hasManifest = FileManager.default.fileExists(atPath: url.appending(path: ManifestEngine.filename).path)
         let pathsToSync: [String]? = relPaths.map { Array(Set($0 + ["info.json", "journal.jsonl"])).sorted() }
         if succeeded {
@@ -4947,6 +4968,7 @@ final class LiveWitnessBackend: WitnessBackend {
             "date": SafeJSON.isoString(), "storage_kind": resolved.isExternal ? "external" : "internal",
             "recovered": false, "unfinished": true, "flagged": false, "notes": "",
         ]
+        stampProject(in: &info, at: url)
         #if targetEnvironment(simulator)
         info["is_simulated"] = true
         #endif
@@ -5297,6 +5319,14 @@ final class LiveWitnessBackend: WitnessBackend {
         await b.eventsWriter?.close()
         await b.rideWriter?.close()
         _ = clockSync.endSession()
+        if !b.isAppend, b.parts.isEmpty,
+           await Task.detached(priority: .utility, operation: { [url = b.url] in Self.isStandaloneBundleEmpty(url) }).value {
+            await b.journal?.closeWithoutCommit()
+            await discardNewBundle(at: b.url)
+            store.phase = .idle
+            return
+        }
+        if !b.isAppend { confirmProjectRecording(at: b.url) }
         let clockSyncURL = b.url.appending(path: "clock_sync.json")
         if !b.isAppend || !FileManager.default.fileExists(atPath: clockSyncURL.path) {
             clockSync.writeReport(to: b.url)
@@ -6820,6 +6850,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #if targetEnvironment(simulator)
         let res = await LensCalibrationEngine.runCalibration(documentsURL: storage.internalRoot)
         store.calibrations = res.summaries
+        rebuildProjectSummaries()
         store.calibrationNote = res.note
         store.isCalibrating = false
         #else
@@ -6885,6 +6916,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let res = await runTask.value
         store.calibrations = res.summaries
+        rebuildProjectSummaries()
         store.calibrationNote = res.note
         store.isCalibrating = false
         guard await coordinator.currentOwner == .lensCalibration else { return }
@@ -7380,10 +7412,15 @@ final class LiveWitnessBackend: WitnessBackend {
         libraryRefreshGeneration &+= 1
         let gen = libraryRefreshGeneration
         store.isLoadingLibrary = true
+        _ = await projectState.write?.result
         let roots = storage.connectedRoots()
         let list = await BundleLibrary.scan(roots: roots, excluding: activeBundle?.url)
         guard libraryRefreshGeneration == gen else { return }
+        let projects = await readProjectFiles()
+        guard libraryRefreshGeneration == gen else { return }
         store.recordings = list
+        rebuildProjectSummaries(projects: projects)
+        restoreActiveProjectIfNeeded()
         store.isLoadingLibrary = false
         pruneMissingBundleState(knownRecordings: list)
         if let first = list.first {
@@ -7414,9 +7451,14 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func deleteRecording(_ bundle: RecordingBundle) async {
+        if await removeRecording(bundle) { await refreshLibrary() }
+    }
+
+    /// Project deletion shares the capture guards and does one library refresh for the whole group.
+    func removeRecording(_ bundle: RecordingBundle) async -> Bool {
         if let ab = activeBundle, Self.sameBundleURL(ab.url, bundle.url) {
             store.showToast("Stop recording before deleting this take")
-            return
+            return false
         }
         let normPath = Self.normalizedPath(bundle.url)
         let isLiveSideCapture = finalizingBundlePaths.contains(normPath)
@@ -7427,7 +7469,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 .contains { Self.sameBundleURL($0, bundle.url) }
         if isLiveSideCapture {
             store.showToast("Wait for capture to finish before deleting this take")
-            return
+            return false
         }
         if let expURL = exportBundleURL, Self.sameBundleURL(expURL, bundle.url) {
             cancelExport()
@@ -7445,11 +7487,11 @@ final class LiveWitnessBackend: WitnessBackend {
         if let deleteError {
             AppLogger.error("library", "delete failed for \(bundle.name): \(deleteError.localizedDescription)")
             store.showToast("Could not delete \(bundle.name): \(deleteError.localizedDescription)")
-            return
+            return false
         }
         cleanupStateForRemovedBundle(id: bundle.id, url: bundle.url)
         refreshStorageAfterChange()
-        await refreshLibrary()
+        return true
     }
 
     func deleteEmptyRecordings() async -> Int {
@@ -9509,17 +9551,19 @@ final class LiveWitnessBackend: WitnessBackend {
         })
     }
 
-    /// Mirrors selectWay's mode and facing sync for the preset restored by Ways.
+    /// Legacy room-only presets would make even the camera shutter start a scan.
+    private func restoreCameraPreset() {
+        guard store.setup.what == .scan else { return }
+        store.ways.select(store.setupMode.wayID)
+        if store.setup.what == .scan { store.ways.setup.what = .take }
+    }
+
     private func syncRestoredPreset() {
+        restoreCameraPreset()
         if store.setup.beside {
             store.isFront = false
         } else if store.ways.chosen == "talk" {
             store.isFront = true
-        }
-        // The setup may already have opened Scan with its own scan type.
-        if store.setup.what == .scan, store.mode != .scan {
-            store.mode = .scan
-            store.scanSubmode = .lidar
         }
         settleCaptureMode()
     }

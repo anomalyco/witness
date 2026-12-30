@@ -425,4 +425,78 @@ struct ContractSmokeTests {
         let restored = PrompterEngine(defaults: defaults)
         #expect(restored.state.words == ["Read", "this"])
     }
+
+    @Test("Retired Scan setups and room-only preferences open in the camera")
+    func savedScanSetup() throws {
+        let suite = "setup-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("room", forKey: "way")
+        #expect(AppSetupMode.saved(in: defaults) == .solo)
+        defaults.set("scan", forKey: AppSetupMode.defaultsKey)
+        #expect(AppSetupMode.saved(in: defaults) == .solo)
+        #expect(AppSetupMode.scan.openingMode == .capture)
+        AppSetupMode.companion.save(in: defaults)
+        #expect(AppSetupMode.saved(in: defaults) == .companion)
+    }
+
+    @Test("Every scan and lighting submode identifies its own viewfinder job")
+    func toolCaptureMapping() {
+        let scans: [ScanSubmode: ToolCapture] = [
+            .room: .roomScan, .lidar: .spaceScan, .object: .objectScan, .face: .faceScan
+        ]
+        let lighting: [HDRISubmode: ToolCapture] = [.probe: .hdri, .cleanPlate: .cleanPlate, .chart: .chart]
+        for mode in CaptureMode.allCases {
+            for scan in ScanSubmode.allCases {
+                for hdri in HDRISubmode.allCases {
+                    let expected: ToolCapture? = switch mode {
+                    case .take, .dual, .audio: nil
+                    case .doItAll: .guidedSet
+                    case .scan: scans[scan]
+                    case .hdri: lighting[hdri]
+                    }
+                    #expect(ToolCapture.current(mode: mode, scan: scan, hdri: hdri) == expected)
+                }
+            }
+        }
+    }
+
+    #if DEBUG || targetEnvironment(simulator)
+    @Test("Jobs return to the original camera and refuse unsupported or busy transitions")
+    @MainActor
+    func viewfinderJobs() throws {
+        let suite = "jobs-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.gear = .simulatorProfile
+        store.mode = store.captureMode
+        store.isFront = true
+        let backend = LiveWitnessBackend(store: store, projectDefaults: defaults)
+        backend.pauseForModal(allowPassiveCalibration: false)
+        for job in ToolCapture.allCases where job != .guidedSet {
+            backend.beginToolCapture(job)
+            #expect(store.toolCapture == job)
+            backend.endToolCapture()
+            #expect(store.mode == store.captureMode && store.isFront && store.toolCapture == nil)
+        }
+        backend.selectViewfinderMode(.scan)
+        #expect(store.toolCapture == .spaceScan)
+        store.phase = .scanning
+        backend.endToolCapture()
+        #expect(store.toolCapture == .spaceScan && store.statusToast != nil)
+        store.phase = .idle
+        backend.selectViewfinderMode(.light)
+        #expect(store.toolCapture == .hdri)
+        backend.endToolCapture()
+        store.gear = .simulatorBaseProfile
+        store.statusToast = nil
+        backend.beginToolCapture(.spaceScan)
+        #expect(store.toolCapture == nil && store.statusToast != nil)
+        store.phase = .recording
+        backend.beginToolCapture(.hdri)
+        #expect(store.mode == store.captureMode && store.isFront)
+    }
+    #endif
 }

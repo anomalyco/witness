@@ -9,12 +9,10 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Saved choice, or the closest match for people who used Witness before this choice existed.
     static func saved(in defaults: UserDefaults = .standard) -> AppSetupMode {
-        if let raw = defaults.string(forKey: defaultsKey), let mode = AppSetupMode(rawValue: raw) { return mode }
-        switch defaults.string(forKey: "way") {
-        case "other": return .companion
-        case "room": return .scan
-        default: return .solo
+        if let raw = defaults.string(forKey: defaultsKey), let mode = AppSetupMode(rawValue: raw) {
+            return mode == .scan ? .solo : mode
         }
+        return defaults.string(forKey: "way") == "other" ? .companion : .solo
     }
 
     func save(in defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.defaultsKey) }
@@ -44,7 +42,7 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Built-in preset that carries this setup.
     var wayID: String { self == .companion ? "other" : "go" }
-    var openingMode: ViewfinderMode { self == .scan ? .scan : .capture }
+    var openingMode: ViewfinderMode { .capture }
 
     /// First supported scan type for this setup; nil when the iPhone cannot scan.
     func openingScan(gear: Gear) -> ScanSubmode? {
@@ -98,6 +96,7 @@ enum ViewfinderMode: String, CaseIterable, Identifiable, Sendable {
 /// Jobs opened from Tools that borrow the viewfinder and hide the mode strip until they end.
 enum ToolCapture: String, CaseIterable, Identifiable, Sendable {
     case guidedSet, cleanPlate, chart
+    case roomScan, spaceScan, objectScan, faceScan, hdri
 
     var id: String { rawValue }
     var title: String {
@@ -105,6 +104,34 @@ enum ToolCapture: String, CaseIterable, Identifiable, Sendable {
         case .guidedSet: "Guided Set Capture"
         case .cleanPlate: "Clean Plate"
         case .chart: "Color Chart"
+        case .roomScan: "Room Scan"
+        case .spaceScan: "3D Scan"
+        case .objectScan: "Object Scan"
+        case .faceScan: "Face Scan"
+        case .hdri: "HDRI"
+        }
+    }
+
+    static func scan(_ submode: ScanSubmode) -> ToolCapture {
+        switch submode {
+        case .room: .roomScan
+        case .lidar: .spaceScan
+        case .object: .objectScan
+        case .face: .faceScan
+        }
+    }
+
+    static func current(mode: CaptureMode, scan: ScanSubmode, hdri: HDRISubmode) -> ToolCapture? {
+        switch mode {
+        case .take, .dual, .audio: nil
+        case .doItAll: .guidedSet
+        case .scan: .scan(scan)
+        case .hdri:
+            switch hdri {
+            case .probe: .hdri
+            case .cleanPlate: .cleanPlate
+            case .chart: .chart
+            }
         }
     }
 }
@@ -353,13 +380,7 @@ extension WitnessStore {
 
     /// The tool that currently owns the viewfinder, if any.
     var toolCapture: ToolCapture? {
-        if mode == .doItAll { return .guidedSet }
-        guard mode == .hdri else { return nil }
-        switch hdriSubmode {
-        case .probe: return nil
-        case .cleanPlate: return .cleanPlate
-        case .chart: return .chart
-        }
+        ToolCapture.current(mode: mode, scan: scanSubmode, hdri: hdriSubmode)
     }
 
     /// How Capture films by default: `.dual` records both cameras, `.take` only the one in focus.
