@@ -371,6 +371,43 @@ struct OffloadAndMovieWriterTests {
         #expect(deg2 == 180)
     }
 
+    @Test("MovieWriter patches only video tkhd matrices even when timecode has nonzero dimensions")
+    func patchOnlyVideoTrack() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func words(_ values: [Int32]) -> Data {
+            values.map { $0.bigEndian }.withUnsafeBytes { Data($0) }
+        }
+        func box(_ type: String, _ payload: Data) -> Data {
+            words([Int32(8 + payload.count)]) + Data(type.utf8) + payload
+        }
+        let one: Int32 = 1 << 16
+        let identity = words([one, 0, 0, 0, one, 0, 0, 0, 1 << 30])
+        let rotated = words([0, one, 0, -one, 0, 0, 180 * one, 0, 1 << 30])
+        func track(_ handler: String, id: Int32, matrix: Data) -> Data {
+            let header = words([3, 0, 0, id, 0, 0, 0, 0, 0, 0]) // v0 tkhd, matrix at byte 40
+            let tkhd = box("tkhd", header + matrix + words([320 * one, 180 * one]))
+            let component = handler == "tmcd" ? Data("mhlr".utf8) : words([0])
+            let hdlr = box("hdlr", words([0]) + component + Data(handler.utf8) + Data(count: 13))
+            return box("trak", tkhd + box("mdia", hdlr))
+        }
+
+        let timecode = track("tmcd", id: 1, matrix: identity)
+        let timecodeURL = dir.appending(path: "timecode.mov")
+        let timecodeOnly = box("moov", timecode)
+        try timecodeOnly.write(to: timecodeURL)
+        #expect(!MovieWriter.patchTKHDTransform(url: timecodeURL, clockwiseDegrees: 90))
+        let unchanged = try Data(contentsOf: timecodeURL)
+        #expect(unchanged == timecodeOnly)
+
+        let mixedURL = dir.appending(path: "mixed.mp4")
+        try box("moov", timecode + track("vide", id: 2, matrix: identity)).write(to: mixedURL)
+        #expect(MovieWriter.patchTKHDTransform(url: mixedURL, clockwiseDegrees: 90))
+        let patched = try Data(contentsOf: mixedURL)
+        #expect(patched == box("moov", timecode + track("vide", id: 2, matrix: rotated)))
+    }
+
     @Test("BundleLibrary repairs legacy v1 phone back tkhd rotation using back rotation (not front)")
     func legacyPhoneBackRotationRepair() async throws {
         let dir = try makeTempDir()

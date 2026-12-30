@@ -1270,7 +1270,12 @@ final class MovieWriter: @unchecked Sendable {
         var patchedAny = false
         for moov in findBoxes(named: "moov", in: 0..<fileEnd) {
             for trak in findBoxes(named: "trak", in: moov) {
-                guard let tkhd = findBoxes(named: "tkhd", in: trak).first else { continue }
+                guard let mdia = findBoxes(named: "mdia", in: trak).first,
+                      let hdlr = findBoxes(named: "hdlr", in: mdia).first,
+                      hdlr.upperBound - hdlr.lowerBound >= 12,
+                      let handlerType = readBytes(at: hdlr.lowerBound + 8, count: 4),
+                      handlerType.elementsEqual("vide".utf8),
+                      let tkhd = findBoxes(named: "tkhd", in: trak).first else { continue }
                 let payloadLen = tkhd.upperBound - tkhd.lowerBound
                 // Bounded read: valid tkhd payload is strictly 84 bytes (v0) or 96 bytes (v1).
                 guard payloadLen == 84 || payloadLen == 96 else { continue }
@@ -1284,7 +1289,7 @@ final class MovieWriter: @unchecked Sendable {
                 let hFixed = readBE(payload[(matrixOffset + 40)..<(matrixOffset + 44)])
                 let width = Int(wFixed >> 16)
                 let height = Int(hFixed >> 16)
-                // Audio/metadata tracks have 0x0; also bound to 16.16 signed fixed-point range.
+                // Bound dimensions to the positive signed 16.16 fixed-point range.
                 guard width > 0, height > 0, width <= 32_767, height <= 32_767 else { continue }
 
                 let t = TurnMath.transform(clockwiseDegrees: clockwiseDegrees, width: width, height: height)
