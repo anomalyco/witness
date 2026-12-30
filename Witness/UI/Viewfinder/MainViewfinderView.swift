@@ -1265,10 +1265,14 @@ struct MainViewfinderView: View {
     private func activePreviewSurface(config: ViewfinderRenderConfig, enableScope: Bool) -> some View {
         if !store.survey.active && store.mode == .scan && store.scanSubmode == .object, let session = store.objectCaptureSession {
             ObjectCaptureView(session: session)
+                .id(session.id)
+                .transition(.identity)
         } else if !store.survey.active && store.mode == .scan && store.scanSubmode == .room, let rcv = store.roomCaptureView {
             HostedUIView(view: rcv)
+                .transition(.identity)
         } else if shouldHostNativeARPreview, let arv = store.arPreviewView {
             HostedUIView(view: arv)
+                .transition(.identity)
         } else {
             MetalViewfinderView(
                 frameHub: store.frameHub,
