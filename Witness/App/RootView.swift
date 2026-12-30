@@ -285,6 +285,13 @@ struct RootView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+        case .projects:
+            // Filled in by the projects screens; the case exists so the camera can already open it.
+            Text("Projects")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(WT.sheet)
+                .presentationDetents(halfSheetDetents)
+                .presentationDragIndicator(.visible)
         case .library:
             libraryStack
                 .presentationDetents([.large])
@@ -480,7 +487,7 @@ struct RootView: View {
         switch sheet {
         case .library, .export:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .offload,
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .projects, .offload,
              .settings, .feedback:
             false
         }

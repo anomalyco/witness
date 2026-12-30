@@ -126,6 +126,7 @@ enum ActiveSheet: Identifiable, Equatable {
     case prompter
     case scripts
     case scriptImport(PendingScriptImport)
+    case projects
     case library
     case export(RecordingBundle)
     case offload(RecordingBundle?)
@@ -142,6 +143,7 @@ enum ActiveSheet: Identifiable, Equatable {
         case .prompter: "prompter"
         case .scripts: "scripts"
         case .scriptImport(let pending): "script_import_\(pending.id.uuidString)"
+        case .projects: "projects"
         case .library: "library"
         case .export(let b): "export_\(b.id)"
         case .offload(let b): "offload_\(b?.id ?? "all")"
@@ -155,7 +157,7 @@ enum ActiveSheet: Identifiable, Equatable {
         switch self {
         case .library, .export, .offload, .settings, .feedback:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .projects:
             false
         }
     }

@@ -106,6 +106,9 @@ protocol WitnessBackend: AnyObject {
     func removeLastSurveyPoint()
     func clearSurveyPoints()
     func saveSurvey(attachTo: RecordingBundle?)
+    /// Previz: the back camera with tracking on, so markers placed in the room stay pinned and takes carry them.
+    /// `store.survey` drives the overlay and the survey point methods above place and remove markers.
+    func setPreviz(_ on: Bool)
     func setFlickerAnalysisActive(_ active: Bool)
     func applyFlickerShutter(denominator: Int, mainsHz: Int?)
     func runLensCalibration() async
@@ -339,6 +342,8 @@ final class WitnessStore {
     var wildTrackTag: String = "Dialogue"
     var recentWildTracks: [WildTrackInfo] = []
     var survey = SurveySnapshot()
+    /// Previz is on: the viewfinder is the tracked back camera and `survey` holds its markers.
+    var previzActive = false
     var flicker = FlickerReading()
     var calibrations: [LensCalibrationSummary] = []
     var isCalibrating: Bool = false

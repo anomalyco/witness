@@ -6648,6 +6648,15 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    func setPreviz(_ on: Bool) {
+        // Simulator only for now; tracked takes with pinned markers on a phone are wired in a later change.
+        #if targetEnvironment(simulator)
+        guard store.previzActive != on else { return }
+        store.previzActive = on
+        simulator.setSurveyActive(on)
+        #endif
+    }
+
     func setSurveyActive(_ active: Bool) {
         #if targetEnvironment(simulator)
         simulator.setSurveyActive(active)
