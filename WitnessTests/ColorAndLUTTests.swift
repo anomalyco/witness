@@ -88,6 +88,43 @@ struct ColorAndLUTTests {
         }
     }
 
+    @Test("Cube rows round-trip bit for bit with long titles and comments")
+    func cubeRoundTrip() throws {
+        let comment = String(repeating: "comment ", count: 1_024)
+        let title = String(repeating: "Film #2 ", count: 256)
+        let original = CubeLUT.identity3D(size: 4, title: String(title.prefix(120)))
+        var lines = ["\u{FEFF}  # \(comment)", "LUT_3D_SIZE 4 # \(comment)"]
+        for offset in stride(from: 0, to: original.rgb.count, by: 3) {
+            let row = original.rgb[offset..<(offset + 3)].map { String($0) }.joined(separator: "\t")
+            lines.append(row + (offset == 0 ? " # \(comment)" : ""))
+        }
+        lines.append("TITLE \"\(title)\" # ignored")
+        let data = Data(lines.joined(separator: "\r\n").utf8)
+        let parsed = try CubeLUT.parse(data: data)
+        #expect(parsed == original)
+        #expect(parsed.rgb.map(\.bitPattern) == original.rgb.map(\.bitPattern))
+    }
+
+    @Test("Cube parsing rejects oversized input with short diagnostics and stops at the first extra row")
+    func cubeInputBounds() throws {
+        for data in [Data(repeating: 0x0A, count: 5 * 1_024 * 1_024),
+                     Data(repeating: 0x78, count: 2 * 1_024 * 1_024),
+                     Data(repeating: 0x78, count: 900)] {
+            let start = ContinuousClock.now
+            do {
+                _ = try CubeLUT.parse(data: data)
+                Issue.record("Invalid LUT was accepted")
+            } catch let error as CubeLUT.ParseError {
+                #expect(error.localizedDescription.count < 160)
+                if case .malformedLine(_, let text) = error { #expect(text.count <= 120) }
+            }
+            #expect(start.duration(to: .now) < .seconds(60))
+        }
+        #expect(throws: CubeLUT.ParseError.wrongEntryCount(expected: 2, actual: 3)) {
+            try CubeLUT.parse(string: "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2\nbad row")
+        }
+    }
+
     @Test("LUTLibrary imports, lists, loads, and deletes .cube files")
     func lutLibraryRoundTrip() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "witness-lut-\(UUID().uuidString)")

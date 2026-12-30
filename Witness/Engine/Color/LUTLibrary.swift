@@ -424,7 +424,7 @@ final class LUTLibrary: @unchecked Sendable {
         guard dMin.x < dMax.x, dMin.y < dMax.y, dMin.z < dMax.z else {
             throw CubeLUT.ParseError.invalidDomain
         }
-        return (title, resolvedKind, size)
+        return (CubeLUT.excerpt(title[...]), resolvedKind, size)
     }
 
     private func resolveDestinationURL(
