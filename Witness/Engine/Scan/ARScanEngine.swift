@@ -176,10 +176,11 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private static let maxLampBrackets = 40
     private static let maxInMemoryColorKeyframes = 96
     private static let maxSavedKeyframes = 240
-    /// iPhone 16e: ARKit's world tracker only accepts 8-bit 4:2:0 / 4:2:2 camera buffers there. A 10-bit
-    /// HLG, HDR or Log tracking picture makes it fail to create its camera frame and crash inside ARKit,
-    /// so film sessions on that model always stay 8-bit SDR.
-    private static let requiresSDRTracking: Bool = GearDiscovery.deviceModel == "iPhone17,5"
+    /// Phones without LiDAR: on the iPhone 16e, ARKit's world tracker only accepts 8-bit 4:2:0 / 4:2:2 camera
+    /// buffers. A 10-bit HLG, HDR or Log tracking picture makes it fail to create its camera frame and crash
+    /// inside ARKit. Other phones without LiDAR are untested, so film sessions on every phone without scene
+    /// depth stay 8-bit SDR. Phones with LiDAR track 10-bit pictures and are not affected.
+    private static let requiresSDRTracking: Bool = !ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
 
     // MARK: - Dependencies & Queues
 
