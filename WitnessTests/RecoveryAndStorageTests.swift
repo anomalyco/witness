@@ -155,6 +155,314 @@ struct RecoveryAndStorageTests {
         #expect(!TakeRecovery.trimTrailingPartialLine(at: csv))
     }
 
+    @Test("Rebuilding missing or corrupt metadata preserves copied tables and their manifest byte for byte")
+    func recoveryPreservesCopiedTables() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tables = [
+            "take/face_depth.csv": Data((WitnessCSV.depth + "\n0,1,0,16,4,2,f16\n1,2,16,16,4,2,f16\n").utf8),
+            "events.csv": Data((WitnessCSV.events + "\r1,marker,a,0\r2,marker,b,0").utf8),
+            "imu.csv": Data((WitnessCSV.imu + "\n1,g,0,0,0").utf8)
+        ]
+        for corrupt in [false, true] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            try FileManager.default.createDirectory(at: bundle.appending(path: "take"), withIntermediateDirectories: true)
+            for (path, bytes) in tables { try bytes.write(to: bundle.appending(path: path)) }
+            let manifest = bundle.appending(path: ManifestEngine.filename)
+            let generated = await ManifestEngine.generate(for: bundle)
+            #expect(generated.state == .valid)
+            let original = try Data(contentsOf: manifest)
+            if corrupt {
+                try Data("{".utf8).write(to: bundle.appending(path: "info.json"))
+                try Data("{\"event\":\"begin\"}\n{\"event\":\"committed\"}\n".utf8).write(to: bundle.appending(path: "journal.jsonl"))
+            }
+
+            let reports = await TakeRecovery.recoverAll(in: [root])
+            #expect(reports.count == 1)
+            #expect(SafeJSON.readDictionary(from: bundle.appending(path: "info.json"))?["recovered"] as? Bool == true)
+            if corrupt {
+                #expect(try Data(contentsOf: bundle.appending(path: "info.json.corrupt.bak")) == Data("{".utf8))
+            }
+            for (path, bytes) in tables { #expect(try Data(contentsOf: bundle.appending(path: path)) == bytes) }
+            #expect(try Data(contentsOf: manifest) == original)
+            #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        }
+    }
+
+    @Test("An empty journal alone leaves a saved take and its checksums untouched")
+    func recoveryIgnoresEmptyJournal() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let files = [
+            "info.json": Data(#"{"health":"CLEAN","unfinished":false,"recovered":false}"#.utf8),
+            "journal.jsonl": Data(),
+            "events.csv": Data((WitnessCSV.events + "\r\n1,marker,a,0").utf8)
+        ]
+        for (path, bytes) in files { try bytes.write(to: bundle.appending(path: path)) }
+        let manifest = bundle.appending(path: ManifestEngine.filename)
+        let generated = await ManifestEngine.generate(for: bundle)
+        #expect(generated.state == .valid)
+        let original = try Data(contentsOf: manifest)
+
+        #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        let report = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(report == nil)
+        for (path, bytes) in files { #expect(try Data(contentsOf: bundle.appending(path: path)) == bytes) }
+        #expect(try Data(contentsOf: manifest) == original)
+    }
+
+    @Test("Missing metadata preserves audio, temporary data and a checksummed empty log, including on reopen")
+    func recoveryWithNoWriteEvidence() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let journal = bundle.appending(path: "journal.jsonl")
+        let wav = bundle.appending(path: "front.wav")
+        let part = bundle.appending(path: "room.part")
+        let manifest = bundle.appending(path: ManifestEngine.filename)
+        try Data().write(to: journal)
+        try StreamingWAVWriter.writeWAV(url: wav, planar: [[0, 0]], sampleRate: 48_000, bitDepth: 24)
+        var audio = try Data(contentsOf: wav)
+        audio.append(0xAA)
+        try audio.write(to: wav)
+        let temporary = Data("keep".utf8)
+        try temporary.write(to: part)
+        let generated = await ManifestEngine.generate(for: bundle)
+        #expect(generated.fileCount == 2)
+        let original = try Data(contentsOf: manifest)
+
+        let reports = await TakeRecovery.recoverAll(in: [root])
+        #expect(reports.count == 1)
+        #expect(try Data(contentsOf: journal).isEmpty)
+        #expect(try Data(contentsOf: wav) == audio)
+        #expect(try Data(contentsOf: part) == temporary)
+        #expect(try Data(contentsOf: manifest) == original)
+        #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+
+        // Reopening writes this flag before the new begin is durable.
+        let info = bundle.appending(path: "info.json")
+        var reopened = try #require(SafeJSON.readDictionary(from: info))
+        #expect(reopened["recovered"] as? Bool == true)
+        #expect(reopened["unfinished"] as? Bool == false)
+        reopened["unfinished"] = true
+        try SafeJSON.writeThrowing(reopened, to: info)
+        #expect(TakeRecovery.needsRecovery(bundleURL: bundle))
+        let retried = await TakeRecovery.recoverAll(in: [root])
+        #expect(retried.count == 1)
+        #expect(SafeJSON.readDictionary(from: info)?["unfinished"] as? Bool == false)
+        #expect(try Data(contentsOf: journal).isEmpty)
+        #expect(try Data(contentsOf: wav) == audio)
+        #expect(try Data(contentsOf: part) == temporary)
+        #expect(try Data(contentsOf: manifest) == original)
+        #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+    }
+
+    @Test("Recovery checks the latest lifecycle event and whether the bundle was finished")
+    func recoveryUsesWriteEvidence() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let unfinished = #"{"unfinished":true}"#
+        let reopened = #"{"unfinished":true,"recovered":true}"#
+        let cases: [(info: String?, events: [String], trim: Bool)] = [
+            (unfinished, [], true),
+            (nil, ["begin"], true),
+            (nil, ["begin", "part_end", "part_start", "checkpoint"], true),
+            (nil, [], false),
+            (unfinished, ["begin", "part_end"], true),
+            (nil, ["begin", "part_end"], false),
+            (unfinished, ["begin", "finalize_start"], true),
+            (nil, ["begin", "finalize_start"], false),
+            (unfinished, ["begin", "committed"], false),
+            (#"{"unfinished":false}"#, ["begin", "part_start"], false),
+            (reopened, ["begin"], true),
+            (reopened, ["committed", "begin", "part_start"], true),
+            (reopened, ["committed"], false),
+            (reopened, [], false)
+        ]
+        let complete = Data((WitnessCSV.events + "\n1,marker,a,0\n").utf8)
+        let original = complete + Data("2,marker,b,1".utf8)
+        for sample in cases {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            if let info = sample.info { try Data(info.utf8).write(to: bundle.appending(path: "info.json")) }
+            let journal = sample.events.map { "{\"event\":\"\($0)\"}\n" }.joined()
+            try Data(journal.utf8).write(to: bundle.appending(path: "journal.jsonl"))
+            let csv = bundle.appending(path: "events.csv")
+            try original.write(to: csv)
+
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(try Data(contentsOf: csv) == (sample.trim ? complete : original))
+            #expect(TakeJournal.isCommitted(bundleURL: bundle))
+            #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        }
+    }
+
+    @Test("Guided capture repairs unfinished writers after part_end, even on a previously recovered take")
+    func recoveryAfterGuidedPartEnd() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for recovered in [false, true] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            let info = bundle.appending(path: "info.json")
+            try SafeJSON.writeThrowing(["unfinished": true, "recovered": recovered], to: info)
+            let journal = try TakeJournal(bundleURL: bundle, append: false)
+            await journal.recordAndSync(.begin)
+            await journal.recordAndSync(.partStart, fields: ["part": "take"])
+            await journal.recordAndSync(.partEnd, fields: ["part": "take"])
+            await journal.closeWithoutCommit()
+
+            let wav = bundle.appending(path: "audio/.room_tone.tmp.wav")
+            try StreamingWAVWriter.writeWAV(url: wav, planar: [[0, 0.25, -0.25, 0]])
+            let completeAudio = try Data(contentsOf: wav)
+            var stale = completeAudio
+            stale.replaceSubrange(4..<8, with: Data(count: 4))
+            stale.replaceSubrange(40..<44, with: Data(count: 4))
+            try stale.write(to: wav)
+            let part = bundle.appending(path: "room.part")
+            try Data("stale".utf8).write(to: part)
+            let csv = bundle.appending(path: "events.csv")
+            let completeRows = Data((WitnessCSV.events + "\n1,marker,a,0\n").utf8)
+            try (completeRows + Data("2,marker,b,1".utf8)).write(to: csv)
+
+            let reports = await TakeRecovery.recoverAll(in: [root])
+            #expect(reports.count == 1)
+            #expect(reports.first?.playable == true)
+            #expect(try Data(contentsOf: wav) == completeAudio)
+            #expect(!FileManager.default.fileExists(atPath: part.path))
+            #expect(try Data(contentsOf: csv) == completeRows)
+            #expect(SafeJSON.readDictionary(from: info)?["unfinished"] as? Bool == false)
+            #expect(TakeJournal.isCommitted(bundleURL: bundle))
+            #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        }
+    }
+
+    @Test("A failed metadata backup still invalidates checksums for rows already trimmed")
+    func recoveryBackupFailureInvalidatesManifest() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let csv = bundle.appending(path: "events.csv")
+        let rows = Data((WitnessCSV.events + "\n1,marker,a,0\n").utf8)
+        try (rows + Data("2,mark".utf8)).write(to: csv)
+        let generated = await ManifestEngine.generate(for: bundle)
+        #expect(generated.fileCount == 1)
+        let info = bundle.appending(path: "info.json")
+        try Data("{".utf8).write(to: info)
+        try Data("{\"event\":\"begin\"}\n".utf8).write(to: bundle.appending(path: "journal.jsonl"))
+        // A dangling link occupies the backup name, so the exclusive copy must fail.
+        try fm.createSymbolicLink(at: bundle.appending(path: "info.json.corrupt.bak"), withDestinationURL: root.appending(path: "absent"))
+
+        let report = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(report == nil)
+        #expect(try Data(contentsOf: info) == Data("{".utf8))
+        #expect(try Data(contentsOf: csv) == rows)
+        #expect(!fm.fileExists(atPath: bundle.appending(path: ManifestEngine.filename).path))
+        #expect(!TakeJournal.isCommitted(bundleURL: bundle))
+        #expect(TakeRecovery.needsRecovery(bundleURL: bundle))
+    }
+
+    @Test("Interrupted tables keep LF, CRLF and CR rows, and depth indexes without binaries stay intact")
+    func recoveryInterruptedLineEndings() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for end in ["\n", "\r\n", "\r"] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            let csv = bundle.appending(path: "events.csv")
+            let complete = Data((WitnessCSV.events + end + "1,marker,a,0" + end).utf8)
+            try (complete + Data("2,marker,b,1".utf8)).write(to: csv)
+            // Only the file whose last row will be trimmed is listed.
+            let generated = await ManifestEngine.generate(for: bundle)
+            #expect(generated.state == .valid)
+            let imu = bundle.appending(path: "imu.csv")
+            let whole = Data((WitnessCSV.imu + end + "1,g,0,0,0" + end).utf8)
+            try whole.write(to: imu)
+            let scan = bundle.appending(path: "scan")
+            try FileManager.default.createDirectory(at: scan, withIntermediateDirectories: true)
+            let depth = scan.appending(path: "room_depth_confidence.csv")
+            let index = Data((WitnessCSV.depth + end + "0,1,0,8,4,2,u8").utf8)
+            try index.write(to: depth)
+            let log = bundle.appending(path: "journal.jsonl")
+            let begin = Data("{\"event\":\"begin\"}\n".utf8)
+            let torn = Data("{\"event\":\"check".utf8)
+            try (begin + torn).write(to: log)
+
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(try Data(contentsOf: csv) == complete)
+            #expect(try Data(contentsOf: imu) == whole)
+            #expect(try Data(contentsOf: depth) == index)
+            let repaired = try Data(contentsOf: log)
+            #expect(repaired.starts(with: begin))
+            #expect(repaired.range(of: torn) == nil)
+            #expect(TakeJournal.isCommitted(bundleURL: bundle))
+            #expect(!FileManager.default.fileExists(atPath: bundle.appending(path: ManifestEngine.filename).path))
+        }
+    }
+
+    @Test("A short depth binary removes only provably out-of-range rows, preserving the other bytes")
+    func recoveryPrunesDepthByRange() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for end in ["\n", "\r\n", "\r"] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            let take = bundle.appending(path: "take")
+            try FileManager.default.createDirectory(at: take, withIntermediateDirectories: true)
+            let csv = take.appending(path: "face_depth.csv")
+            let bin = take.appending(path: "face_depth.bin")
+            let bytes = Data(repeating: 1, count: 16)
+            try bytes.write(to: bin)
+            let first = WitnessCSV.depth + end + "0,1,0,8,4,1,f16" + end
+            let orphan = "1,2,12,8,4,1,f16" + end
+            let rest = end + "2,3,?,8,4,1,f16" + end + "3,4,8,8,4,1,f16"
+            try Data((first + orphan + rest).utf8).write(to: csv)
+            let generated = await ManifestEngine.generate(for: bundle)
+            #expect(generated.state == .valid)
+
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(try Data(contentsOf: csv) == Data((first + rest).utf8))
+            #expect(try Data(contentsOf: bin) == bytes)
+            #expect(!FileManager.default.fileExists(atPath: bundle.appending(path: ManifestEngine.filename).path))
+        }
+    }
+
+    @Test("Only changed manifest entries count, including info and journal writes")
+    func recoveryManifestEntries() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for listed in ["info.json", "journal.jsonl", "events.csv"] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            let info = bundle.appending(path: "info.json")
+            let journal = bundle.appending(path: "journal.jsonl")
+            let csv = bundle.appending(path: "events.csv")
+            let manifest = bundle.appending(path: ManifestEngine.filename)
+            let unfinished = Data(#"{"unfinished":true}"#.utf8)
+            let begin = Data(#"{"event":"begin"}"#.utf8)
+            let complete = Data((WitnessCSV.events + "\r1,marker,a,0\r").utf8)
+            if listed == "info.json" { try unfinished.write(to: info) }
+            if listed == "journal.jsonl" { try begin.write(to: journal) }
+            if listed == "events.csv" { try complete.write(to: csv) }
+            let generated = await ManifestEngine.generate(for: bundle)
+            #expect(generated.fileCount == 1)
+            let original = try Data(contentsOf: manifest)
+            if listed != "journal.jsonl" { try begin.write(to: journal) }
+
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(try Data(contentsOf: info) != unfinished)
+            #expect(try Data(contentsOf: journal).starts(with: begin + Data([0x0A])))
+            #expect(TakeJournal.isCommitted(bundleURL: bundle))
+            if listed == "events.csv" {
+                #expect(try Data(contentsOf: csv) == complete)
+                #expect(try Data(contentsOf: manifest) == original)
+            } else {
+                #expect(!FileManager.default.fileExists(atPath: manifest.path))
+            }
+        }
+    }
+
     @Test("Recovery skips links, including a journal pointing at a neighboring file")
     func recoverySkipsLinks() async throws {
         let dir = try makeTempDir()
