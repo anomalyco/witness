@@ -273,7 +273,7 @@ final class ObjectCaptureEngine {
         // before handing ownership to the next camera owner.
         if let cancellingSession {
             await Self.waitForSessionCancel(cancellingSession, timeoutSeconds: 1.2)
-            ARKitHandoffGate.markPaused()
+            ARKitHandoffGate.markPaused(settleSeconds: ARKitHandoffGate.midStartupSettleSeconds)
         }
         // PhotogrammetrySession does not own the camera and cleans up its own checkpoint on exit;
         // never block SessionCoordinator teardown indefinitely if pg.outputs stalls.
@@ -715,7 +715,10 @@ final class ObjectCaptureEngine {
             case .completed, .failed:
                 break
             default:
-                if armHandoff { ARKitHandoffGate.beginPause(wasStarting: false) }
+                if armHandoff {
+                    let wasStarting = if case .initializing = s.state { true } else { false }
+                    ARKitHandoffGate.beginPause(wasStarting: wasStarting)
+                }
                 s.cancel()
                 cancellingSession = s
             }

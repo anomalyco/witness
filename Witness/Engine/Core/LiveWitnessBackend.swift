@@ -237,6 +237,10 @@ final class LiveWitnessBackend: WitnessBackend {
     private var inFlightSessionTarget: SessionOwner = .none
     private var lastRequestedAVConfig: (setup: Setup, front: Bool)?
     private var sessionSubmitQueue: [QueuedSessionOp] = []
+    private static let modeSwitchDebounceNs: UInt64 = 200_000_000
+    private static let objectCaptureDebounceNs: UInt64 = 300_000_000
+    private var modeReconcileTask: Task<Void, Never>?
+    private var pendingModeForceRestart = false
     private var isDrainingSessionSubmit = false
     private var didInstallCoordinatorHandler = false
     private var lastAppliedStateSeq: UInt64 = 0
@@ -645,7 +649,7 @@ final class LiveWitnessBackend: WitnessBackend {
             self.refreshAudioRoute()
             if !self.isBackgrounded && !self.isModalPaused && self.canAutoReconcile
                 && self.canTransitionSession() && self.prepareCaptureTask == nil
-                && !self.isSessionTransitioningOrQueued {
+                && self.modeReconcileTask == nil && !self.isSessionTransitioningOrQueued {
                 let needsRestart = self.needsForegroundRestart()
                 if self.store.sessionOwner == .none || needsRestart {
                     self.reconcileSession(forceRestart: needsRestart)
@@ -913,6 +917,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func enterBackground() {
         AppForegroundGate.setBackgrounded(true)
         isBackgrounded = true
+        cancelPendingModeReconcile()
         AppLogger.info("app", "enterBackground owner=\(store.sessionOwner.label) mode=\(store.mode.rawValue)")
         store.cameraControlFullscreen = false
         lifecycleGeneration &+= 1
@@ -1217,6 +1222,7 @@ final class LiveWitnessBackend: WitnessBackend {
         pendingModalPauseAllowPassive = nil
         modalPauseDepth += 1
         guard modalPauseDepth == 1 else { return }
+        cancelPendingModeReconcile()
         modalGeneration &+= 1
         lastARSessionActive = false
         activeBundle?.arSessionResetSinceScan = true
@@ -1279,6 +1285,7 @@ final class LiveWitnessBackend: WitnessBackend {
     /// healthy session for the same target (e.g. when returning to `.active` after dismissing a
     /// system permission alert).
     private func reconcileIfNeeded(permissionsChanged: Bool) {
+        if modeReconcileTask != nil && !permissionsChanged { return }
         let target = desiredOwner()
         if isSessionTransitioningOrQueued {
             if permissionsChanged || inFlightSessionTarget != target {
@@ -1460,6 +1467,74 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Mode, Camera & Setup
 
+    @discardableResult
+    private func cancelPendingModeReconcile() -> Bool {
+        modeReconcileTask?.cancel()
+        modeReconcileTask = nil
+        let force = pendingModeForceRestart
+        pendingModeForceRestart = false
+        return force
+    }
+
+    private func canSwitchInPlace(to target: SessionOwner, forceRestart: Bool) -> Bool {
+        guard !forceRestart else { return false }
+        if case .arWorld = store.sessionOwner, case .arWorld = target { return true }
+        if case .avPhoto = store.sessionOwner, case .avPhoto = target { return true }
+        return false
+    }
+
+    private func scheduleModeReconcile(forceRestart: Bool) {
+        let force = pendingModeForceRestart || forceRestart
+        modeReconcileTask?.cancel()
+        modeReconcileTask = nil
+        guard !isBackgrounded, !isModalPaused else {
+            pendingModeForceRestart = false
+            return
+        }
+        pendingModeForceRestart = force
+        let delayNs = desiredOwner() == .objectCapture ? Self.objectCaptureDebounceNs : Self.modeSwitchDebounceNs
+        modeReconcileTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delayNs) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            let shouldForce = self.pendingModeForceRestart
+            self.pendingModeForceRestart = false
+            self.modeReconcileTask = nil
+            guard !self.isBackgrounded, !self.isModalPaused else { return }
+            let target = self.desiredOwner()
+            #if !targetEnvironment(simulator)
+            // A quick round trip may have detached only the view, leaving the staging session live.
+            if !shouldForce, target == .objectCapture, self.store.sessionOwner == .objectCapture,
+               !self.isSessionTransitioningOrQueued, self.store.sessionError == nil,
+               self.store.objectCaptureSession == nil {
+                if self.objectCapture.session != nil {
+                    self.startObjectCaptureStagingPreview()
+                } else {
+                    self.reconcileSession(forceRestart: true)
+                }
+                return
+            }
+            #endif
+            // Object startup can reject a stale selection before the request sequence changes.
+            if !shouldForce, target != .none, target != .objectCapture, self.store.sessionError == nil,
+               self.isSessionTransitioningOrQueued, self.inFlightSessionTarget == target { return }
+            let allowInPlace = self.canSwitchInPlace(to: target, forceRestart: shouldForce)
+            self.reconcileSession(forceRestart: shouldForce, allowInPlace: allowInPlace)
+        }
+    }
+
+    private func detachLeavingSpatialPreviews(fromMode: CaptureMode, fromScan: ScanSubmode) {
+        #if !targetEnvironment(simulator)
+        guard fromMode == .scan else { return }
+        if fromScan == .object && !(store.mode == .scan && store.scanSubmode == .object && !store.survey.active) {
+            objectCaptureStartGeneration &+= 1
+            store.objectCaptureSession = nil
+        }
+        if fromScan == .room && !(store.mode == .scan && store.scanSubmode == .room && !store.survey.active) {
+            store.roomCaptureView = nil
+        }
+        #endif
+    }
+
     func selectMode(_ mode: CaptureMode) {
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching modes")
@@ -1511,6 +1586,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         if prev == .take || prev == .dual { lastCaptureWasBoth = prev == .dual }
         store.mode = mode
+        detachLeavingSpatialPreviews(fromMode: prev, fromScan: store.scanSubmode)
         store.telemetry.activeFallbackNote = nil
         refreshScanStage()
 
@@ -1559,12 +1635,14 @@ final class LiveWitnessBackend: WitnessBackend {
 
         // 0 ms fast path: switching Take <-> Dual <-> Do It All when the hardware Rig (or ARKit owner)
         // is identical reuses the live session without tearing down, clearing preview, or flashing.
-        if !forceRestart,
+        if !forceRestart, !pendingModeForceRestart,
            target != .none,
            target == store.sessionOwner,
+           (target != .objectCapture || store.objectCaptureSession != nil),
            store.isSessionReady,
            sessionSubmitQueue.isEmpty,
            inFlightSessionTarget == target {
+            cancelPendingModeReconcile()
             #if !targetEnvironment(simulator)
             if case .avCapture = target {
                 avCapture.updateSetup(eff, front: newFront)
@@ -1577,21 +1655,17 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         // If the exact same target/rig is already starting, join it instead of bumping seq and aborting it.
-        if !forceRestart,
+        if !forceRestart, !pendingModeForceRestart,
            !hadError,
-           target != .none,
+           target != .none, target != .objectCapture,
            case .transitioning = store.sessionOwner,
            inFlightSessionTarget == target {
+            cancelPendingModeReconcile()
             AppLogger.info("session", "selectMode \(prev.rawValue) -> \(mode.rawValue): joined in-flight \(target.label)")
             return
         }
 
-        let allowInPlace: Bool = {
-            guard !forceRestart else { return false }
-            if case .arWorld = store.sessionOwner, case .arWorld = target { return true }
-            if case .avPhoto = store.sessionOwner, case .avPhoto = target { return true }
-            return false
-        }()
+        let allowInPlace = canSwitchInPlace(to: target, forceRestart: forceRestart || pendingModeForceRestart)
         store.sessionError = nil
         if forceRestart || target != store.sessionOwner {
             store.focusPoint = nil
@@ -1601,7 +1675,7 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         AppLogger.info("session", "selectMode \(prev.rawValue) -> \(mode.rawValue) target=\(target.label) force=\(forceRestart) inPlace=\(allowInPlace)")
-        reconcileSession(forceRestart: forceRestart, allowInPlace: allowInPlace)
+        scheduleModeReconcile(forceRestart: forceRestart)
     }
 
     private func refreshScanStage() {
@@ -1619,17 +1693,19 @@ final class LiveWitnessBackend: WitnessBackend {
             showBlockedTransitionToast(action: "switching scan modes")
             return
         }
-        guard store.scanSubmode != sub else { return }
+        let prevSub = store.scanSubmode
+        guard prevSub != sub else { return }
         let hadError = (store.sessionError != nil)
         store.scanSubmode = sub
         store.scanProgress = ScanProgress()
         store.sessionError = nil
         if store.mode == .scan {
+            detachLeavingSpatialPreviews(fromMode: store.mode, fromScan: prevSub)
             store.focusPoint = nil
             resetLockUIState()
             store.frameHub.clearAll()
             AppLogger.info("session", "selectScanSubmode -> \(sub.rawValue) force=\(hadError)")
-            reconcileSession(forceRestart: hadError, allowInPlace: true)
+            scheduleModeReconcile(forceRestart: hadError)
         }
     }
 
@@ -1646,7 +1722,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.focusPoint = nil
             AppLogger.info("session", "selectHDRISubmode -> \(sub.rawValue) force=\(hadError)")
             // Reconfigure HDRIEngine's existing AVCaptureSession in place when healthy.
-            reconcileSession(forceRestart: hadError, allowInPlace: true)
+            scheduleModeReconcile(forceRestart: hadError)
         }
     }
 
@@ -2625,6 +2701,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func enqueueSessionStop() {
+        cancelPendingModeReconcile()
         let seq = nextSessionRequestSeq()
         lastRequestedAVConfig = nil
         store.isSessionReady = false
@@ -2665,9 +2742,11 @@ final class LiveWitnessBackend: WitnessBackend {
         keepARSpace: Bool = false,
         start: @escaping @Sendable (UInt64) async throws -> (@Sendable () async -> Void)
     ) async -> SessionOwner {
+        let pendingForce = cancelPendingModeReconcile()
         let seq = nextSessionRequestSeq()
         if case .avCapture = target {} else { lastRequestedAVConfig = nil }
-        let effectiveForce = forceRestart || (store.sessionError != nil && target == store.sessionOwner && target != .none)
+        let effectiveForce = forceRestart || (target != .none && pendingForce)
+            || (store.sessionError != nil && target == store.sessionOwner && target != .none)
         if effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none {
             store.isSessionReady = false
         }
@@ -2704,11 +2783,13 @@ final class LiveWitnessBackend: WitnessBackend {
         forceRestart: Bool = false,
         keepARSpace: Bool = false
     ) async -> SessionOwner {
+        let pendingForce = cancelPendingModeReconcile()
         if target != .none {
             guard await awaitGearReadyForCapture() else {
                 return .none
             }
         }
+        let forceDuringDiscovery = cancelPendingModeReconcile()
         let seq = nextSessionRequestSeq()
         if case .avCapture = target {
             let eff = effectiveSetup()
@@ -2716,7 +2797,8 @@ final class LiveWitnessBackend: WitnessBackend {
         } else {
             lastRequestedAVConfig = nil
         }
-        let effectiveForce = forceRestart || (store.sessionError != nil && target == store.sessionOwner && target != .none)
+        let effectiveForce = forceRestart || (target != .none && (pendingForce || forceDuringDiscovery))
+            || (store.sessionError != nil && target == store.sessionOwner && target != .none)
         if effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none {
             store.isSessionReady = false
         }
@@ -2944,7 +3026,8 @@ final class LiveWitnessBackend: WitnessBackend {
                 try await ARKitHandoffGate.waitIfNeeded()
                 if isSuperseded() { throw SessionSupersededError() }
                 let stillCurrent = await MainActor.run { [weak self] () -> Bool in
-                    guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return false }
+                    guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused,
+                          self.store.mode == .scan, self.store.scanSubmode == .object, !self.store.survey.active else { return false }
                     self.store.hasSecondaryFeed = false
                     self.store.arPreviewView = nil
                     self.clearAudioMeters()
@@ -3169,6 +3252,7 @@ final class LiveWitnessBackend: WitnessBackend {
         allowInPlace: Bool = false,
         rollback: SessionRollback? = nil
     ) {
+        let pendingForce = cancelPendingModeReconcile()
         #if !targetEnvironment(simulator)
         // Wait for initial GearDiscovery and any in-flight core permission prompt before opening
         // hardware; both callers trigger `reconcileSession` with the latest state when finished.
@@ -3177,7 +3261,8 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         #endif
         let target = desiredOwner()
-        let effectiveForce = forceRestart || (store.sessionError != nil && target == store.sessionOwner && target != .none)
+        let effectiveForce = forceRestart || (target != .none && pendingForce)
+            || (store.sessionError != nil && target == store.sessionOwner && target != .none)
         if case .avCapture = target {
             let eff = effectiveSetup()
             lastRequestedAVConfig = (eff, effectiveIsFront(for: eff))
@@ -5380,7 +5465,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.objectCapture = ObjectCaptureSnapshot(stage: .unsupported)
             return
         }
-        if let existing = objectCapture.session, activeObjectStagingDir != nil {
+        if let existing = objectCapture.session, activeObjectStagingDir != nil || activeObjectBundleURL != nil {
             store.objectCaptureSession = existing
             return
         }
@@ -5438,8 +5523,17 @@ final class LiveWitnessBackend: WitnessBackend {
             let settled = await self.ensureSessionOwner(.objectCapture, forceRestart: false)
             guard self.objectCaptureStartGeneration == gen,
                   !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
-                  settled == .objectCapture,
-                  self.store.mode == .scan, self.store.scanSubmode == .object else { return }
+                  settled == .objectCapture, self.inFlightSessionTarget == .objectCapture,
+                  self.store.mode == .scan, self.store.scanSubmode == .object, !self.store.survey.active else { return }
+            if self.objectCapture.session == nil {
+                do { try await ARKitHandoffGate.waitIfNeeded() } catch { return }
+                guard self.objectCaptureStartGeneration == gen, !Task.isCancelled,
+                      !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
+                      self.inFlightSessionTarget == .objectCapture,
+                      self.store.mode == .scan, self.store.scanSubmode == .object, !self.store.survey.active else { return }
+            } else if self.store.objectCaptureSession == nil {
+                self.store.objectCaptureSession = self.objectCapture.session
+            }
             do {
                 if self.activeObjectBundleURL == nil {
                     let (u, isNew) = try self.resolveStandaloneOrAttachedBundle(attachTo: nil, modeName: "Object Scan", part: "scan")
@@ -5529,7 +5623,18 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         if store.sessionOwner == .objectCapture && !isBackgrounded && !isModalPaused
             && store.mode == .scan && store.scanSubmode == .object {
-            startObjectCaptureStagingPreview()
+            let gen = objectCaptureStartGeneration
+            Task { @MainActor [weak self] in
+                do {
+                    try await ARKitHandoffGate.waitIfNeeded(settleSeconds: ARKitHandoffGate.midStartupSettleSeconds)
+                } catch { return }
+                guard let self, self.objectCaptureStartGeneration == gen,
+                      !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
+                      self.inFlightSessionTarget == .objectCapture,
+                      self.store.mode == .scan, self.store.scanSubmode == .object, !self.store.survey.active,
+                      self.objectCapture.session == nil, !self.isStartingObjectCapture else { return }
+                self.startObjectCaptureStagingPreview()
+            }
         }
         #endif
         if let bURL {
@@ -6708,6 +6813,9 @@ final class LiveWitnessBackend: WitnessBackend {
         let hadError = (store.sessionError != nil)
         store.sessionError = nil
         store.survey.active = active
+        if active {
+            detachLeavingSpatialPreviews(fromMode: store.mode, fromScan: store.scanSubmode)
+        }
         reconcileSession(forceRestart: hadError, allowInPlace: true)
         #endif
     }
