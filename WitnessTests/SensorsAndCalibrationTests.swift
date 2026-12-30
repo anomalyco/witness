@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import CoreGraphics
 import simd
 @testable import Witness
 
@@ -94,5 +95,45 @@ struct SensorsAndCalibrationTests {
 
         let other = LensCalibrationEngine.readoutProfile(model: "iPhone16,1", role: "room", width: 3840)
         #expect(other.seconds == nil && other.source == "unmeasured")
+    }
+
+    @Test("TurnMath.displayOrientation matches Viewfinder.metal for all 8 rotations and flips")
+    func turnMathDisplayOrientation() throws {
+        // Forward map raw (u, v) -> viewport (x, y) in normalized top-left coordinates.
+        func forward(rot: Int, mirrored: Bool) -> CGAffineTransform {
+            var t = TurnMath.transform(clockwiseDegrees: rot, width: 1, height: 1)
+            if mirrored {
+                t = t.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 1, ty: 0))
+            }
+            return t
+        }
+        // Exact mirror of Viewfinder.metal's vf_upright_to_raw + upright horizontal flip.
+        func shaderRawUV(viewUV: CGPoint, rot: Int, mirrored: Bool) -> CGPoint {
+            let qx = mirrored ? 1 - viewUV.x : viewUV.x
+            let qy = viewUV.y
+            switch rot {
+            case 90: return CGPoint(x: qy, y: 1 - qx)
+            case 180: return CGPoint(x: 1 - qx, y: 1 - qy)
+            case 270: return CGPoint(x: 1 - qy, y: qx)
+            default: return CGPoint(x: qx, y: qy)
+            }
+        }
+
+        let sample = CGPoint(x: 0.23, y: 0.71)
+        let aspectFill = CGAffineTransform(scaleX: 1.35, y: 1.0).translatedBy(x: -0.175, y: 0)
+        for rot in [0, 90, 180, 270] {
+            for mirrored in [false, true] {
+                let unit = forward(rot: rot, mirrored: mirrored)
+                let scaled = unit.concatenating(aspectFill)
+                let decoded = try #require(TurnMath.displayOrientation(from: scaled))
+                #expect(decoded.rotationDeg == rot)
+                #expect(decoded.isMirrored == mirrored)
+                let viewPt = sample.applying(unit)
+                let back = shaderRawUV(viewUV: viewPt, rot: decoded.rotationDeg, mirrored: decoded.isMirrored)
+                #expect(abs(back.x - sample.x) < 1e-9 && abs(back.y - sample.y) < 1e-9)
+            }
+        }
+        #expect(TurnMath.displayOrientation(from: CGAffineTransform(a: 0, b: 0, c: 0, d: 0, tx: 0, ty: 0)) == nil)
+        #expect(TurnMath.displayOrientation(from: CGAffineTransform(a: .nan, b: 0, c: 0, d: 1, tx: 0, ty: 0)) == nil)
     }
 }

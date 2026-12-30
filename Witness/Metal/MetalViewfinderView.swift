@@ -1525,7 +1525,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
                         ),
                         transformFlags: SIMD4<UInt32>(
                             rotDeg,
-                            frame.isFront ? 1 : 0,
+                            frame.isMirrored ? 1 : 0,
                             0,
                             config.reduceMotion ? 1 : 0
                         ),

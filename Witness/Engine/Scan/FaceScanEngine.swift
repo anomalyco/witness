@@ -449,22 +449,42 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard stateLock.withLock({ $0.isOpen }) else { return }
+        let tHost = clockSync.observeARFrameTimestamp(frame.timestamp)
+        let rawOrientation = stateLock.withLock { $0.orientation }
+        let orientation: UIInterfaceOrientation = rawOrientation == .unknown ? .portrait : rawOrientation
+        let backRot = TurnMath.backRotation(interfaceOrientation: orientation)
+        // Use ARKit's displayTransform so front-camera rotation and mirroring match the actual
+        // ARFaceTrackingConfiguration buffer (including pre-mirrored or square-sensor frames).
+        let displayTransform: CGAffineTransform
+        if #available(iOS 27.0, *) {
+            displayTransform = frame.displayTransform(
+                viewRotationAngle: CGFloat(backRot),
+                viewportSize: CGSize(width: 100, height: 100)
+            )
+        } else {
+            displayTransform = frame.displayTransform(
+                for: orientation,
+                viewportSize: CGSize(width: 100, height: 100)
+            )
+        }
+        let display = TurnMath.displayOrientation(from: displayTransform)
+            ?? (rotationDeg: TurnMath.frontRotation(fromBack: backRot), isMirrored: true)
         if !loggedFirstFrame {
             loggedFirstFrame = true
             let ms = openAskedHost > 0 ? Int(((ClockSync.hostTimeNow() - openAskedHost) * 1000).rounded()) : 0
-            AppLogger.info("facescan", "first frame in \(ms) ms")
+            AppLogger.info(
+                "facescan",
+                "first frame in \(ms) ms (rot=\(display.rotationDeg), mirror=\(display.isMirrored), t=[\(String(format: "%.2f,%.2f,%.2f,%.2f", displayTransform.a, displayTransform.b, displayTransform.c, displayTransform.d))])"
+            )
         }
-        let tHost = clockSync.observeARFrameTimestamp(frame.timestamp)
-        let orientation = stateLock.withLock { $0.orientation }
-        let backRot = TurnMath.backRotation(interfaceOrientation: orientation)
-        let frontRot = TurnMath.frontRotation(fromBack: backRot)
         let color = ColorDescriptor.inspect(pixelBuffer: frame.capturedImage)
         frameHub.pushPrimary(
             frame.capturedImage,
             color: color,
             tHost: tHost,
             isFront: true,
-            sensorRotationDeg: frontRot
+            sensorRotationDeg: display.rotationDeg,
+            isMirrored: display.isMirrored
         )
 
         let trackedAnchor = frame.anchors.lazy.compactMap { $0 as? ARFaceAnchor }.first { $0.isTracked }

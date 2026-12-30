@@ -1276,6 +1276,8 @@ struct LiveFrame: @unchecked Sendable {
     let color: ColorDescriptor
     let tHost: Double
     let isFront: Bool
+    /// Whether the viewfinder should mirror horizontally in upright space (defaults to `isFront`).
+    let isMirrored: Bool
     /// Clockwise rotation in degrees to display upright for current UI orientation.
     let sensorRotationDeg: Int
     let depthBuffer: CVPixelBuffer?
@@ -1297,19 +1299,21 @@ final class LiveFrameHub: @unchecked Sendable {
         var lutVersion: UInt64 = 0
     }
 
-    func pushPrimary(_ pb: CVPixelBuffer, color: ColorDescriptor, tHost: Double, isFront: Bool, sensorRotationDeg: Int = 0, depth: CVPixelBuffer? = nil, confidence: CVPixelBuffer? = nil) {
+    func pushPrimary(_ pb: CVPixelBuffer, color: ColorDescriptor, tHost: Double, isFront: Bool, sensorRotationDeg: Int = 0, depth: CVPixelBuffer? = nil, confidence: CVPixelBuffer? = nil, isMirrored: Bool? = nil) {
+        let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.primarySeq &+= 1
-            s.primary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
+            s.primary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
             return s.onPrimary
         }
         cb?()
     }
 
-    func pushSecondary(_ pb: CVPixelBuffer, color: ColorDescriptor, tHost: Double, isFront: Bool, sensorRotationDeg: Int = 0) {
+    func pushSecondary(_ pb: CVPixelBuffer, color: ColorDescriptor, tHost: Double, isFront: Bool, sensorRotationDeg: Int = 0, isMirrored: Bool? = nil) {
+        let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.secondarySeq &+= 1
-            s.secondary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
+            s.secondary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
             return s.onSecondary
         }
         cb?()
@@ -1487,6 +1491,24 @@ enum TurnMath {
         case 270: return CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w)
         default: return .identity
         }
+    }
+
+    /// Decomposes an `ARFrame.displayTransform` (normalized top-left image UV to top-left
+    /// viewport UV, including positive aspect-fill scaling and front-camera mirroring) into the
+    /// clockwise `sensorRotationDeg` and upright-space horizontal `isMirrored` used by
+    /// `Viewfinder.metal`.
+    static func displayOrientation(from t: CGAffineTransform) -> (rotationDeg: Int, isMirrored: Bool)? {
+        let det = t.a * t.d - t.b * t.c
+        guard t.a.isFinite, t.b.isFinite, t.c.isFinite, t.d.isFinite,
+              det.isFinite, abs(det) > 1e-6 else { return nil }
+        let isMirrored = det < 0
+        let rotationDeg: Int
+        if abs(t.a) + abs(t.d) >= abs(t.b) + abs(t.c) {
+            rotationDeg = t.d >= 0 ? 0 : 180
+        } else {
+            rotationDeg = t.b >= 0 ? 90 : 270
+        }
+        return (rotationDeg, isMirrored)
     }
 }
 
