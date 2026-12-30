@@ -1222,7 +1222,7 @@ enum HDRIStitcher {
             "created_at": nowISO,
             "order": 2,
             "basis": "real_orthonormal_y_up",
-            "convention": "x=sin(lon)*sin(theta), y=cos(theta), z=-cos(lon)*sin(theta); indices 0..8 = (0,0),(1,-1),(1,0),(1,1),(2,-2),(2,-1),(2,0),(2,1),(2,2)",
+            "convention": "Y-up direction: lon in [-pi, pi], theta in [0, pi], x=sin(lon)*sin(theta), y=cos(theta), z=-cos(lon)*sin(theta); coefficients_rgb are raw radiance projections (no cosine convolution); indices 0..8 use Z-polar Cartesian real orthonormal SH (Ramamoorthi-Hanrahan, no Condon-Shortley phase): 0: c0, 1: c1*y, 2: c1*z, 3: c1*x, 4: c2*x*y, 5: c2*y*z, 6: c3*(3*z^2-1), 7: c2*x*z, 8: c4*(x^2-y^2)",
             "color_space": colorSpaceLabel(for: result.image.chromaticities),
             "coefficients_rgb": result.shCoefficientsRGB.map { row in row.map { Double(SafeJSON.finite($0)) } },
             "dynamic_range_ev": SafeJSON.finite(result.dynamicRangeEV),

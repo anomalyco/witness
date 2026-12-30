@@ -867,6 +867,7 @@ enum ParcelExporter {
         """
 
         import json
+        import math
         import os
         import bpy
         from mathutils import Matrix, Vector
@@ -941,6 +942,14 @@ enum ParcelExporter {
             env = nt.nodes.new("ShaderNodeTexEnvironment")
             env.location = (-320, 0)
             env.image = bpy.data.images.load(hdri_path, check_existing=True)
+            coord = nt.nodes.new("ShaderNodeTexCoord")
+            coord.location = (-880, 0)
+            mapping = nt.nodes.new("ShaderNodeMapping")
+            mapping.location = (-600, 0)
+            # The middle of the light map faces Blender's +Y. Blender expects it at +X.
+            mapping.inputs["Rotation"].default_value = (0.0, 0.0, -math.pi / 2)
+            nt.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
+            nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
             nt.links.new(env.outputs["Color"], bg.inputs["Color"])
             nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
