@@ -176,4 +176,102 @@ struct ClockAndDropTests {
         #expect(!coach.isLearned(.slower))
         #expect(!coach.isLearned(.moreLight))
     }
+
+    @Test("HealthEvaluator flags silent depth gaps without false positives")
+    func healthEvaluatorDepthGaps() {
+        func stat(
+            _ stream: String,
+            fps: Double = 30,
+            written: Int,
+            first: Double,
+            last: Double,
+            maxDtMs: Double = 33.4,
+            thermalShed: Int = 0
+        ) -> StreamDropStats {
+            StreamDropStats(
+                stream: stream,
+                nominalFPS: fps,
+                writtenFrames: written,
+                expectedSlots: written + thermalShed,
+                droppedFrames: thermalShed,
+                boundaryIgnored: 0,
+                thermalShed: thermalShed,
+                minDtMs: written > 1 ? 33.3 : 0,
+                medianDtMs: written > 1 ? 33.3 : 0,
+                maxDtMs: written > 1 ? maxDtMs : 0,
+                firstTHost: first,
+                lastTHost: last,
+                reasons: [:]
+            )
+        }
+
+        let face40 = stat("face", written: 1200, first: 100, last: 140)
+        // Continuous depth stays CLEAN.
+        let clean = HealthEvaluator.evaluate(.init(
+            streamStats: [face40, stat("face_depth", written: 1200, first: 100.01, last: 139.99)],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(clean.grade == .clean)
+
+        // Leading, trailing, interior, and completely silent face_depth all warn with depth_gap.
+        let leading = HealthEvaluator.evaluate(.init(
+            streamStats: [face40, stat("face_depth", written: 600, first: 120.2, last: 140)],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(leading.grade == .warn)
+        #expect(leading.issues.first(where: { $0.code == "depth_gap" })?.atSeconds == 0)
+
+        let trailing = HealthEvaluator.evaluate(.init(
+            streamStats: [face40, stat("face_depth", written: 432, first: 100.0, last: 114.4)],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(trailing.grade == .warn)
+        let trailAt = trailing.issues.first(where: { $0.code == "depth_gap" })?.atSeconds ?? -1
+        #expect(abs(trailAt - 14.4) < 0.01)
+
+        let interior = HealthEvaluator.evaluate(.init(
+            streamStats: [
+                stat("face", written: 4440, first: 100, last: 248),
+                stat("face_depth", written: 1724, first: 100, last: 248, maxDtMs: 43_856, thermalShed: 90),
+            ],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(interior.issues.contains { $0.code == "depth_gap" })
+
+        let emptyFaceDepth = HealthEvaluator.evaluate(.init(
+            streamStats: [face40, stat("face_depth", written: 0, first: 0, last: 0)],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(emptyFaceDepth.grade == .warn)
+        #expect(emptyFaceDepth.issues.contains { $0.code == "depth_gap" })
+
+        // Thermal-shed-explained trailing pause is not double-warned as depth_gap.
+        let shedOnly = HealthEvaluator.evaluate(.init(
+            streamStats: [face40, stat("face_depth", written: 1110, first: 100, last: 137, thermalShed: 90)],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(shedOnly.issues.contains { $0.code == "thermal_shed" })
+        #expect(!shedOnly.issues.contains { $0.code == "depth_gap" })
+
+        // Non-LiDAR 0-frame room_depth, short (< 3 s) takes, and separate scan_depth spans stay CLEAN.
+        let nonLidar = HealthEvaluator.evaluate(.init(
+            streamStats: [
+                stat("back", written: 300, first: 200, last: 210),
+                stat("room_depth", fps: 15, written: 0, first: 0, last: 0),
+                stat("scan", written: 150, first: 50, last: 55),
+                stat("scan_depth", fps: 15, written: 75, first: 50, last: 55, maxDtMs: 67),
+            ],
+            mainStream: "back", audioExpected: false
+        ))
+        #expect(nonLidar.grade == .clean)
+
+        let shortTake = HealthEvaluator.evaluate(.init(
+            streamStats: [
+                stat("face", written: 90, first: 10, last: 12.96),
+                stat("face_depth", fps: 15, written: 12, first: 10, last: 10.73),
+            ],
+            mainStream: "face", audioExpected: false
+        ))
+        #expect(shortTake.grade == .clean)
+    }
 }

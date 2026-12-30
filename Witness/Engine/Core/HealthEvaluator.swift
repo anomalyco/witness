@@ -247,6 +247,10 @@ enum HealthEvaluator {
     }
 
     static let cleanSummary = "Good take. No problems found."
+    /// Minimum paired video span before checking non-CFR depth streams for silent coverage gaps.
+    static let minDepthCoverageTakeSeconds: Double = 3.0
+    /// Minimum leading, interior, or trailing depth gap (in seconds) that raises a `depth_gap` warning.
+    static let depthGapWarnSeconds: Double = 1.5
 
     /// Older recordings store the previous clean sentence, so it is translated when they are read.
     static func plainSummary(_ stored: String) -> String {
@@ -266,6 +270,92 @@ enum HealthEvaluator {
             let words = stream.replacingOccurrences(of: "_", with: " ")
             return words.prefix(1).uppercased() + words.dropFirst()
         }
+    }
+
+    /// Detects silent leading, interior, or trailing dropouts on non-CFR depth streams (where
+    /// AVFoundation may emit no `didDrop` callbacks and `DropTracker` skips `pts_gap`).
+    private static func depthGapIssues(streamStats: [StreamDropStats], mainStream: String?) -> [HealthIssue] {
+        let byName = Dictionary(streamStats.map { ($0.stream, $0) }, uniquingKeysWith: { _, latest in latest })
+        var out: [HealthIssue] = []
+        for st in streamStats {
+            let ref: StreamDropStats?
+            switch st.stream {
+            case "face_depth":
+                ref = byName["face"] ?? mainStream.flatMap { $0 == "scan" ? nil : byName[$0] }
+            case "room_depth":
+                if let mainStream, (mainStream == "room" || mainStream == "back"), let m = byName[mainStream] {
+                    ref = m
+                } else {
+                    ref = byName["room"] ?? byName["back"]
+                }
+            case "scan_depth":
+                ref = byName["scan"]
+            default:
+                continue
+            }
+            guard let ref, ref.writtenFrames > 1,
+                  ref.firstTHost.isFinite, ref.lastTHost.isFinite else { continue }
+            let refSpan = ref.lastTHost - ref.firstTHost
+            guard refSpan >= minDepthCoverageTakeSeconds else { continue }
+
+            let shedSeconds: Double
+            if st.thermalShed > 0 {
+                guard st.nominalFPS.isFinite, st.nominalFPS > 0 else { continue }
+                shedSeconds = Double(st.thermalShed) / st.nominalFPS
+            } else {
+                shedSeconds = 0
+            }
+
+            if st.writtenFrames == 0 {
+                // Only `face_depth` is guaranteed to have a live depth connection when registered;
+                // `ARScanEngine` registers `room_depth`/`scan_depth` even on non-LiDAR devices.
+                guard st.stream == "face_depth", refSpan >= depthGapWarnSeconds + shedSeconds else { continue }
+                out.append(HealthIssue(
+                    code: "depth_gap",
+                    severity: .warn,
+                    title: "\(streamName(st.stream)) wasn't recorded",
+                    detail: String(format: "0 frames recorded over a %.1f s take.", refSpan),
+                    stream: st.stream,
+                    atSeconds: 0
+                ))
+                continue
+            }
+
+            guard st.firstTHost.isFinite, st.lastTHost.isFinite, st.lastTHost >= st.firstTHost else { continue }
+            let leadGap = max(0, st.firstTHost - ref.firstTHost)
+            let trailGap = max(0, ref.lastTHost - st.lastTHost)
+            let interiorGap = (st.writtenFrames > 1 && st.maxDtMs.isFinite) ? max(0, st.maxDtMs / 1000.0) : 0
+            let worstGap = max(leadGap, interiorGap, trailGap)
+            guard worstGap >= depthGapWarnSeconds + shedSeconds else { continue }
+
+            var parts: [String] = []
+            if leadGap >= depthGapWarnSeconds {
+                parts.append(String(format: "Started %.1f s late.", leadGap))
+            }
+            if interiorGap >= depthGapWarnSeconds {
+                parts.append(String(format: "Longest gap %.1f s.", interiorGap))
+            }
+            if trailGap >= depthGapWarnSeconds {
+                parts.append(String(format: "Stopped %.1f s early.", trailGap))
+            }
+            let atSeconds: Double?
+            if leadGap >= depthGapWarnSeconds {
+                atSeconds = 0
+            } else if trailGap >= depthGapWarnSeconds, interiorGap < depthGapWarnSeconds {
+                atSeconds = max(0, st.lastTHost - ref.firstTHost)
+            } else {
+                atSeconds = nil
+            }
+            out.append(HealthIssue(
+                code: "depth_gap",
+                severity: .warn,
+                title: "\(streamName(st.stream)) cut out during the take",
+                detail: "\(parts.joined(separator: " ")) \(st.writtenFrames) frames over \(String(format: "%.1f", refSpan)) s.",
+                stream: st.stream,
+                atSeconds: atSeconds
+            ))
+        }
+        return out
     }
 
     static func evaluate(_ input: Input) -> TakeHealth {
@@ -311,6 +401,8 @@ enum HealthEvaluator {
                 atSeconds: nil
             ))
         }
+
+        issues.append(contentsOf: depthGapIssues(streamStats: input.streamStats, mainStream: input.mainStream))
 
         if input.audioExpected, let peak = input.audioPeakLinear, peak.isFinite, peak < 0.002 {
             issues.append(HealthIssue(

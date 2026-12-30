@@ -8925,6 +8925,9 @@ final class LiveWitnessBackend: WitnessBackend {
         avCapture.onPressureChanged = { [weak self] p in
             Task { @MainActor [weak self] in
                 guard let self, case .avCapture = self.store.sessionOwner else { return }
+                if p.level != self.store.telemetry.pressureLevel || p.factors != self.store.telemetry.pressureFactors {
+                    AppLogger.info("capture", "system pressure \(p.level) [\(p.factors.joined(separator: ","))]")
+                }
                 self.store.telemetry.pressureLevel = p.level
                 self.store.telemetry.pressureFactors = p.factors
                 self.store.telemetry.lensSmudged = p.lensSmudged
