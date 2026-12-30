@@ -61,6 +61,7 @@
 		6E75CF467A22BFFF6261E85B /* StorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 853CFF2F71B34890C12F699A /* StorageManager.swift */; };
 		705BD232F14B7850489240E4 /* Soft.m in Sources */ = {isa = PBXBuildFile; fileRef = E67A887FEC47A863F7BDE090 /* Soft.m */; };
 		7BE753310241538E3D0F1228 /* StreamingWAVWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3D893C7399D823D8E0812 /* StreamingWAVWriter.swift */; };
+		7D63D71D299D50431AEF6CE9 /* ExplainerGallery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 137E8E73F0EDBA01D1AF58F5 /* ExplainerGallery.swift */; };
 		7DA367C7B6D9B013F8B8D6C3 /* WitnessApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77E49C234DD8C079A4C4FE0D /* WitnessApp.swift */; };
 		7E36CD34F272644830268264 /* TakeJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C9A5A010AFB0761D15DBA7 /* TakeJournal.swift */; };
 		7F61AF8A95924C452160FDEE /* ZipArchiveWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C565C7FFECA060AA1853CB09 /* ZipArchiveWriter.swift */; };
@@ -112,6 +113,7 @@
 		D385A5A2953651DD4C3BAE45 /* RoomPlanEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F02411EC97E4540AE6E11333 /* RoomPlanEngine.swift */; };
 		D80B9B7A7E5E2AB129A0FB5A /* SetReportExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ED560FAAF97DF01BC0FA878 /* SetReportExporter.swift */; };
 		D8431188D8A33B6E92B5DCC1 /* Viewfinder.metal in Sources */ = {isa = PBXBuildFile; fileRef = ABA3C06DB3985BDFBF4872D9 /* Viewfinder.metal */; };
+		DAFFE17D087B92E61D1CF1A9 /* DebugGalleryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41ED8206046F6B44B578D201 /* DebugGalleryView.swift */; };
 		E4411D55BAC6AD1CE18C7DF3 /* PrompterEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF915F8BAE0C0D0E0BA6026 /* PrompterEditorSheet.swift */; };
 		E7F7E4BE5B01DE7712BE5A44 /* AsyncWriters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BF90FFAFD3C7E3B33EDC586 /* AsyncWriters.swift */; };
 		E8999673494A2E0D1E984DD5 /* TakeRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57EB581038FCCA6A773070F /* TakeRecovery.swift */; };
@@ -145,6 +147,7 @@
 		0E5EA250C631E4D56877032B /* FeedbackSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackSheetView.swift; sourceTree = "<group>"; };
 		0E7F44B24D67E6093141226E /* WitnessTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = WitnessTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		11D66828F6BABE6F246E876E /* FaceScanEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceScanEngine.swift; sourceTree = "<group>"; };
+		137E8E73F0EDBA01D1AF58F5 /* ExplainerGallery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplainerGallery.swift; sourceTree = "<group>"; };
 		15E5A2AD9E3677128CFFF99F /* ScriptModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptModels.swift; sourceTree = "<group>"; };
 		1F013092DE73F29EA93DC6F8 /* EXRExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EXRExporter.swift; sourceTree = "<group>"; };
 		20C4C85ACC866606DB86391C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -160,6 +163,7 @@
 		3AE3D893C7399D823D8E0812 /* StreamingWAVWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingWAVWriter.swift; sourceTree = "<group>"; };
 		3AED4E160140D7ACAC610555 /* TrackingMarkersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackingMarkersView.swift; sourceTree = "<group>"; };
 		40807A7A08D5A627E575E2DD /* CalibrationSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalibrationSheetView.swift; sourceTree = "<group>"; };
+		41ED8206046F6B44B578D201 /* DebugGalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugGalleryView.swift; sourceTree = "<group>"; };
 		42B929443937366B9C4179E6 /* MainViewfinderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewfinderView.swift; sourceTree = "<group>"; };
 		43163FD5F777DA53D87684F4 /* SessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCoordinator.swift; sourceTree = "<group>"; };
 		43E34942A415F58C958B96FD /* LensCalibrationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LensCalibrationEngine.swift; sourceTree = "<group>"; };
@@ -293,6 +297,14 @@
 			path = Color;
 			sourceTree = "<group>";
 		};
+		492AF2CE26DBFFA18648F288 /* Explainers */ = {
+			isa = PBXGroup;
+			children = (
+				137E8E73F0EDBA01D1AF58F5 /* ExplainerGallery.swift */,
+			);
+			path = Explainers;
+			sourceTree = "<group>";
+		};
 		4BD0D9F80E381F28C1F1BED5 /* Tools */ = {
 			isa = PBXGroup;
 			children = (
@@ -343,6 +355,7 @@
 			isa = PBXGroup;
 			children = (
 				D05EAB115E6A62B754828126 /* Components */,
+				492AF2CE26DBFFA18648F288 /* Explainers */,
 				14ACE2273A0B786289BD0703 /* Library */,
 				D9DF1165C2EFA5530D5A8CB8 /* Onboarding */,
 				EE61F24F5085BF82D8397A0E /* Scripts */,
@@ -534,6 +547,7 @@
 			isa = PBXGroup;
 			children = (
 				DC73C207C5093770CF998852 /* AudioMeterViews.swift */,
+				41ED8206046F6B44B578D201 /* DebugGalleryView.swift */,
 				52CEB398302CAC7282B9F02A /* DesignTokens.swift */,
 				95556A1BD00C05CF989FFAA5 /* ScopeOverlayView.swift */,
 				78774546A973DF70DEB678CC /* UIRouter.swift */,
@@ -719,12 +733,14 @@
 				94AA525020D63CF3AE4B07A1 /* ClockSync.swift in Sources */,
 				B75C5815842E31CF438E317F /* ColorPipeline.metal in Sources */,
 				304B67C59C5CD1C9547ED96F /* ColorScience.swift in Sources */,
+				DAFFE17D087B92E61D1CF1A9 /* DebugGalleryView.swift in Sources */,
 				A2813EEF85B495D91246FD2C /* DemoBundleSeeder.swift in Sources */,
 				4DB2386E926FFC48FC1CC7A4 /* DesignTokens.swift in Sources */,
 				361F68C5F77FEF62F0BE1852 /* DropTracker.swift in Sources */,
 				838DF8EE1A0E48535137DFEC /* EXRExporter.swift in Sources */,
 				6513AA9AD142931B3DD85E7E /* EngineBootstrap.swift in Sources */,
 				8F9639F38B8B47A2AD540768 /* EngineContract.swift in Sources */,
+				7D63D71D299D50431AEF6CE9 /* ExplainerGallery.swift in Sources */,
 				A35F3A10D5A38E1199D9D22C /* ExportSheetView.swift in Sources */,
 				678504BB35DB2006C427382B /* ExposureController.swift in Sources */,
 				41A9CCE70517E5D06E99F25E /* FaceScanEngine.swift in Sources */,

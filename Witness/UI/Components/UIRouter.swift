@@ -203,6 +203,10 @@ final class WitnessRouter {
     var activeCover: ActiveCover?
     var showOnboarding: Bool = false
     var onboardingStep: OnboardingStep = .welcome
+    #if DEBUG || targetEnvironment(simulator)
+    /// `-screen gallery -tab <name>[:<arg>]` shows one new view on its own for simulator screenshots.
+    var debugGallery: String?
+    #endif
     var libraryFilter: LibraryFilter = .all
     var libraryPath: [LibraryRoute] = []
     var librarySheet: LibrarySheet?

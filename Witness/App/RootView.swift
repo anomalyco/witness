@@ -77,6 +77,15 @@ struct RootView: View {
         !isAudioStage
     }
 
+    /// Simulator-only: one new view on its own, for screenshots. Compiled out of Release.
+    @ViewBuilder private var debugGalleryOverlay: some View {
+        #if DEBUG || targetEnvironment(simulator)
+        if let name = router.debugGallery {
+            DebugGalleryView(name: name, store: store, router: router)
+        }
+        #endif
+    }
+
     var body: some View {
         ZStack {
             WT.canvas.ignoresSafeArea()
@@ -103,6 +112,7 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
+        .overlay { debugGalleryOverlay }
         .onCameraCaptureEvent(isEnabled: canHandleHardwareCapture, action: handleCameraCaptureEvent)
         // Portrait Controls. The picture stays interactive behind the medium sheet, so tap to focus still works.
         .sheet(isPresented: portraitControlsBinding, onDismiss: {
