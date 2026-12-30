@@ -87,6 +87,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         var thermalShedStreams: [String]
         var maxDistanceFromStartM: Double
         var fallbackNote: String?
+        var surveyAtStop: SurveySnapshot?
         var finalizeFailed: Bool = false
         var writeErrors: [String] = []
     }
@@ -336,6 +337,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         var isHorizontal: Bool
     }
     private var surveyPoints: [SurveyPoint] = []
+    private var filmSurveyActive = false
+    // Turning off the overlay can leave markers in this world until a reset or close.
+    private var hasFilmSurveyState = false
     private var surveyFloorY: Float?
     private var explicitSurveyFloorY: Float?
     private var latestReticleHit: ReticleHit?
@@ -363,8 +367,10 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let path: AsyncTableWriter
         let frames: AsyncTableWriter
         let framesV2: AsyncTableWriter
-        let depth: DepthBufferFile
-        let confidence: DepthBufferFile
+        let depth: DepthBufferFile?
+        let confidence: DepthBufferFile?
+        var sceneExtras = ARSceneExtras()
+        var surveyAtStop: SurveySnapshot?
         let drops: DropTracker
         let judge = JudgeEngine()
         let startShift: Double
@@ -410,6 +416,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             rotationSource: String,
             pressedHost: Double,
             setup: Setup,
+            hasDepth: Bool,
             cameraBaseDict: [String: Any],
             readout: LensCalibrationEngine.ReadoutProfile,
             colorDesc: ColorDescriptor,
@@ -446,11 +453,11 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             self.frames = try AsyncTableWriter(url: takeDir.appending(path: "frames.csv"), header: WitnessCSV.frames)
             self.framesV2 = try AsyncTableWriter(url: takeDir.appending(path: "frames_v2.csv"), header: WitnessCSV.framesV2)
             // ARKit take/room_depth stays f32 + room_depth_confidence u8 (matching v1 Scan.swift & Store.swift).
-            self.depth = try DepthBufferFile(directory: takeDir, name: "room_depth", forceF16Metres: false)
-            self.confidence = try DepthBufferFile(directory: takeDir, name: "room_depth_confidence", forceF16Metres: false)
+            self.depth = hasDepth ? try DepthBufferFile(directory: takeDir, name: "room_depth", forceF16Metres: false) : nil
+            self.confidence = hasDepth ? try DepthBufferFile(directory: takeDir, name: "room_depth_confidence", forceF16Metres: false) : nil
             self.drops = DropTracker(csvURL: takeDir.appending(path: "drops.csv"), onDrop: onDrop)
             self.drops.register(stream: "back", nominalFPS: fps, isCFR: true)
-            self.drops.register(stream: "room_depth", nominalFPS: fps * 0.5, isCFR: false)
+            if hasDepth { self.drops.register(stream: "room_depth", nominalFPS: fps * 0.5, isCFR: false) }
         }
     }
 
@@ -477,6 +484,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let drops: DropTracker
         let startedAt = Date()
 
+        var sceneExtras = ARSceneExtras()
         var movie: MovieWriter?
         var movieCreationFailed = false
         var movieFailedReported = false
@@ -875,6 +883,15 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 dipping = false
                 thermalLevel = 0
                 latestReticleHit = nil
+                let closingFilmSurvey = hasFilmSurveyState
+                filmSurveyActive = false
+                if closingFilmSurvey {
+                    hasFilmSurveyState = false
+                    surveyPoints.removeAll()
+                    surveyFloorY = nil
+                    explicitSurveyFloorY = nil
+                    latestCameraPos = nil
+                }
                 if !preserveColorFallbacksAcrossClose {
                     resetSessionColorFallbacksOnQueue()
                 }
@@ -888,9 +905,11 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.didKeepSpace = false
                     s.latestPressure = ("nominal", [])
                     s.latestSurvey.active = false
+                    if closingFilmSurvey { s.latestSurvey = SurveySnapshot(useImperial: s.surveyUseImperial) }
                     s.latestReticleHit = nil
                     s.fallbackNote = nil
                 }
+                if closingFilmSurvey { onSurveySnapshot?(latestSurvey) }
                 cont.resume(returning: detached)
             }
         }
@@ -1023,6 +1042,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             }
             cfg.planeDetection = [.horizontal, .vertical]
         case .film:
+            cfg.planeDetection = [.horizontal]
             if supportsMesh {
                 cfg.sceneReconstruction = .mesh
                 hasMesh = true
@@ -1171,11 +1191,15 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             ycbcrMatrixTag: ""
         )
 
-        if purpose == .survey && !canKeep {
+        let droppedFilmSurvey = !canKeep && hasFilmSurveyState && purpose != .survey
+        if !canKeep || purpose != .film { filmSurveyActive = false }
+        if !canKeep || purpose == .survey { hasFilmSurveyState = false }
+        if !canKeep {
             surveyPoints.removeAll()
             surveyFloorY = nil
             explicitSurveyFloorY = nil
             latestReticleHit = nil
+            latestCameraPos = nil
         }
 
         stateLock.withLockUnchecked { s in
@@ -1191,14 +1215,15 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             if purpose == .scan {
                 s.latestScanProgress = ScanProgress(trackingLabel: canKeep ? "Ready" : "Starting")
             }
-            s.latestSurvey.active = (purpose == .survey)
-            if purpose != .survey || !canKeep {
+            s.latestSurvey.active = (purpose == .survey || filmSurveyActive)
+            if !s.latestSurvey.active || !canKeep {
                 s.latestReticleHit = nil
             }
-            if purpose == .survey && !canKeep {
-                s.latestSurvey = SurveySnapshot(active: true, useImperial: s.surveyUseImperial)
+            if !canKeep {
+                s.latestSurvey = SurveySnapshot(active: purpose == .survey, useImperial: s.surveyUseImperial)
             }
         }
+        if droppedFilmSurvey { onSurveySnapshot?(latestSurvey) }
         onFallbackNote?(fallbackNote)
         if purpose != .film { onReady?(true) }
 
@@ -1327,6 +1352,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                         rotationSource: rotationSource,
                         pressedHost: pressedHost,
                         setup: currentSetup,
+                        hasDepth: session.configuration?.frameSemantics.contains(.sceneDepth) == true,
                         cameraBaseDict: camDict,
                         readout: readout,
                         colorDesc: desc,
@@ -1357,7 +1383,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     if run.hasAudio {
                         run.drops.register(stream: "audio_back", nominalFPS: 0, isCFR: false)
                     }
-                    run.sparseDepth = thermalLevel >= 2
+                    run.sparseDepth = run.depth != nil && thermalLevel >= 2
                     if run.sparseDepth { run.shedStreams.insert("room_depth") }
                     if let lens {
                         run.aeLockedAtStart = lens.exposureMode == .locked || (lens.exposureMode == .custom && !exposure.isFollowing)
@@ -1408,6 +1434,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     return
                 }
                 filmRun = nil
+                if filmSurveyActive && !spaceWasResetOrPaused { run.surveyAtStop = latestSurvey }
                 // Snapshot audio meter right at detach so post-stop audio during finalize/OBJ export cannot skew it.
                 let summaries = audioMeter.summaries()
                 let peakLinear = audioMeter.overallPeakLinear
@@ -1420,7 +1447,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 }
                 applyFilmLightOnQueue()
 
-                let anchors = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+                let frameAnchors = session.currentFrame?.anchors ?? []
+                run.sceneExtras.capturePlanes(from: frameAnchors)
+                let anchors = frameAnchors.compactMap { $0 as? ARMeshAnchor }
                 let mesh = Self.extractMesh(from: anchors)
                 let kept = run.didKeepSpace && !spaceWasResetOrPaused
                 stateLock.withLockUnchecked { $0.isRecording = false }
@@ -1441,8 +1470,8 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         await run.path.close()
         await run.frames.close()
         await run.framesV2.close()
-        await run.depth.close()
-        await run.confidence.close()
+        await run.depth?.close()
+        await run.confidence?.close()
         if let ride = run.rideLog { await ride.close() }
         await run.drops.close()
         if let wav = run.wavWriter { await wav.close() }
@@ -1465,11 +1494,12 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         if let err = run.path.lastError { appendWriteError("path.csv", err.localizedDescription) }
         if let err = run.frames.lastError { appendWriteError("frames.csv", err.localizedDescription) }
         if let err = run.framesV2.lastError { appendWriteError("frames_v2.csv", err.localizedDescription) }
-        if let err = run.depth.lastError { appendWriteError("room_depth", err.localizedDescription) }
-        if let err = run.confidence.lastError { appendWriteError("room_depth_confidence", err.localizedDescription) }
+        if let err = run.depth?.lastError { appendWriteError("room_depth", err.localizedDescription) }
+        if let err = run.confidence?.lastError { appendWriteError("room_depth_confidence", err.localizedDescription) }
         if let err = run.rideLog?.lastError { appendWriteError("ride.csv", err.localizedDescription) }
         if let err = run.wavWriter?.lastError { appendWriteError("back.wav", err.localizedDescription) }
         if let wavErr = run.wavInitError { appendWriteError("back.wav", wavErr) }
+        writeErrors.append(contentsOf: await run.sceneExtras.write(to: run.takeDir))
         if !writeErrors.isEmpty {
             AppLogger.error("arscan", "film write errors: \(writeErrors.joined(separator: "; "))")
         }
@@ -1607,7 +1637,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             "path": "live",
             "path_good": SafeJSON.finite(pathGood),
             "mesh_parts": meshParts,
-            "room_depth_frames": run.depth.count,
+            "room_depth_frames": run.depth?.count ?? 0,
             "room_depth_type": "f32",
             "cooled": shedList,
             "microphones": run.providesAudio ? "one" : "none",
@@ -1658,6 +1688,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             thermalShedStreams: shedList,
             maxDistanceFromStartM: run.maxDistM,
             fallbackNote: run.fallbackNote,
+            surveyAtStop: run.surveyAtStop,
             finalizeFailed: finalizeFailed,
             writeErrors: writeErrors
         )
@@ -1884,7 +1915,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     }
 
                     let frame = session.currentFrame
-                    let meshAnchors = frame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+                    let frameAnchors = frame?.anchors ?? []
+                    run.sceneExtras.capturePlanes(from: frameAnchors)
+                    let meshAnchors = frameAnchors.compactMap { $0 as? ARMeshAnchor }
                     let mesh = Self.extractMesh(from: meshAnchors)
                     let probe = run.wantEnvProbe ? Self.bestProbe(from: frame) : nil
                     let kept = run.didKeepSpace && !spaceWasResetOrPaused
@@ -1959,6 +1992,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         if let err = run.confidence.lastError { appendWriteError("room_depth_confidence", err.localizedDescription) }
         if let err = run.faceTable?.lastError { appendWriteError("face.csv", err.localizedDescription) }
         if let err = run.faceVertices?.lastError { appendWriteError("face_vertices.f32", err.localizedDescription) }
+        writeErrors.append(contentsOf: await run.sceneExtras.write(to: run.scanDir))
         if !writeErrors.isEmpty {
             AppLogger.error("arscan", "scan write errors: \(writeErrors.joined(separator: "; "))")
         }
@@ -2394,6 +2428,31 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     // MARK: - Survey (`.survey`)
 
+    private var filmSurveyLiveOnQueue: Bool {
+        filmSurveyActive && currentPurpose == .film && sessionRunningUnpaused
+    }
+
+    private func invalidateFilmReticleOnQueue() {
+        latestReticleHit = nil
+        let snap = buildSurveySnapshotOnQueue(camera: session.currentFrame?.camera)
+        stateLock.withLockUnchecked { s in
+            s.latestReticleHit = nil
+            s.latestSurvey = snap
+        }
+        onSurveySnapshot?(snap)
+    }
+
+    /// Enable after opening film. Starting and stopping its writers leaves the overlay live.
+    func setFilmSurveyActive(_ active: Bool) {
+        queue.async { [self] in
+            guard !active || (currentPurpose == .film && sessionRunningUnpaused) else { return }
+            guard filmSurveyActive != active else { return }
+            filmSurveyActive = active
+            hasFilmSurveyState = active || !surveyPoints.isEmpty || surveyFloorY != nil
+            invalidateFilmReticleOnQueue()
+        }
+    }
+
     func setSurveyViewportSize(_ size: CGSize?) {
         stateLock.withLockUnchecked { s in
             if let size, size.width > 1, size.height > 1 {
@@ -2429,7 +2488,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             )
         }
         queue.async { [self] in
-            guard let hit = latestReticleHit else {
+            guard let hit = latestReticleHit, currentPurpose == .survey || (filmSurveyLiveOnQueue && preview != nil) else {
                 onSurveySnapshot?(stateLock.withLockUnchecked { $0.latestSurvey })
                 return
             }
@@ -2460,8 +2519,11 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     @discardableResult
     func setFloorFromReticle() -> Float? {
-        let predictedY = stateLock.withLockUnchecked { $0.latestReticleHit?.position.y ?? $0.latestSurvey.floorY }
+        let predictedY = stateLock.withLockUnchecked { s in
+            s.latestReticleHit?.position.y ?? (s.purpose == .survey ? s.latestSurvey.floorY : nil)
+        }
         queue.async { [self] in
+            guard currentPurpose == .survey || (filmSurveyLiveOnQueue && predictedY != nil && latestReticleHit != nil) else { return }
             if let hit = latestReticleHit {
                 surveyFloorY = hit.position.y
                 explicitSurveyFloorY = hit.position.y
@@ -2669,7 +2731,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     func applyThermalShed(level: Int) {
         queue.async { [self] in
             thermalLevel = level
-            if let run = filmRun {
+            if let run = filmRun, run.depth != nil {
                 let shouldSparse = level >= 2
                 if shouldSparse && !run.sparseDepth {
                     run.sparseDepth = true
@@ -2736,6 +2798,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         switch purpose {
         case .film:
             handleFilmFrame(frame, tHost: tHost, rawT: rawT, tCallback: tCallback)
+            if filmSurveyActive && sessionRunningUnpaused { updateSurveyOnQueue(frame, tHost: tHost) }
         case .scan:
             handleScanFrame(frame, tHost: tHost, rawT: rawT)
         case .survey:
@@ -2976,6 +3039,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             s.didKeepSpace = false
             s.isLive = false
         }
+        if filmSurveyActive { invalidateFilmReticleOnQueue() }
         onSpaceReset?()
         onTrouble?("Tracking camera stopped: \(error.localizedDescription)")
     }
@@ -2987,6 +3051,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         sessionRunningUnpaused = false
         spaceWasResetOrPaused = true
         stateLock.withLockUnchecked { $0.didKeepSpace = false }
+        if filmSurveyActive { invalidateFilmReticleOnQueue() }
         onSpaceReset?()
         onTrouble?("Interrupted")
     }
@@ -3177,6 +3242,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
 
         let (_, seq) = run.drops.recordWritten(stream: "back", tHost: tHost, tRawPTS: rawT, nominalFPS: run.fps)
+        run.sceneExtras.sample(frame, index: run.count)
 
         let pose = frame.camera.transform
         let pos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
@@ -3300,14 +3366,14 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
         // 4. take/room_depth.{bin,csv} (f32) + room_depth_confidence.{bin,csv} (u8)
         let depthStride = run.sparseDepth ? 6 : 2
-        if run.count % 2 == 0, let d = depthMap {
+        if run.count % 2 == 0, let d = depthMap, let depth = run.depth, let confidence = run.confidence {
             if run.count % depthStride == 0 {
                 if run.count % 10 == 0 {
                     run.judge.recordLaserReach(Self.nearFraction(d))
                 }
                 enqueueDepthWrite(
-                    depthFile: run.depth,
-                    confidenceFile: run.confidence,
+                    depthFile: depth,
+                    confidenceFile: confidence,
                     drops: run.drops,
                     stream: "room_depth",
                     depth: d,
@@ -3343,7 +3409,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Emit coach signal when fault changes.
         let sig: CoachEngine.Signal? = {
             if shifted { return .exposureShifted }
-            if run.sparseDepth { return .thermalWarm }
+            if thermalLevel >= 2 { return .thermalWarm }
             switch run.judge.currentFault {
             case .fast: return .slower
             case .dark: return .moreLight
@@ -3451,6 +3517,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             }
 
             if let writtenIdx {
+                run.sceneExtras.sample(frame, index: run.frames)
                 if run.firstTHost == nil { run.firstTHost = tHost }
                 run.lastTHost = tHost
 
@@ -3615,6 +3682,10 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let (trackCode, trackReason, _) = Self.describeTracking(frame.camera.trackingState)
         emitTrackingIfNeeded(code: trackCode, reason: trackReason, tHost: tHost)
 
+        updateSurveyOnQueue(frame, tHost: tHost)
+    }
+
+    private func updateSurveyOnQueue(_ frame: ARFrame, tHost: Double) {
         let camCol = frame.camera.transform.columns.3
         let camPos = SIMD3<Float>(camCol.x, camCol.y, camCol.z)
         latestCameraPos = camPos
@@ -3733,7 +3804,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }()
 
         return SurveySnapshot(
-            active: currentPurpose == .survey,
+            active: currentPurpose == .survey || filmSurveyLiveOnQueue,
             points: projected,
             floorY: surveyFloorY,
             cameraHeightM: camHeight,
@@ -5198,6 +5269,46 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         if let last = try? h.read(upToCount: 1), last.first != 0x0A {
             _ = try? h.seekToEnd()
             try? h.write(contentsOf: Data([0x0A]))
+        }
+    }
+}
+
+private extension ARSceneExtras {
+    mutating func sample(_ frame: ARFrame, index: Int) {
+        guard index.isMultiple(of: 3), let cloud = frame.rawFeaturePoints else { return }
+        accumulate(identifiers: cloud.identifiers, positions: cloud.points)
+    }
+
+    mutating func capturePlanes(from anchors: [ARAnchor]) {
+        planes = anchors.compactMap { anchor in
+            guard let plane = anchor as? ARPlaneAnchor else { return nil }
+            let alignment: Plane.Alignment
+            switch plane.alignment {
+            case .horizontal: alignment = .horizontal
+            case .vertical: alignment = .vertical
+            @unknown default: return nil
+            }
+            let extent = plane.planeExtent
+            return Plane(
+                id: plane.identifier, alignment: alignment, classification: Self.classification(of: plane),
+                transform: plane.transform, center: plane.center, width: extent.width, height: extent.height,
+                rotationY: extent.rotationOnYAxis
+            )
+        }
+    }
+
+    private static func classification(of plane: ARPlaneAnchor) -> Plane.Classification? {
+        guard ARPlaneAnchor.isClassificationSupported else { return nil }
+        switch plane.classification {
+        case .floor: return .floor
+        case .wall: return .wall
+        case .ceiling: return .ceiling
+        case .table: return .table
+        case .seat: return .seat
+        case .window: return .window
+        case .door: return .door
+        case .none: return .unclassified
+        @unknown default: return .unclassified
         }
     }
 }

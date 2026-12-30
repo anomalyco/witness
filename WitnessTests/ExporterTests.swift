@@ -974,4 +974,111 @@ struct ExporterTests {
         defer { JSStringRelease(source) }
         #expect(JSCheckScriptSyntax(context.jsGlobalContextRef, source, nil, 1, nil))
     }
+
+    @Test("Feature PLY has tightly packed little-endian XYZ in path space and no empty sidecars")
+    func featurePointsPLY() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ply = dir.appending(path: "feature_points.ply")
+        func header(_ n: Int) -> Data {
+            Data(("ply\nformat binary_little_endian 1.0\ncomment metres, same ARKit world space as path.csv\n"
+                + "element vertex \(n)\nproperty float x\nproperty float y\nproperty float z\nend_header\n").utf8)
+        }
+        var scene = ARSceneExtras()
+        #expect(scene.featurePointsPLY() == header(0))
+        let emptyErrors = await scene.write(to: dir)
+        #expect(emptyErrors.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+
+        scene.accumulate(identifiers: [0], positions: [SIMD3(1, -2, 0.5)])
+        let vertex = Data([0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0, 0, 0, 0x3f])
+        #expect(scene.featurePointsPLY() == header(1) + vertex)
+
+        let positions = (1...512).map { i in SIMD3<Float>(Float(i), Float(-i), Float(i) * 0.25) }
+        scene.accumulate(identifiers: Array(1...512), positions: positions)
+        let errors = await scene.write(to: dir)
+        #expect(errors.isEmpty)
+        let data = try Data(contentsOf: ply)
+        #expect(data.starts(with: header(513) + vertex))
+        #expect(data.count == header(513).count + 513 * 12)
+        #expect(try PLYExporter.read(from: ply).vertices == [SIMD3(1, -2, 0.5)] + positions)
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "planes.json").path))
+    }
+
+    @Test("Feature IDs stop growing at 200,000 while known points keep their latest finite position")
+    func featurePointLimit() {
+        var scene = ARSceneExtras()
+        scene.accumulate(identifiers: [5, 5, 6], positions: [.zero, SIMD3(1, 2, 3), SIMD3(.nan, 0, 0)])
+        #expect(scene.points == [SIMD3(1, 2, 3)])
+        scene.accumulate(identifiers: Array(6...200_004), positions: Array(repeating: .zero, count: 199_999))
+        scene.accumulate(
+            identifiers: [.max, 5, 200_004, 5],
+            positions: [SIMD3(7, 8, 9), SIMD3(-1, -2, -3), SIMD3(4, 5, 6), SIMD3(0, 0, .infinity)]
+        )
+        #expect(scene.points.count == 200_000)
+        #expect(scene.points.first == SIMD3(-1, -2, -3))
+        #expect(scene.points.last == SIMD3(4, 5, 6))
+    }
+
+    @Test("Planes store column-major transforms, local centers, extents and optional classification")
+    func scenePlanesJSON() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = UUID()
+        let pose = simd_float4x4(columns: (SIMD4(0, 0, -1, 0), SIMD4(0, 1, 0, 0),
+                                           SIMD4(1, 0, 0, 0), SIMD4(4, -2, 7, 1)))
+        var scene = ARSceneExtras()
+        scene.planes = [
+            try #require(ARSceneExtras.Plane(
+                id: id, alignment: .horizontal, classification: .floor, transform: pose,
+                center: SIMD3(1, 0, -3), width: 4.5, height: 3, rotationY: -0.125
+            )),
+            try #require(ARSceneExtras.Plane(
+                id: UUID(), alignment: .vertical, classification: nil, transform: pose,
+                center: .zero, width: 1, height: 2, rotationY: 0
+            )),
+            try #require(ARSceneExtras.Plane(
+                id: UUID(), alignment: .vertical, classification: .unclassified, transform: pose,
+                center: .zero, width: 1, height: 2, rotationY: 0
+            )),
+        ]
+        let errors = await scene.write(to: dir)
+        #expect(errors.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "feature_points.ply").path))
+        let data = try Data(contentsOf: dir.appending(path: "planes.json"))
+        let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(root["space"] as? String == "arkit_world_y_up_m")
+        let planes = try #require(root["planes"] as? [[String: Any]])
+        try #require(planes.count == 3)
+        let floor = planes[0]
+        #expect(floor["id"] as? String == id.uuidString)
+        #expect(floor["alignment"] as? String == "horizontal")
+        #expect(floor["classification"] as? String == "floor")
+        #expect(floor["transform"] as? [Float] == [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 4, -2, 7, 1])
+        #expect(floor["center"] as? [Float] == [1, 0, -3])
+        #expect(floor["width"] as? Float == 4.5)
+        #expect(floor["height"] as? Float == 3)
+        #expect(floor["rotation_y"] as? Float == -0.125)
+        #expect(planes[1]["alignment"] as? String == "vertical")
+        #expect(planes[1]["classification"] == nil)
+        #expect(planes[2]["classification"] as? String == "none")
+    }
+
+    @Test("Plane snapshots reject non-finite transforms, centers and extents")
+    func nonFiniteScenePlanes() {
+        func plane(
+            pose: simd_float4x4 = matrix_identity_float4x4, center: SIMD3<Float> = .zero,
+            width: Float = 1, height: Float = 2, rotation: Float = 0
+        ) -> ARSceneExtras.Plane? {
+            ARSceneExtras.Plane(id: UUID(), alignment: .horizontal, classification: nil, transform: pose,
+                                center: center, width: width, height: height, rotationY: rotation)
+        }
+        var pose = matrix_identity_float4x4
+        pose.columns.2.y = .infinity
+        #expect(plane(pose: pose) == nil)
+        #expect(plane(center: SIMD3(1, .nan, 2)) == nil)
+        #expect(plane(width: -.infinity) == nil)
+        #expect(plane(height: .nan) == nil)
+        #expect(plane(rotation: .infinity) == nil)
+    }
 }

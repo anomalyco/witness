@@ -62,6 +62,7 @@
 		6E75CF467A22BFFF6261E85B /* StorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 853CFF2F71B34890C12F699A /* StorageManager.swift */; };
 		705BD232F14B7850489240E4 /* Soft.m in Sources */ = {isa = PBXBuildFile; fileRef = E67A887FEC47A863F7BDE090 /* Soft.m */; };
 		7BE753310241538E3D0F1228 /* StreamingWAVWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3D893C7399D823D8E0812 /* StreamingWAVWriter.swift */; };
+		7D01197E5FEEFB71D364C714 /* ARSceneExtras.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51E9DDC6B321FE61DA359FA8 /* ARSceneExtras.swift */; };
 		7D63D71D299D50431AEF6CE9 /* ExplainerGallery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 137E8E73F0EDBA01D1AF58F5 /* ExplainerGallery.swift */; };
 		7DA367C7B6D9B013F8B8D6C3 /* WitnessApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77E49C234DD8C079A4C4FE0D /* WitnessApp.swift */; };
 		7E36CD34F272644830268264 /* TakeJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C9A5A010AFB0761D15DBA7 /* TakeJournal.swift */; };
@@ -175,6 +176,7 @@
 		49C486AADC97068A857DCF75 /* ColorScience.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColorScience.swift; sourceTree = "<group>"; };
 		4DAFA01FB28A1B0F6E200700 /* CameraRefusedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRefusedView.swift; sourceTree = "<group>"; };
 		4F64B640E8E92D62E19E30F6 /* ProjectStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectStore.swift; sourceTree = "<group>"; };
+		51E9DDC6B321FE61DA359FA8 /* ARSceneExtras.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARSceneExtras.swift; sourceTree = "<group>"; };
 		5278708D3064CEAA0E53F851 /* AudioSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioSheetView.swift; sourceTree = "<group>"; };
 		52CEB398302CAC7282B9F02A /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
 		55A3C2670E2F33728FCE8344 /* PrompterEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrompterEngine.swift; sourceTree = "<group>"; };
@@ -446,6 +448,7 @@
 			isa = PBXGroup;
 			children = (
 				B8AED0B77AD4A94AFB864209 /* ARScanEngine.swift */,
+				51E9DDC6B321FE61DA359FA8 /* ARSceneExtras.swift */,
 				11D66828F6BABE6F246E876E /* FaceScanEngine.swift */,
 				317AEECF5CF86AE2D9DA698E /* ObjectCaptureEngine.swift */,
 				F02411EC97E4540AE6E11333 /* RoomPlanEngine.swift */,
@@ -719,6 +722,7 @@
 			files = (
 				00B520EF8A5393EE86B93EBD /* ACamSheetView.swift in Sources */,
 				0150D0703DC1497FC4F9DABC /* ARScanEngine.swift in Sources */,
+				7D01197E5FEEFB71D364C714 /* ARSceneExtras.swift in Sources */,
 				6534878457AE66290692EB43 /* AVCaptureEngine.swift in Sources */,
 				421BDD39A04FF9DF4AB311D5 /* AppLogger.swift in Sources */,
 				6DC26DC77B9C5DC43994C024 /* AppPackExporter.swift in Sources */,
