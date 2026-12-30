@@ -1890,9 +1890,6 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
     private var surveyLinesBuffer: SpaceGPUBuffer?
     private var sunBuffer: SpaceGPUBuffer?
     private var frustumBuffers: FrustumBuffers?
-    /// 3-slot ring matching `MTKView`'s drawable count so in-flight frames aren't overwritten.
-    private var frustumBufferPool: [FrustumBuffers?] = [nil, nil, nil]
-    private var frustumPoolIndex: Int = 0
     private var meshBuildGeneration: UInt64 = 0
     private var inFlightMeshVariant: MeshColorVariant?
     nonisolated(unsafe) private var meshBuildTask: Task<Void, Never>?
@@ -2056,8 +2053,6 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         surveyLinesBuffer = nil
         sunBuffer = nil
         frustumBuffers = nil
-        frustumBufferPool = [nil, nil, nil]
-        frustumPoolIndex = 0
         mesh = MeshData()
         validPoses = []
         fingerprint = nil
@@ -2402,8 +2397,6 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         surveyLinesBuffer = nil
         sunBuffer = nil
         frustumBuffers = nil
-        frustumBufferPool = [nil, nil, nil]
-        frustumPoolIndex = 0
 
         ensureMeshBuffer(device: device, mesh: mesh, variant: initialVariant)
 
@@ -2463,8 +2456,6 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
                 self.surveyLinesBuffer = survey.lines
                 self.sunBuffer = sun
                 self.frustumBuffers = nil
-                self.frustumBufferPool = [nil, nil, nil]
-                self.frustumPoolIndex = 0
                 self.requestRedraw()
             }
         }
@@ -2543,16 +2534,13 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         if let existing = frustumBuffers, existing.corners.isClose(to: corners, tolerance: tolerance) {
             return existing
         }
-        let slot = frustumPoolIndex
-        frustumPoolIndex = (frustumPoolIndex + 1) % frustumBufferPool.count
         let built = SpaceGeometryBuilder.buildFrustum(
             device: device,
             corners: corners,
             frustumSize: scene.frustumSize,
             tubeRadius: scene.tubeRadius,
-            reusing: frustumBufferPool[slot]
+            reusing: nil
         )
-        frustumBufferPool[slot] = built
         frustumBuffers = built
         return built
     }
@@ -3010,7 +2998,7 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         lastFrameTime = now
 
         // Pull latest synced video frame for the 3D camera frustum.
-        let filmTexture: MTLTexture?
+        let filmLease: SpaceVideoGlimpse.FrameLease?
         if let glimpse {
             let explicitTime: CMTime?
             if isPlaying {
@@ -3021,14 +3009,15 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
                 explicitTime = nil
             }
             let previous = glimpse.texture
-            filmTexture = glimpse.refresh(device: device, explicitTime: explicitTime)
-            if filmTexture !== previous {
+            filmLease = glimpse.refreshLease(device: device, explicitTime: explicitTime)
+            if filmLease?.texture !== previous {
                 glimpseRetryTask?.cancel()
                 glimpseRetryTask = nil
             }
         } else {
-            filmTexture = nil
+            filmLease = nil
         }
+        let filmTexture = filmLease?.texture
 
         // Lock frustum pose to live AVPlayer host-time during playback when aligned with `time`.
         let poseTime: Double?
@@ -3262,6 +3251,7 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         }
 
         // 7. Moving camera frustum (synced video frame or translucent dark plane + pyramid + apex dot).
+        var boundFilmLease: SpaceVideoGlimpse.FrameLease?
         if let sampled = samplePose(at: poseTime) {
             let frustum = ensureFrustumBuffers(device: device, pose: sampled)
             let pose = sampled.transform
@@ -3301,6 +3291,7 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
                     encoder.setVertexBytes(&payload, length: MemoryLayout<FilmQuadPayload>.stride, index: 0)
                     encoder.setVertexBytes(&u, length: uniformStride, index: 1)
                     encoder.setFragmentTexture(filmTexture, index: 0)
+                    boundFilmLease = filmLease
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                     encoder.setRenderPipelineState(mainPipeline)
                 } else {
@@ -3359,6 +3350,11 @@ private final class SpaceRendererCoordinator: NSObject, MTKViewDelegate, UIGestu
         }
         let committed = AppForegroundGate.withForegroundCommit {
             commandBuffer.present(drawable)
+            if let lease = boundFilmLease {
+                commandBuffer.addCompletedHandler { @Sendable _ in
+                    withExtendedLifetime(lease) {}
+                }
+            }
             commandBuffer.commit()
             return true
         } ?? false

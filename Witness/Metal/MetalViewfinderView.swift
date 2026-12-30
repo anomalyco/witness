@@ -917,7 +917,6 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         var pendingRender: Bool = false
         var inFlightCount: Int = 0
         var needsRetryAfterInFlight: Bool = false
-        var isEncoding: Bool = false
         var isInWindow: Bool = false
         var isBackgrounded: Bool = false
         var isTornDown: Bool = false
@@ -1141,25 +1140,15 @@ private final class ViewfinderRenderer: @unchecked Sendable {
 
     func setBackgrounded(_ backgrounded: Bool) {
         commitLock.lock()
-        let wasEncoding = stateLock.withLock { s -> Bool in
+        stateLock.withLock { s in
             s.isBackgrounded = backgrounded
             if backgrounded {
                 s.needsRetryAfterInFlight = false
             }
-            return backgrounded && s.isEncoding
         }
         commitLock.unlock()
         if backgrounded {
-            if wasEncoding {
-                let drained = DispatchSemaphore(value: 0)
-                renderQueue.async { [weak self] in
-                    self?.flushTextureCache(releaseTransientTextures: false)
-                    drained.signal()
-                }
-                _ = drained.wait(timeout: .now() + 0.2)
-            } else {
-                scheduleCacheFlush(releaseTransientTextures: false)
-            }
+            scheduleCacheFlush(releaseTransientTextures: false)
         }
     }
 
@@ -1323,9 +1312,6 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     private func renderOnce() {
         autoreleasepool {
             guard let snap = beginRenderSnapshot() else { return }
-            defer {
-                stateLock.withLock { $0.isEncoding = false }
-            }
 
             if snap.resetAspect {
                 lastReportedLiveAspect = nil
@@ -1814,7 +1800,6 @@ private final class ViewfinderRenderer: @unchecked Sendable {
                   s.drawableSize.height >= 2.0 else {
                 return nil
             }
-            s.isEncoding = true
             let resetAspect = s.resetAspect
             let resetScope = s.resetScopeThrottle
             let forceClear = s.needsClear

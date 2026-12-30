@@ -622,8 +622,9 @@ final class HDRIEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
 
             if bracketFrames.isEmpty {
                 for (item, _) in paired {
+                    let activeCtx = AppForegroundGate.isBackgrounded ? swCtx : ciCtx
                     guard let cg = item.cgImage,
-                          let d = Self.decodeLinearRGB(cgImage: cg, maxDim: maxDim, fixedSize: targetSize, context: ciCtx) else {
+                          let d = Self.decodeLinearRGB(cgImage: cg, maxDim: maxDim, fixedSize: targetSize, context: activeCtx) else {
                         continue
                     }
                     if targetSize == nil {
@@ -873,7 +874,6 @@ final class HDRIEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         let finalRot = resolvePhotoRotation(fallback: orientation)
         let frameCount = max(1, min(15, setup.hdri.cleanPlateFrames))
         let maxDim = frameCount > 7 ? 1536 : 2048
-        let ciCtx = self.ciContext
         let captureRefDNG: Bool
         if setup.hdri.saveRawDNG {
             captureRefDNG = await supportsBayerRaw()
@@ -899,7 +899,7 @@ final class HDRIEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             if firstTHost == nil { firstTHost = proc.tHost }
             lastTHost = proc.tHost
 
-            if let d = Self.decodeLinearRGB(cgImage: cg, maxDim: maxDim, fixedSize: targetSize, context: ciCtx) {
+            if let d = Self.decodeLinearRGB(cgImage: cg, maxDim: maxDim, fixedSize: targetSize, context: self.ciContext) {
                 if targetSize == nil { targetSize = (d.w, d.h) }
                 if d.w == targetSize?.w, d.h == targetSize?.h {
                     linearFrames.append(LinearHDRImage(

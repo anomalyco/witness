@@ -566,6 +566,12 @@ final class ScopeDataBox: @unchecked Sendable {
 // MARK: - Live Synced Video Frame for 3D Camera Frustum
 
 final class SpaceVideoGlimpse: @unchecked Sendable {
+    struct FrameLease: @unchecked Sendable {
+        let texture: MTLTexture
+        let cvTexture: CVMetalTexture
+        let pixelBuffer: CVPixelBuffer
+    }
+
     let output: AVPlayerItemVideoOutput
     private let lock = NSLock()
     private var _isComposedUpright: Bool = false
@@ -573,7 +579,7 @@ final class SpaceVideoGlimpse: @unchecked Sendable {
     private var _textureSize: CGSize = .zero
     private var _generation: UInt64 = 0
     private var cache: CVMetalTextureCache?
-    private var kept: CVMetalTexture?
+    private var keptLease: FrameLease?
     private var framesSinceFlush: Int = 0
 
     /// True when the `AVPlayerItem` has a `videoComposition` that already rotates frames upright.
@@ -619,7 +625,7 @@ final class SpaceVideoGlimpse: @unchecked Sendable {
 
     func reset() {
         lock.lock()
-        kept = nil
+        keptLease = nil
         _texture = nil
         _textureSize = .zero
         _generation &+= 1
@@ -633,10 +639,14 @@ final class SpaceVideoGlimpse: @unchecked Sendable {
     /// Pulls the latest decoded frame for the current host time (or explicit `itemTime` while scrubbing).
     @discardableResult
     func refresh(device: MTLDevice, explicitTime: CMTime? = nil) -> MTLTexture? {
+        refreshLease(device: device, explicitTime: explicitTime)?.texture
+    }
+
+    func refreshLease(device: MTLDevice, explicitTime: CMTime? = nil) -> FrameLease? {
         lock.lock()
         defer { lock.unlock() }
         let t = explicitTime ?? output.itemTime(forHostTime: CACurrentMediaTime())
-        guard t.isValid, t.isNumeric else { return _texture }
+        guard t.isValid, t.isNumeric else { return keptLease }
         if output.hasNewPixelBuffer(forItemTime: t),
            let pb = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
             if cache == nil {
@@ -649,7 +659,7 @@ final class SpaceVideoGlimpse: @unchecked Sendable {
                 if CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, w, h, 0, &cvTex) == kCVReturnSuccess,
                    let cvTex,
                    let mtl = CVMetalTextureGetTexture(cvTex) {
-                    kept = cvTex
+                    keptLease = FrameLease(texture: mtl, cvTexture: cvTex, pixelBuffer: pb)
                     _texture = mtl
                     _textureSize = CGSize(width: w, height: h)
                     framesSinceFlush += 1
@@ -660,7 +670,7 @@ final class SpaceVideoGlimpse: @unchecked Sendable {
                 }
             }
         }
-        return _texture
+        return keptLease
     }
 }
 
