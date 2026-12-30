@@ -167,7 +167,7 @@ private enum AudioMeterScale {
 /// so the enclosing viewfinder hierarchy is never invalidated on meter ticks.
 struct CompactAudioMeterButton: View {
     let meterHub: MeterHub
-    let fallback: AudioMeterSnapshot
+    let fallback: () -> AudioMeterSnapshot
     var micDenied: Bool = false
     let action: () -> Void
 
@@ -185,6 +185,7 @@ struct CompactAudioMeterButton: View {
     nonisolated private static let pillHeight: CGFloat = 44
 
     var body: some View {
+        let fallback = self.fallback()
         Button(action: action) {
             Group {
                 if micDenied {
@@ -241,7 +242,7 @@ struct CompactAudioMeterButton: View {
     }
 
     private var accessibilitySummary: String {
-        let channels = AudioMeterScale.resolveSnapshot(from: meterHub, fallback: fallback).channels
+        let channels = AudioMeterScale.resolveSnapshot(from: meterHub, fallback: fallback()).channels
         let clipped = channels.contains(where: \.clipped)
         let maxPeak = channels.map(\.peakDBFS).filter(\.isFinite).max() ?? -96
         let peakText = maxPeak > -90 ? "peak \(WT.dbString(maxPeak)) dBFS" : "quiet"

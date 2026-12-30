@@ -288,8 +288,15 @@ final class WitnessStore {
     var cameraControlFullscreen: Bool = false
 
     // Live readings & telemetry (updated ~2–10 Hz by the capture engine)
-    var reading = CameraReading()
-    var telemetry = TelemetrySnapshot()
+    var reading = CameraReading() {
+        didSet {
+            let locks = reading.locks
+            if locks != readingLocks { readingLocks = locks }
+        }
+    }
+    /// The lock flags of `reading`, for views that must not be rebuilt by every reading.
+    private(set) var readingLocks = CameraReading.Locks()
+    let telemetry = LiveTelemetry()
     var audioRoute = AudioRouteInfo()
     var audioSummary = AudioMeterSnapshot()
     var sun: SunPositionInfo?

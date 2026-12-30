@@ -168,10 +168,18 @@ struct VFXLockState: Equatable, Sendable {
 }
 
 extension CameraReading {
-    var focusLockBadge: (text: String, accessibilityLabel: String) {
-        if aeLocked && !afLocked { return ("AE locked", "AE locked") }
-        return ("AE/AF locked", "AE and AF locked")
+    struct Locks: Equatable, Sendable {
+        var exposure = false
+        var focus = false
+
+        var badge: (text: String, accessibilityLabel: String) {
+            if exposure && !focus { return ("AE locked", "AE locked") }
+            return ("AE/AF locked", "AE and AF locked")
+        }
     }
+
+    var locks: Locks { Locks(exposure: aeLocked, focus: afLocked) }
+    var focusLockBadge: (text: String, accessibilityLabel: String) { locks.badge }
 }
 
 // MARK: - Video quality

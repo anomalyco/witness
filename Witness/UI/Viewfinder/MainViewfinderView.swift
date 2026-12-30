@@ -653,7 +653,7 @@ struct MainViewfinderView: View {
     private var meter: some View {
         CompactAudioMeterButton(
             meterHub: store.meterHub,
-            fallback: store.audioSummary,
+            fallback: { store.audioSummary },
             micDenied: store.permissions.microphone == .denied
         ) {
             if store.phase.isActivelyRecording {
@@ -1170,8 +1170,8 @@ struct MainViewfinderView: View {
             normalizedPoint: store.focusPoint.flatMap {
                 Self.mapImagePointToVisible($0, imageRect: imageRect, visibleSize: visibleSize)
             },
-            isLocked: store.focusLocked || (store.reading.aeLocked && store.reading.afLocked),
-            lockLabel: store.reading.focusLockBadge,
+            isLocked: store.focusLocked || (store.readingLocks.exposure && store.readingLocks.focus),
+            lockLabel: store.readingLocks.badge,
             evBias: store.setup.light.evBias,
             onTap: { point in
                 guard let mapped = Self.mapVisiblePointToImage(point, imageRect: imageRect, visibleSize: visibleSize) else { return }

@@ -157,6 +157,7 @@ struct ContractSmokeTests {
             (false, false, false, "Exposure, focus, and white balance are not locked.")
         ] {
             store.reading = CameraReading(aeLocked: ae, awbLocked: wb, afLocked: af)
+            #expect(store.readingLocks == .init(exposure: ae, focus: af))
             let badge = store.reading.focusLockBadge
             #expect(badge.text == (ae && !af ? "AE locked" : "AE/AF locked"))
             #expect(badge.accessibilityLabel == (ae && !af ? "AE locked" : "AE and AF locked"))
@@ -250,6 +251,7 @@ struct ContractSmokeTests {
         #expect(store.reading.aeLocked && store.reading.afLocked && store.reading.awbLocked)
         #expect(store.vfxLock.isOn)
         store.reading.afLocked = false
+        #expect(store.readingLocks == .init(exposure: true, focus: false))
         #expect(store.vfxLock.isOn)
         #expect(store.vfxLock.detail == "Holds exposure and white balance. Focus is not locked.")
         backend.setVFXLock(!store.vfxLock.isOn)

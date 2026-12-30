@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import CoreVideo
 import CoreMedia
 import CoreGraphics
@@ -289,7 +290,11 @@ struct StreamDropStats: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-struct TelemetrySnapshot: Equatable, Sendable {
+/// A class, so views observe each field on its own. As a struct on the store, every write rebuilt every view that
+/// read any part of it, several times a second.
+@MainActor
+@Observable
+final class LiveTelemetry {
     var thermalLevel: Int = 0 // 0 nominal, 1 fair, 2 serious, 3 critical
     var pressureLevel: String = "nominal"
     var pressureFactors: [String] = []
@@ -308,10 +313,11 @@ struct TelemetrySnapshot: Equatable, Sendable {
     var liveDropsByStream: [String: Int] = [:]
     var trackingState: Int = 2 // 0 unavailable, 1 limited, 2 normal
     var trackingReason: String = ""
-    var pitchDeg: Double = 0
-    var rollDeg: Double = 0
-    var yawDeg: Double = 0
-    var headingDeg: Double?
+    // Not observed: they change on every tick, and the level draws from `MeterHub`.
+    @ObservationIgnored var pitchDeg: Double = 0
+    @ObservationIgnored var rollDeg: Double = 0
+    @ObservationIgnored var yawDeg: Double = 0
+    @ObservationIgnored var headingDeg: Double?
     var cameraHeightM: Double?
     var exposureShifted: Bool = false
     var lensSmudged: Bool = false

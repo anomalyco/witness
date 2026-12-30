@@ -645,7 +645,8 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
     }
 
     /// Appends one 1 Hz row to `sensors/telemetry.csv` (`WitnessCSV.telemetry`, 11 columns).
-    func logTelemetry(_ snap: TelemetrySnapshot, tHost: Double) {
+    @MainActor
+    func logTelemetry(_ snap: LiveTelemetry, tHost: Double) {
         guard tHost.isFinite else { return }
         guard let writer = lock.withLockUnchecked({ $0.activeWriters?.telemetry }) else { return }
         writer.appendRow([
