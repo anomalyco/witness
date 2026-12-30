@@ -1,0 +1,51 @@
+import Foundation
+
+/// Every camera control and capture that has a short animated explanation.
+enum Explainer: String, CaseIterable, Identifiable, Sendable {
+    case vfxLock, shutter, iso, whiteBalance, focus, aperture, frameRate, logAndLooks
+    case bothCameras, stabilization, tracking, hdri, scan3D, previz, cleanPlate, lensCalibration
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .vfxLock: "Lock for VFX"
+        case .shutter: "Shutter"
+        case .iso: "ISO"
+        case .whiteBalance: "White balance"
+        case .focus: "Focus"
+        case .aperture: "Aperture"
+        case .frameRate: "Frame rate"
+        case .logAndLooks: "Log and looks"
+        case .bothCameras: "Both cameras"
+        case .stabilization: "Stabilization"
+        case .tracking: "Tracking"
+        case .hdri: "HDRI"
+        case .scan3D: "3D scan"
+        case .previz: "Previz"
+        case .cleanPlate: "Clean plate"
+        case .lensCalibration: "Lens calibration"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .vfxLock: "Holds brightness, focus and color steady for the whole take."
+        case .shutter: "The wider the shutter angle, the more movement blurs."
+        case .iso: "Brightens the picture, but adds grain."
+        case .whiteBalance: "Sets which light counts as white, so colors look right."
+        case .focus: "Sets what looks sharp. Colored edges show where."
+        case .aperture: "A wider opening lets in more light and blurs the background."
+        case .frameRate: "Pictures per second. More of them gives smoother slow motion."
+        case .logAndLooks: "The file stays flat to keep detail. A look only changes the screen."
+        case .bothCameras: "Films front and back together, and measures distance."
+        case .stabilization: "Smooths shaky hands by cropping in. Leave it off for 3D tracking."
+        case .tracking: "Records your phone’s path, so 3D objects stay in place."
+        case .hdri: "Captures the light all around, so 3D objects match it."
+        case .scan3D: "Measures the room in 3D, so effects fit the real space."
+        case .previz: "Pins markers in the room to plan shots and measure distances."
+        case .cleanPlate: "The same shot with nobody in it, for removing things later."
+        case .lensCalibration: "Measures how your lens bends straight lines, so 3D lines up."
+        }
+    }
+}
