@@ -268,8 +268,11 @@ final class LiveWitnessBackend: WitnessBackend {
     private var toolOrigin: ToolOrigin?
     /// A setup chosen before this iPhone's hardware was known.
     private var pendingSetupMode: AppSetupMode?
-    /// Mirrors the engine's own white balance lock. The reading also says "locked" for manual values.
-    private var isAWBLockOn = false
+    /// Keep the app's lock observable even when the camera reports a different mode.
+    private var isAWBLockOn: Bool {
+        get { store.whiteBalanceLocked }
+        set { store.whiteBalanceLocked = newValue }
+    }
 
     // Active capture state
     private var activeBundle: ActiveBundle? {
@@ -2348,36 +2351,11 @@ final class LiveWitnessBackend: WitnessBackend {
         #endif
     }
 
-    /// True when the exposure and focus lock itself is on, not merely a manual value that reads as locked.
-    private var isExposureFocusLockOn: Bool {
-        #if targetEnvironment(simulator)
-        let light = store.setup.light
-        return (store.reading.aeLocked && light.way != .hand) || (store.reading.afLocked && light.focus != .fixed)
-        #else
-        return store.focusLocked
-        #endif
-    }
-
-    private var isWhiteBalanceLockOn: Bool {
-        #if targetEnvironment(simulator)
-        return store.reading.awbLocked && !store.setup.light.whiteByHand
-        #else
-        return isAWBLockOn
-        #endif
-    }
-
     func setVFXLock(_ on: Bool) {
         // Both calls flip, so decide from the state before either one changes it.
-        let lock = store.vfxLock
-        let exposureFocusOn = isExposureFocusLockOn
-        let whiteBalanceOn = isWhiteBalanceLockOn
-        if on {
-            if !(lock.exposure && lock.focus), !exposureFocusOn { toggleAEAFLock() }
-            if !lock.whiteBalance, !whiteBalanceOn { toggleAWBLock() }
-        } else {
-            if exposureFocusOn { toggleAEAFLock() }
-            if whiteBalanceOn { toggleAWBLock() }
-        }
+        let toggles = store.vfxLock.toggles(for: on)
+        if toggles.exposureFocus { toggleAEAFLock() }
+        if toggles.whiteBalance { toggleAWBLock() }
     }
 
     func seedManualFromLiveReading() {

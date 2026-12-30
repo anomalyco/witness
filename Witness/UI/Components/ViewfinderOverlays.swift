@@ -337,6 +337,7 @@ struct HorizonLevelOverlay: View {
 struct FocusReticleOverlay: View {
     let normalizedPoint: CGPoint?
     let isLocked: Bool
+    let lockLabel: (text: String, accessibilityLabel: String)
     let evBias: Double
     let onTap: (CGPoint) -> Void
     let onLongPress: (CGPoint) -> Void
@@ -559,14 +560,14 @@ struct FocusReticleOverlay: View {
         HStack(spacing: 3.5) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 8, weight: .bold))
-            Text("AE/AF locked")
+            Text(lockLabel.text)
                 .font(.caption.weight(.semibold))
         }
         .foregroundStyle(WT.warn)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(Color.black.opacity(0.68), in: Capsule())
-        .accessibilityLabel("AE and AF locked")
+        .accessibilityLabel(lockLabel.accessibilityLabel)
         .accessibilityIdentifier("vf.aeaf_lock_badge")
     }
 

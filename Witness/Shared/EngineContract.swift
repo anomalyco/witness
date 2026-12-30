@@ -297,6 +297,7 @@ final class WitnessStore {
     var postTakeBanner: PostTakeBanner?
     var focusPoint: CGPoint?
     var focusLocked: Bool = false
+    var whiteBalanceLocked: Bool = false
     var hasSecondaryFeed: Bool = false
     private(set) var lastDepthStepDown = CaptureDepth()
     var activePreviewAspect: CGFloat = 16.0 / 9.0

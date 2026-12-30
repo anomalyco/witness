@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Observation
 import simd
 @testable import Witness
 
@@ -18,6 +19,134 @@ struct ContractSmokeTests {
         let w = ColorScience.appleWideGamutToBT709 * SIMD3<Float>(1, 1, 1)
         #expect(abs(w.x - 1) < 1e-5 && abs(w.y - 1) < 1e-5 && abs(w.z - 1) < 1e-5)
     }
+
+    @Test("The VFX switch observes both app locks and reports exactly what the camera holds")
+    @MainActor
+    func vfxLockReadings() async throws {
+        let suite = "vfx-readings-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.isSimulated = false
+
+        await confirmation("White balance alone updates the switch") { changed in
+            withObservationTracking {
+                _ = store.vfxLock.isOn
+            } onChange: { changed() }
+            store.whiteBalanceLocked = true
+        }
+        for (ae, af, wb, detail) in [
+            (true, true, true, "Holds exposure, focus, and white balance"),
+            (true, false, true, "Holds exposure and white balance. Focus is not locked."),
+            (true, true, false, "Holds exposure and focus. White balance is not locked."),
+            (false, true, true, "Holds focus and white balance. Exposure is not locked."),
+            (true, false, false, "Holds exposure. Focus and white balance are not locked."),
+            (false, true, false, "Holds focus. Exposure and white balance are not locked."),
+            (false, false, true, "Holds white balance. Exposure and focus are not locked."),
+            (false, false, false, "Exposure, focus, and white balance are not locked.")
+        ] {
+            store.reading = CameraReading(aeLocked: ae, awbLocked: wb, afLocked: af)
+            let badge = store.reading.focusLockBadge
+            #expect(badge.text == (ae && !af ? "AE locked" : "AE/AF locked"))
+            #expect(badge.accessibilityLabel == (ae && !af ? "AE locked" : "AE and AF locked"))
+            for (exposureFocus, whiteBalance) in [(true, true), (true, false), (false, true), (false, false)] {
+                store.focusLocked = exposureFocus
+                store.whiteBalanceLocked = whiteBalance
+                let lock = store.vfxLock
+                let lost = wb ? (exposureFocus && (!ae || !af)) : whiteBalance
+                #expect(lock.isOn == (lost || (ae && af && wb)))
+                #expect(lock.detail == (lost ? detail : "Holds exposure, focus, and white balance"))
+                let release = lock.toggles(for: false)
+                #expect(release.exposureFocus == exposureFocus)
+                #expect(release.whiteBalance == whiteBalance)
+
+                // Manual settings count as held even when the corresponding readings are false.
+                let manual = VFXLockState(
+                    reading: .init(),
+                    light: .init(way: ae ? .hand : .follow, whiteByHand: wb, focus: af ? .fixed : .auto),
+                    exposureFocusOn: exposureFocus, whiteBalanceOn: whiteBalance
+                )
+                #expect(manual.isOn == lock.isOn)
+                #expect(manual.detail == (ae && af && wb ? "Held by your manual settings." : lock.detail))
+            }
+        }
+    }
+
+    @Test("After a press and hold, tapping adds white balance even while focus is settling")
+    func vfxLockAfterPressAndHold() {
+        for reading in [
+            CameraReading(), // Still hunting
+            CameraReading(aeLocked: true, afLocked: true), // Settled
+            CameraReading(aeLocked: true) // Focus taken back
+        ] {
+            let pair = VFXLockState(
+                reading: reading, light: .init(), exposureFocusOn: true, whiteBalanceOn: false
+            )
+            #expect(!pair.isOn)
+            #expect(pair.detail == "Holds exposure, focus, and white balance")
+            let add = pair.toggles(for: !pair.isOn)
+            #expect(!add.exposureFocus && add.whiteBalance)
+        }
+
+        let withBalance = VFXLockState(
+            reading: .init(aeLocked: true, awbLocked: true), light: .init(),
+            exposureFocusOn: true, whiteBalanceOn: true
+        )
+        #expect(withBalance.isOn)
+        #expect(withBalance.detail == "Holds exposure and white balance. Focus is not locked.")
+        let release = withBalance.toggles(for: !withBalance.isOn)
+        #expect(release.exposureFocus && release.whiteBalance)
+    }
+
+    @Test("Lock for VFX leaves manual settings in place and preserves locking on record")
+    func vfxLockManualSettings() {
+        for (light, togglePair, toggleBalance) in [
+            (Setup.Light(), true, true),
+            (Setup.Light(way: .hand), true, true),
+            (Setup.Light(focus: .fixed), true, true),
+            (Setup.Light(whiteByHand: true), true, false),
+            (Setup.Light(way: .hand, focus: .fixed), false, true),
+            (Setup.Light(way: .hand, whiteByHand: true), true, false),
+            (Setup.Light(whiteByHand: true, focus: .fixed), true, false),
+            (Setup.Light(way: .hand, whiteByHand: true, focus: .fixed), false, false)
+        ] {
+            let lock = VFXLockState(reading: .init(), light: light, exposureFocusOn: false, whiteBalanceOn: false)
+            let allManual = !togglePair && !toggleBalance
+            #expect(lock.isOn == allManual)
+            #expect(lock.isHeldByHand == allManual)
+            #expect(lock.detail == (allManual ? "Held by your manual settings." : "Holds exposure, focus, and white balance"))
+            let engage = lock.toggles(for: true)
+            #expect(engage.exposureFocus == togglePair)
+            #expect(engage.whiteBalance == toggleBalance)
+        }
+        let waiting = VFXLockState(reading: .init(), light: .init(way: .held), exposureFocusOn: false, whiteBalanceOn: false)
+        #expect(!waiting.isOn)
+        #expect(waiting.detail == "Locks when you record.")
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("Tapping Lock for VFX again after losing focus releases both locks")
+    @MainActor
+    func vfxLockTapSequence() throws {
+        let suite = "vfx-taps-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        let backend = LiveWitnessBackend(store: store)
+        #expect(!store.vfxLock.isOn)
+        backend.setVFXLock(!store.vfxLock.isOn)
+        #expect(store.reading.aeLocked && store.reading.afLocked && store.reading.awbLocked)
+        #expect(store.vfxLock.isOn)
+        store.reading.afLocked = false
+        #expect(store.vfxLock.isOn)
+        #expect(store.vfxLock.detail == "Holds exposure and white balance. Focus is not locked.")
+        backend.setVFXLock(!store.vfxLock.isOn)
+        #expect(!store.reading.aeLocked && !store.reading.afLocked && !store.reading.awbLocked)
+        #expect(!store.vfxLock.isOn)
+    }
+    #endif
 
     @Test("Markdown trimming and bracket scanning match the original rules on mixed text")
     func scriptParserEquivalence() {

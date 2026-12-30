@@ -1171,6 +1171,7 @@ struct MainViewfinderView: View {
                 Self.mapImagePointToVisible($0, imageRect: imageRect, visibleSize: visibleSize)
             },
             isLocked: store.focusLocked || (store.reading.aeLocked && store.reading.afLocked),
+            lockLabel: store.reading.focusLockBadge,
             evBias: store.setup.light.evBias,
             onTap: { point in
                 guard let mapped = Self.mapVisiblePointToImage(point, imageRect: imageRect, visibleSize: visibleSize) else { return }

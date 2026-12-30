@@ -122,13 +122,58 @@ enum CaptureCameraChoice: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// "Lock for VFX": exposure, focus and white balance held together.
+/// A camera reading can change while the app still has a lock to release.
 struct VFXLockState: Equatable, Sendable {
-    var exposure: Bool
-    var focus: Bool
-    var whiteBalance: Bool
-    var isOn: Bool { exposure && focus && whiteBalance }
+    let reading: CameraReading
+    let light: Setup.Light
+    let exposureFocusOn: Bool
+    let whiteBalanceOn: Bool
+
+    private var exposureHeld: Bool { reading.aeLocked || light.way == .hand }
+    private var focusHeld: Bool { reading.afLocked || light.focus == .fixed }
+    private var exposureFocusHeld: Bool { exposureHeld && focusHeld }
+    private var whiteBalanceHeld: Bool { reading.awbLocked || light.whiteByHand }
+
+    // Count the pair as lost only once white balance is engaged or held.
+    private var hasLostLock: Bool {
+        (exposureFocusOn && !exposureFocusHeld && (whiteBalanceOn || whiteBalanceHeld)) || (whiteBalanceOn && !whiteBalanceHeld)
+    }
+
+    var isOn: Bool { (exposureFocusHeld && whiteBalanceHeld) || hasLostLock }
+    var isHeldByHand: Bool { light.way == .hand && light.focus == .fixed && light.whiteByHand }
+
+    func toggles(for on: Bool) -> (exposureFocus: Bool, whiteBalance: Bool) {
+        if !on { return (exposureFocusOn, whiteBalanceOn) }
+        return (!exposureFocusHeld && !exposureFocusOn, !whiteBalanceHeld && !whiteBalanceOn)
+    }
+
+    var detail: String {
+        if isHeldByHand { return "Held by your manual settings." }
+        if hasLostLock {
+            switch (exposureHeld, focusHeld, whiteBalanceHeld) {
+            case (true, true, true): break
+            case (true, false, true): return "Holds exposure and white balance. Focus is not locked."
+            case (true, true, false): return "Holds exposure and focus. White balance is not locked."
+            case (false, true, true): return "Holds focus and white balance. Exposure is not locked."
+            case (true, false, false): return "Holds exposure. Focus and white balance are not locked."
+            case (false, true, false): return "Holds focus. Exposure and white balance are not locked."
+            case (false, false, true): return "Holds white balance. Exposure and focus are not locked."
+            case (false, false, false): return "Exposure, focus, and white balance are not locked."
+            }
+        } else if light.way == .held, !reading.aeLocked, !reading.afLocked, !reading.awbLocked {
+            return "Locks when you record."
+        }
+        return "Holds exposure, focus, and white balance"
+    }
 }
+
+extension CameraReading {
+    var focusLockBadge: (text: String, accessibilityLabel: String) {
+        if aeLocked && !afLocked { return ("AE locked", "AE locked") }
+        return ("AE/AF locked", "AE and AF locked")
+    }
+}
+
 // MARK: - Video quality
 
 enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
@@ -333,13 +378,14 @@ extension WitnessStore {
         [ScanSubmode.room, .lidar, .object, .face].filter { gear.supports($0) }
     }
 
-    /// Manual values already hold still, so they count as locked.
     var vfxLock: VFXLockState {
-        VFXLockState(
-            exposure: reading.aeLocked || setup.light.way == .hand,
-            focus: reading.afLocked || setup.light.focus == .fixed,
-            whiteBalance: reading.awbLocked || setup.light.whiteByHand
-        )
+        let light = setup.light
+        // The simulator reports its locks through the reading, including manual values.
+        let exposureFocusOn = isSimulated
+            ? (reading.aeLocked && light.way != .hand) || (reading.afLocked && light.focus != .fixed)
+            : focusLocked
+        let whiteBalanceOn = isSimulated ? reading.awbLocked && !light.whiteByHand : whiteBalanceLocked
+        return VFXLockState(reading: reading, light: light, exposureFocusOn: exposureFocusOn, whiteBalanceOn: whiteBalanceOn)
     }
 
     var videoQuality: VideoQualityPreset? { VideoQualityPreset.matching(setup, gear: gear) }

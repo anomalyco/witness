@@ -113,21 +113,8 @@ private struct ControlsPageView: View {
 
     // MARK: Lock for VFX
 
-    private var isHeldByHand: Bool {
-        light.way == .hand && light.focus == .fixed && light.whiteByHand
-    }
-
     private var isManual: Bool {
         light.way == .hand || light.focus == .fixed || light.whiteByHand
-    }
-
-    private var lockDetail: String {
-        if isHeldByHand { return "Held by your manual settings." }
-        let reading = store.reading
-        if light.way == .held, !reading.aeLocked, !reading.afLocked, !reading.awbLocked {
-            return "Locks when you record."
-        }
-        return "Holds exposure, focus, and white balance"
     }
 
     private var lockRow: some View {
@@ -136,10 +123,10 @@ private struct ControlsPageView: View {
             set: { store.backend?.setVFXLock($0) }
         )) {
             Text("Lock for VFX")
-            Text(lockDetail)
+            Text(store.vfxLock.detail)
         }
         .witnessSwitch()
-        .disabled(isHeldByHand)
+        .disabled(store.vfxLock.isHeldByHand)
         .accessibilityIdentifier("controls.vfx_lock")
     }
 
