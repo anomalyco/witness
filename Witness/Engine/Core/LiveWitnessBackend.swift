@@ -711,7 +711,7 @@ final class LiveWitnessBackend: WitnessBackend {
         return await task.value
     }
 
-    private static func normalizedPath(_ url: URL) -> String {
+    nonisolated private static func normalizedPath(_ url: URL) -> String {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
@@ -5459,6 +5459,14 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         guard preflightCanRecord(estimatedMBpsOverride: 4.0) else { return }
+        // Preview staging and ObjectCaptureEngine's checkpoint directory both live on internal
+        // temporary storage, even when recordings are saved to an external drive.
+        let internalCap = StorageManager.capacity(of: storage.internalRoot)
+        let internalNeeded = Self.storageFloorBytes + Int64(Self.storageFloorSeconds) * 4_000_000
+        if internalCap.total > 0 && internalCap.free < internalNeeded {
+            store.showToast("Not enough free iPhone storage for object scan")
+            return
+        }
         isStartingObjectCapture = true
         objectCaptureStartGeneration &+= 1
         let gen = objectCaptureStartGeneration
@@ -8048,7 +8056,7 @@ final class LiveWitnessBackend: WitnessBackend {
         await refreshLibrary()
     }
 
-    private static func isPath(_ path: String, insideFolder folderPath: String) -> Bool {
+    nonisolated private static func isPath(_ path: String, insideFolder folderPath: String) -> Bool {
         if path == folderPath { return true }
         let prefix = folderPath.hasSuffix("/") ? folderPath : folderPath + "/"
         return path.hasPrefix(prefix)
@@ -9354,6 +9362,165 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    struct ObjectCaptureRelocationResult: Sendable {
+        let wasInStage: Bool
+        let relocatedOutputURL: URL?
+        let hasArtifacts: Bool
+        let errors: [String]
+        let preservedURL: URL?
+        let preservedInRecoveryRoot: Bool
+    }
+
+    nonisolated private static func nonEmptyRegularFile(_ url: URL) -> URL? {
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              vals.isRegularFile == true,
+              (vals.fileSize ?? 0) > 0 else { return nil }
+        return url
+    }
+
+    /// True when `objectDir` holds at least one real Object Capture artifact (`object.usdz` or a
+    /// non-empty file inside `images/`). `info.json` alone does not count.
+    nonisolated static func hasObjectScanArtifacts(in objectDir: URL) -> Bool {
+        if nonEmptyRegularFile(objectDir.appending(path: "object.usdz")) != nil {
+            return true
+        }
+        let imagesDir = objectDir.appending(path: "images", directoryHint: .isDirectory)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: imagesDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+        return items.contains { nonEmptyRegularFile($0) != nil }
+    }
+
+    /// Moves a staged Object Capture folder into `destDir` without discarding data on error.
+    /// Existing destination entries are moved aside until the replacement succeeds, `info.json`
+    /// moves last (and stays with the staged scan if no real artifact landed in `destDir`), and
+    /// `stageDir` is removed only when every item moved cleanly. On failure, a `stageDir` inside
+    /// `temporaryRoot` is moved into `recoveryRoot/Recovered Object Scans` so iOS will not purge it.
+    nonisolated static func relocateStagedObjectCapture(
+        from stageDir: URL,
+        to destDir: URL,
+        hasContent: Bool,
+        outputURL: URL?,
+        recoveryRoot: URL?,
+        temporaryRoot: URL = FileManager.default.temporaryDirectory
+    ) -> ObjectCaptureRelocationResult {
+        let fm = FileManager.default
+        let stagePath = normalizedPath(stageDir)
+        let wasInStage = outputURL.map { isPath(normalizedPath($0), insideFolder: stagePath) } ?? false
+
+        var movedNames = Set<String>()
+        func resolvedOutput() -> URL? {
+            if wasInStage {
+                guard let name = outputURL?.lastPathComponent, !name.isEmpty, movedNames.contains(name) else { return nil }
+                return nonEmptyRegularFile(destDir.appending(path: name))
+            }
+            return outputURL.flatMap(nonEmptyRegularFile)
+        }
+
+        guard fm.fileExists(atPath: stageDir.path) else {
+            return ObjectCaptureRelocationResult(
+                wasInStage: wasInStage,
+                relocatedOutputURL: resolvedOutput(),
+                hasArtifacts: hasObjectScanArtifacts(in: destDir),
+                errors: [],
+                preservedURL: nil,
+                preservedInRecoveryRoot: false
+            )
+        }
+
+        guard hasContent || hasObjectScanArtifacts(in: stageDir) else {
+            try? fm.removeItem(at: stageDir)
+            return ObjectCaptureRelocationResult(
+                wasInStage: wasInStage,
+                relocatedOutputURL: resolvedOutput(),
+                hasArtifacts: hasObjectScanArtifacts(in: destDir),
+                errors: [],
+                preservedURL: nil,
+                preservedInRecoveryRoot: false
+            )
+        }
+
+        var errors: [String] = []
+        do {
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let rawItems = try fm.contentsOfDirectory(atPath: stageDir.path)
+            let items = rawItems.sorted { ($0 == "info.json" ? 1 : 0, $0) < ($1 == "info.json" ? 1 : 0, $1) }
+            for name in items {
+                if name == "info.json", !errors.isEmpty, !hasObjectScanArtifacts(in: destDir) {
+                    continue
+                }
+                let src = stageDir.appending(path: name)
+                let dst = destDir.appending(path: name)
+                if fm.fileExists(atPath: dst.path) {
+                    let backup = destDir.appending(path: ".\(name).prev-\(UUID().uuidString)")
+                    do {
+                        try fm.moveItem(at: dst, to: backup)
+                    } catch {
+                        errors.append("\(name): \(error.localizedDescription)")
+                        continue
+                    }
+                    do {
+                        try fm.moveItem(at: src, to: dst)
+                        movedNames.insert(name)
+                        try? fm.removeItem(at: backup)
+                    } catch {
+                        errors.append("\(name): \(error.localizedDescription)")
+                        if !fm.fileExists(atPath: dst.path) {
+                            try? fm.moveItem(at: backup, to: dst)
+                        }
+                    }
+                } else {
+                    do {
+                        try fm.moveItem(at: src, to: dst)
+                        movedNames.insert(name)
+                    } catch {
+                        errors.append("\(name): \(error.localizedDescription)")
+                    }
+                }
+            }
+        } catch {
+            errors.append(error.localizedDescription)
+        }
+
+        var preservedURL: URL?
+        var preservedInRecoveryRoot = false
+        if errors.isEmpty {
+            try? fm.removeItem(at: stageDir)
+        } else {
+            let remaining = (try? fm.contentsOfDirectory(atPath: stageDir.path)) ?? ["?"]
+            if remaining.isEmpty {
+                try? fm.removeItem(at: stageDir)
+            } else if let recoveryRoot, isPath(stagePath, insideFolder: normalizedPath(temporaryRoot)) {
+                let recDir = recoveryRoot.appending(path: "Recovered Object Scans", directoryHint: .isDirectory)
+                var recDest = recDir.appending(path: stageDir.lastPathComponent, directoryHint: .isDirectory)
+                if fm.fileExists(atPath: recDest.path) {
+                    recDest = recDir.appending(path: "\(stageDir.lastPathComponent)-\(UUID().uuidString)", directoryHint: .isDirectory)
+                }
+                do {
+                    try fm.createDirectory(at: recDir, withIntermediateDirectories: true)
+                    try fm.moveItem(at: stageDir, to: recDest)
+                    preservedURL = recDest
+                    preservedInRecoveryRoot = true
+                } catch {
+                    preservedURL = stageDir
+                }
+            } else {
+                preservedURL = stageDir
+            }
+        }
+
+        return ObjectCaptureRelocationResult(
+            wasInStage: wasInStage,
+            relocatedOutputURL: resolvedOutput(),
+            hasArtifacts: hasObjectScanArtifacts(in: destDir),
+            errors: errors,
+            preservedURL: preservedURL,
+            preservedInRecoveryRoot: preservedInRecoveryRoot
+        )
+    }
+
     private func handleObjectCaptureDone(outputURL: URL?) {
         store.objectCaptureSession = nil
         let targetURL = activeObjectBundleURL
@@ -9369,42 +9536,54 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         let hasContent = outputURL != nil || store.objectCapture.shotsTaken > 0
+        let recoveryRoot = storage.internalRoot
         let bgToken = beginBackgroundGuard(reason: "object-capture-done")
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.endBackgroundGuard(bgToken) }
-            var movedOutputURL = outputURL
+            let destDir = targetURL.appending(path: "scan/object", directoryHint: .isDirectory)
+            let succeeded: Bool
             if let stageDir {
-                let destDir = targetURL.appending(path: "scan/object", directoryHint: .isDirectory)
-                let outName = outputURL?.lastPathComponent
-                let stagePath = Self.normalizedPath(stageDir)
-                let wasInStage = outputURL.map { Self.isPath(Self.normalizedPath($0), insideFolder: stagePath) } ?? false
-                await Task.detached(priority: .userInitiated) {
-                    let fm = FileManager.default
-                    defer { try? fm.removeItem(at: stageDir) }
-                    guard hasContent, fm.fileExists(atPath: stageDir.path) else { return }
-                    try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-                    guard let items = try? fm.contentsOfDirectory(atPath: stageDir.path) else { return }
-                    for name in items {
-                        let src = stageDir.appending(path: name)
-                        let dst = destDir.appending(path: name)
-                        if fm.fileExists(atPath: dst.path) {
-                            try? fm.removeItem(at: dst)
-                        }
-                        try? fm.moveItem(at: src, to: dst)
-                    }
+                let result = await Task.detached(priority: .userInitiated) {
+                    Self.relocateStagedObjectCapture(
+                        from: stageDir,
+                        to: destDir,
+                        hasContent: hasContent,
+                        outputURL: outputURL,
+                        recoveryRoot: recoveryRoot
+                    )
                 }.value
-                if wasInStage, let outName {
-                    let relocated = destDir.appending(path: outName)
-                    if FileManager.default.fileExists(atPath: relocated.path) {
-                        movedOutputURL = relocated
-                        if self.store.objectCapture.outputURL == outputURL {
-                            self.store.objectCapture.outputURL = relocated
-                        }
-                    }
+                if result.wasInStage, self.store.objectCapture.outputURL == outputURL {
+                    self.store.objectCapture.outputURL = result.relocatedOutputURL
                 }
+                succeeded = result.hasArtifacts || result.relocatedOutputURL != nil
+                if !result.errors.isEmpty {
+                    AppLogger.error(
+                        "object",
+                        "failed to move staged scan (\(result.errors.count) error(s)): \(result.errors.joined(separator: "; ")); preserved=\(result.preservedURL?.path ?? "none")"
+                    )
+                    let msg = result.preservedInRecoveryRoot
+                        ? "Couldn't move object scan to storage. Kept in Files under Witness."
+                        : "Couldn't move object scan to storage. Check free space."
+                    self.store.objectCapture.errorMessage = msg
+                    if !succeeded {
+                        self.store.objectCapture.stage = .failed
+                    }
+                    self.store.showToast(msg)
+                }
+            } else {
+                #if targetEnvironment(simulator)
+                succeeded = hasContent || outputURL != nil
+                #else
+                let verified = await Task.detached(priority: .userInitiated) {
+                    (out: outputURL.flatMap(Self.nonEmptyRegularFile), hasArtifacts: Self.hasObjectScanArtifacts(in: destDir))
+                }.value
+                if outputURL != nil, verified.out == nil, self.store.objectCapture.outputURL == outputURL {
+                    self.store.objectCapture.outputURL = nil
+                }
+                succeeded = verified.hasArtifacts || verified.out != nil
+                #endif
             }
-            let succeeded = hasContent || movedOutputURL != nil
             if succeeded {
                 if let ab = self.activeBundle, Self.sameBundleURL(ab.url, targetURL) {
                     ab.hasObjectScan = true

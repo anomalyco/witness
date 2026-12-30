@@ -574,4 +574,106 @@ struct RecoveryAndStorageTests {
         let prev = try String(contentsOf: logger.previousLogURL, encoding: .utf8)
         #expect(prev.contains("PRIOR_CRASH_LINE"))
     }
+
+    @Test("Object Capture staging relocation preserves scans on failure and verifies real artifacts")
+    func objectCaptureStagingRelocation() throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        defer { try? fm.removeItem(at: root) }
+        let tempRoot = root.appending(path: "tmp", directoryHint: .isDirectory)
+        let docsRoot = root.appending(path: "docs", directoryHint: .isDirectory)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: docsRoot, withIntermediateDirectories: true)
+
+        func makeStage(name: String, in parent: URL, withModel: Bool = true, withImage: Bool = true, withInfo: Bool = true) throws -> URL {
+            let dir = parent.appending(path: name, directoryHint: .isDirectory)
+            let imgs = dir.appending(path: "images", directoryHint: .isDirectory)
+            try fm.createDirectory(at: imgs, withIntermediateDirectories: true)
+            if withImage { try Data("heic".utf8).write(to: imgs.appending(path: "001.heic")) }
+            if withModel { try Data("usdz".utf8).write(to: dir.appending(path: "object.usdz")) }
+            if withInfo { try Data("{}".utf8).write(to: dir.appending(path: "info.json")) }
+            return dir
+        }
+
+        // 1. Success (including safely replacing an existing artifact with no leftover backup).
+        let s1 = try makeStage(name: "stage-ok", in: tempRoot)
+        let d1 = root.appending(path: "b1.witness/scan/object", directoryHint: .isDirectory)
+        try fm.createDirectory(at: d1, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: d1.appending(path: "object.usdz"))
+        let r1 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s1, to: d1, hasContent: true,
+            outputURL: s1.appending(path: "object.usdz"),
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(r1.errors.isEmpty && r1.hasArtifacts && r1.preservedURL == nil)
+        #expect(r1.relocatedOutputURL?.standardizedFileURL == d1.appending(path: "object.usdz").standardizedFileURL)
+        #expect(!fm.fileExists(atPath: s1.path))
+        #expect(try String(contentsOf: d1.appending(path: "object.usdz"), encoding: .utf8) == "usdz")
+        let d1Items = try fm.contentsOfDirectory(atPath: d1.path)
+        #expect(!d1Items.contains { $0.contains(".prev-") })
+
+        // 2. Total move failure (destination blocked by a file): preserves tmp stage in recoveryRoot, no false artifacts.
+        let s2 = try makeStage(name: "stage-fail", in: tempRoot)
+        let blocker = root.appending(path: "blocked")
+        try Data("x".utf8).write(to: blocker)
+        let d2 = blocker.appending(path: "scan/object", directoryHint: .isDirectory)
+        let r2 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s2, to: d2, hasContent: true,
+            outputURL: s2.appending(path: "object.usdz"),
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(!r2.errors.isEmpty && !r2.hasArtifacts && r2.relocatedOutputURL == nil)
+        #expect(r2.preservedInRecoveryRoot)
+        let rec2 = try #require(r2.preservedURL)
+        #expect(fm.fileExists(atPath: rec2.appending(path: "object.usdz").path))
+        #expect(fm.fileExists(atPath: rec2.appending(path: "images/001.heic").path))
+        #expect(fm.fileExists(atPath: rec2.appending(path: "info.json").path))
+
+        // 3. Failure when stage is outside temporaryRoot: keeps stageDir in place.
+        let extRoot = root.appending(path: "ext", directoryHint: .isDirectory)
+        try fm.createDirectory(at: extRoot, withIntermediateDirectories: true)
+        let s3 = try makeStage(name: "stage-ext", in: extRoot)
+        let r3 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s3, to: d2, hasContent: true,
+            outputURL: s3.appending(path: "object.usdz"),
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(!r3.errors.isEmpty && !r3.hasArtifacts && !r3.preservedInRecoveryRoot)
+        #expect(r3.preservedURL?.standardizedFileURL == s3.standardizedFileURL)
+        #expect(fm.fileExists(atPath: s3.appending(path: "object.usdz").path))
+
+        // 4. Read-only destination with an existing object.usdz keeps both old destination and staged scan.
+        let s4 = try makeStage(name: "stage-ro", in: tempRoot)
+        let d4 = root.appending(path: "b4.witness/scan/object", directoryHint: .isDirectory)
+        try fm.createDirectory(at: d4, withIntermediateDirectories: true)
+        try Data("keep-old".utf8).write(to: d4.appending(path: "object.usdz"))
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: d4.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: d4.path) }
+        let r4 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s4, to: d4, hasContent: true,
+            outputURL: s4.appending(path: "object.usdz"),
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(!r4.errors.isEmpty && r4.preservedInRecoveryRoot && r4.relocatedOutputURL == nil)
+        #expect(try String(contentsOf: d4.appending(path: "object.usdz"), encoding: .utf8) == "keep-old")
+        #expect(fm.fileExists(atPath: try #require(r4.preservedURL).appending(path: "object.usdz").path))
+
+        // 5. info.json alone (empty images/, no object.usdz) does not count as a real scan artifact.
+        let s5 = try makeStage(name: "stage-info-only", in: tempRoot, withModel: false, withImage: false, withInfo: true)
+        let d5 = root.appending(path: "b5.witness/scan/object", directoryHint: .isDirectory)
+        let r5 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s5, to: d5, hasContent: true, outputURL: nil,
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(r5.errors.isEmpty && !r5.hasArtifacts && r5.relocatedOutputURL == nil)
+
+        // 6. Empty stage with hasContent == false is cleaned up.
+        let s6 = try makeStage(name: "stage-empty", in: tempRoot, withModel: false, withImage: false, withInfo: false)
+        let d6 = root.appending(path: "b6.witness/scan/object", directoryHint: .isDirectory)
+        let r6 = LiveWitnessBackend.relocateStagedObjectCapture(
+            from: s6, to: d6, hasContent: false, outputURL: nil,
+            recoveryRoot: docsRoot, temporaryRoot: tempRoot
+        )
+        #expect(r6.errors.isEmpty && !r6.hasArtifacts && !fm.fileExists(atPath: s6.path))
+    }
 }
