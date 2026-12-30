@@ -1355,7 +1355,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     run.sparseDepth = thermalLevel >= 2
                     if run.sparseDepth { run.shedStreams.insert("room_depth") }
                     if let lens {
-                        run.aeLockedAtStart = lens.exposureMode == .locked || (lens.exposureMode == .custom && currentSetup.light.way != .follow)
+                        run.aeLockedAtStart = lens.exposureMode == .locked || (lens.exposureMode == .custom && !exposure.isFollowing)
                         run.awbLockedAtStart = lens.whiteBalanceMode == .locked
                         run.afLockedAtStart = lens.focusMode == .locked
                         run.apertureLockedAtStart = currentSetup.light.aperture > 0
@@ -2590,7 +2590,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let clamped = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
         stateLock.withLockUnchecked { s in
             s.focusPoint = clamped
-            if shouldLock { s.aeAfLocked = true }
+            s.aeAfLocked = shouldLock
         }
         queue.async { [self] in
             guard let d = primaryLens ?? primaryCamera else { return }
@@ -3230,7 +3230,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             focusPoint: focusPt
         )
 
-        let aeLocked = lens.map { $0.exposureMode == .locked || ($0.exposureMode == .custom && !run.follows) } ?? false
+        let aeLocked = lens.map { $0.exposureMode == .locked || ($0.exposureMode == .custom && !exposure.isFollowing) } ?? false
         let awbLocked = lens.map { $0.whiteBalanceMode == .locked } ?? false
         let afLocked = lens.map { $0.focusMode == .locked } ?? false
 
@@ -4309,7 +4309,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             tint: wb.tint,
             wbGains: wb.gains,
             evOffset: Double(frame.camera.exposureOffset),
-            aeLocked: lens.map { $0.exposureMode == .locked || ($0.exposureMode == .custom && currentSetup.light.way != .follow) } ?? false,
+            aeLocked: lens.map { $0.exposureMode == .locked || ($0.exposureMode == .custom && !exposure.isFollowing) } ?? false,
             awbLocked: lens.map { $0.whiteBalanceMode == .locked } ?? false,
             afLocked: lens.map { $0.focusMode == .locked } ?? false,
             focalLength35mm: Double(lens?.nominalFocalLengthIn35mmFilm ?? 24),
