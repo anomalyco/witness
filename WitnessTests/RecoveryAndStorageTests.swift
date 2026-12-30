@@ -96,6 +96,183 @@ struct RecoveryAndStorageTests {
         #expect(again.isEmpty)
     }
 
+    @Test("Recovery falls back to line order for impossible journal sequences and commits once")
+    func recoveryJournalSequence() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for seq in [Int.max, Int.max - 1] {
+            let bundle = try SafeJSON.createBundleFolder(in: root)
+            let journal = bundle.appending(path: "journal.jsonl")
+            let begin = Data("{\"seq\":\(seq),\"event\":\"begin\"}\n".utf8)
+            try begin.write(to: journal)
+            try Data("{}".utf8).write(to: bundle.appending(path: "info.json"))
+            #expect(TakeRecovery.needsRecovery(bundleURL: bundle))
+            let report = await TakeRecovery.recoverBundle(at: bundle)
+            #expect(report != nil)
+            #expect(try Data(contentsOf: journal).starts(with: begin))
+            #expect(TakeJournal.readEntries(at: journal).map(\.seq) == [0, 1])
+            #expect(TakeJournal.isCommitted(bundleURL: bundle))
+            #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        }
+    }
+
+    @Test("Recovery reopens a valid journal larger than the JSON sidecar limit and continues its sequence")
+    func recoveryLargeJournal() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let journal = bundle.appending(path: "journal.jsonl")
+        let info = bundle.appending(path: "info.json")
+        try Data("{}".utf8).write(to: info)
+        // Pad valid drop records with JSON whitespace to exercise the byte limit with few parses.
+        let padding = Data(repeating: 0x20, count: 64 * 1024)
+        var data = Data("{\"seq\":0,\"event\":\"begin\",\"bundle_id\":\"long\"}\n".utf8)
+        for seq in 1...256 {
+            data.append(contentsOf: "{\"seq\":\(seq),\"event\":\"drop\"".utf8)
+            data.append(padding)
+            data.append(contentsOf: "}\n".utf8)
+        }
+        try data.write(to: journal)
+        #expect(data.count > 16 * 1024 * 1024)
+        #expect(TakeRecovery.needsRecovery(bundleURL: bundle))
+        let report = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(report != nil)
+        #expect(SafeJSON.readDictionary(from: info)?["bundle_id"] as? String == "long")
+        #expect(TakeJournal.isCommitted(bundleURL: bundle))
+        #expect(TakeJournal.readEntries(at: journal).last?.seq == 257)
+        #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+    }
+
+    @Test("Recovery drops a CSV row torn in its last cell even when all separators are present")
+    func recoveryTrimsFinalCSVRow() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let csv = dir.appending(path: "events.csv")
+        let complete = WitnessCSV.events + "\n1,marker,a,0\n"
+        try Data((complete + "2,marker,b,1").utf8).write(to: csv)
+        #expect(TakeRecovery.trimTrailingPartialLine(at: csv))
+        #expect(try Data(contentsOf: csv) == Data(complete.utf8))
+        #expect(!TakeRecovery.trimTrailingPartialLine(at: csv))
+    }
+
+    @Test("Recovery skips links, including a journal pointing at a neighboring file")
+    func recoverySkipsLinks() async throws {
+        let dir = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let bundle = try SafeJSON.createBundleFolder(in: dir)
+        try Data("{}".utf8).write(to: bundle.appending(path: "info.json"))
+        let target = dir.appending(path: "lenses.json")
+        let original = Data("first\nunfinished".utf8)
+        try original.write(to: target)
+        for name in ["journal.jsonl", "events.csv", ManifestEngine.filename] {
+            try fm.createSymbolicLink(at: bundle.appending(path: name), withDestinationURL: target)
+        }
+        #expect(!TakeRecovery.needsRecovery(bundleURL: bundle))
+        #expect(!TakeRecovery.trimTrailingPartialLine(at: bundle.appending(path: "journal.jsonl")))
+        #expect((try? TakeJournal(bundleURL: bundle, append: true)) == nil)
+        #expect((try? TakeJournal(bundleURL: bundle, append: false)) == nil)
+        _ = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(try Data(contentsOf: target) == original)
+        for name in ["journal.jsonl", "events.csv", ManifestEngine.filename] {
+            #expect(try fm.destinationOfSymbolicLink(atPath: bundle.appending(path: name).path) == target.path)
+        }
+    }
+
+    @Test("External imports reject nested links before copying or moving from Inbox")
+    func importRejectsLinkedFiles() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let library = root.appending(path: "Library", directoryHint: .isDirectory)
+        for parent in [root, library.appending(path: "Inbox", directoryHint: .isDirectory)] {
+            let source = parent.appending(path: "probe.witness", directoryHint: .isDirectory)
+            let folder = source.appending(path: ".hidden")
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let info = source.appending(path: "info.json")
+            try Data("{}".utf8).write(to: info)
+            try fm.createSymbolicLink(at: folder.appending(path: "link"), withDestinationURL: info)
+            let result = await BundleLibrary.importExternalBundle(from: source, into: library)
+            #expect(result == nil)
+            #expect(fm.fileExists(atPath: info.path))
+            #expect(!fm.fileExists(atPath: library.appending(path: "probe.witness").path))
+        }
+    }
+
+    @Test("Imported out-of-range drops are ignored on import and on the next library scan")
+    func importIgnoresOverflowingDropCounts() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = root.appending(path: "Library", directoryHint: .isDirectory)
+        let source = try SafeJSON.createBundleFolder(in: root)
+        let info = Data(#"{"drops_by_stream":{"a":4611686018427387904,"b":4611686018427387904}}"#.utf8)
+        try info.write(to: source.appending(path: "info.json"))
+        let imported = try #require(await BundleLibrary.importExternalBundle(from: source, into: library))
+        #expect(imported.droppedTotal == 0)
+        let scanned = await BundleLibrary.scan(roots: [(library, false)])
+        #expect(scanned.map(\.droppedTotal) == [0])
+        #expect(try Data(contentsOf: imported.url.appending(path: "info.json")) == info)
+    }
+
+    @Test("Media paths cannot select another bundle, including through a known movie path")
+    func libraryRejectsOutsideMedia() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let other = root.appending(path: "other.witness")
+        let probe = root.appending(path: "probe.witness")
+        for bundle in [other, probe] {
+            try fm.createDirectory(at: bundle.appending(path: "take"), withIntermediateDirectories: true)
+        }
+        let movie = other.appending(path: "take/back.mov")
+        try Data(repeating: 0, count: 300).write(to: movie)
+        let samples = [Float](repeating: 0, count: 4800)
+        try StreamingWAVWriter.writeWAV(url: other.appending(path: "audio/front.wav"), planar: [samples])
+        try StreamingWAVWriter.writeWAV(url: probe.appending(path: "audio/room_tone.wav"), planar: [samples])
+        try SafeJSON.writeThrowing(["main_video": "../other.witness/take/back.mov"], to: probe.appending(path: "info.json"))
+        try SafeJSON.writeThrowing(["sound_in": "../other.witness/audio/front.wav"], to: probe.appending(path: "take/info.json"))
+        let bundle = try #require(BundleLibrary.readBundleSync(at: probe))
+        #expect(bundle.primaryVideoURL == nil)
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        #expect(detail.audioTracks.map(\.id) == ["audio/room_tone.wav"])
+
+        try fm.createSymbolicLink(at: probe.appending(path: "take/back.mov"), withDestinationURL: movie)
+        try fm.createSymbolicLink(at: probe.appending(path: "scan"), withDestinationURL: other.appending(path: "take"))
+        try Data(repeating: 0, count: 300).write(to: other.appending(path: "take/room.mov"))
+        try SafeJSON.writeThrowing(["main_video": "scan/room.mov"], to: probe.appending(path: "info.json"))
+        let linked = try #require(BundleLibrary.readBundleSync(at: probe))
+        #expect(!linked.hasVideo && linked.primaryVideoURL == nil)
+        let linkedDetail = try #require(await BundleLibrary.loadDetail(for: linked))
+        #expect(linkedDetail.videos.isEmpty)
+
+        let slate = other.appending(path: "slate")
+        try fm.createDirectory(at: slate, withIntermediateDirectories: true)
+        let snapshot = slate.appending(path: "script.json")
+        let original = Data(#"{"script_id":"unrelated"}"#.utf8)
+        try original.write(to: snapshot)
+        try fm.createSymbolicLink(at: probe.appending(path: "slate"), withDestinationURL: slate)
+        let removed = await BundleLibrary.assignScript(linked, script: nil, takeNumber: nil)
+        #expect(!removed)
+        #expect(try Data(contentsOf: snapshot) == original)
+    }
+
+    @Test("Flagging keeps a manifest with negative or overflowing file sizes intact")
+    func invalidManifestIsPreserved() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for size in [Int64.max, -1] {
+            let dir = try SafeJSON.createBundleFolder(in: root)
+            let url = dir.appending(path: ManifestEngine.filename)
+            let manifest = Data(#"{"schema":1,"created_at":"x","total_bytes":0,"files":[{"path":"a","bytes":\#(size),"sha256":"x"}]}"#.utf8)
+            try manifest.write(to: url)
+            try Data("{}".utf8).write(to: dir.appending(path: "info.json"))
+            let bundle = try #require(BundleLibrary.readBundleSync(at: dir))
+            let flagged = await BundleLibrary.toggleFlag(bundle)
+            #expect(flagged)
+            #expect(try Data(contentsOf: url) == manifest)
+        }
+    }
+
     @Test("ManifestEngine generates and detects valid, tampered, missing, and extra files (excluding .part)")
     func manifestVerification() async throws {
         let dir = try makeTempDir()

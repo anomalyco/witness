@@ -207,7 +207,11 @@ enum HealthGrade: String, Codable, CaseIterable, Sendable {
 
 struct HealthIssue: Codable, Equatable, Identifiable, Sendable {
     enum Severity: String, Codable, Sendable { case info, warn, error }
-    var id: String { "\(code)_\(stream ?? "")_\(Int((atSeconds ?? 0) * 10))" }
+    var id: String {
+        let seconds = SafeNumber.double(atSeconds ?? 0, in: SafeNumber.secondsRange) ?? 0
+        let tenths = SafeNumber.int((seconds * 10).rounded(.towardZero)) ?? 0
+        return "\(code)_\(stream ?? "")_\(tenths)"
+    }
     var code: String
     var severity: Severity
     var title: String
@@ -1535,7 +1539,7 @@ enum Formatters {
     }
 
     static func duration(_ seconds: Double, showTenths: Bool = false) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        guard SafeNumber.double(seconds, in: SafeNumber.secondsRange) != nil else { return "0:00" }
         let total = Int(seconds)
         let h = total / 3600
         let m = (total % 3600) / 60

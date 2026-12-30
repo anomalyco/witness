@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 
 /// Scans internal and connected external storage roots for orphaned `.witness` bundles
@@ -49,10 +50,9 @@ enum TakeRecovery {
                     }
                     continue
                 }
-                guard url.pathExtension.lowercased() == "witness" else { continue }
+                guard url.pathExtension.lowercased() == "witness", BundleFile.isDirectory(url) else { continue }
                 let std = url.standardizedFileURL.resolvingSymlinksInPath().path
                 guard std != excludedPath, seen.insert(std).inserted else { continue }
-                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
                 if needsRecovery(bundleURL: url) {
                     candidates.append(url)
                 }
@@ -72,10 +72,10 @@ enum TakeRecovery {
     /// Returns `true` if `bundleURL` is missing `info.json`, has `unfinished: true` (not yet recovered),
     /// or has an uncommitted `journal.jsonl`.
     static func needsRecovery(bundleURL: URL) -> Bool {
-        let fm = FileManager.default
+        guard BundleFile.isDirectory(bundleURL) else { return false }
         let infoURL = bundleURL.appending(path: "info.json")
         let journalURL = bundleURL.appending(path: "journal.jsonl")
-        let hasJournal = fm.fileExists(atPath: journalURL.path)
+        let hasJournal = BundleFile.isRegular(journalURL, maxBytes: TakeJournal.maxReadBytes)
         let journalCommitted = !hasJournal || TakeJournal.isCommitted(bundleURL: bundleURL)
 
         let info: [String: Any]
@@ -103,7 +103,7 @@ enum TakeRecovery {
     /// Repairs a single orphaned `.witness` bundle and returns its `RecoveryReport`.
     static func recoverBundle(at bundleURL: URL) async -> RecoveryReport? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: bundleURL.path) else { return nil }
+        guard BundleFile.isDirectory(bundleURL) else { return nil }
         let name = bundleURL.deletingPathExtension().lastPathComponent
         var actions: [String] = []
 
@@ -154,7 +154,7 @@ enum TakeRecovery {
 
         // 3. Trim partial trailing non-`\n` line on `journal.jsonl` and every `.csv`.
         let journalURL = bundleURL.appending(path: "journal.jsonl")
-        if fm.fileExists(atPath: journalURL.path), trimTrailingPartialLine(at: journalURL) {
+        if BundleFile.isRegular(journalURL, maxBytes: TakeJournal.maxReadBytes), trimTrailingPartialLine(at: journalURL) {
             actions.append("Trimmed truncated line in journal.jsonl")
         }
 
@@ -208,7 +208,7 @@ enum TakeRecovery {
             let asset = AVURLAsset(url: u, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             do {
                 let (isPlayable, dur) = try await asset.load(.isPlayable, .duration)
-                let secs = dur.isNumeric && dur.seconds.isFinite ? dur.seconds : 0
+                let secs = dur.isNumeric ? (SafeNumber.double(dur.seconds, in: SafeNumber.secondsRange) ?? 0) : 0
                 if isPlayable && secs > 0 {
                     playableMovs.append((u, secs))
                 } else {
@@ -361,7 +361,7 @@ enum TakeRecovery {
         actions.append(infoWasCorrupt ? "Rebuilt corrupt info.json (version 2)" : (hadInfo ? "Updated info.json (recovered=true)" : "Rebuilt missing info.json (version 2)"))
 
         // 8. Close out `journal.jsonl` with a `committed` marker so we don't re-recover on every launch.
-        if fm.fileExists(atPath: journalURL.path), !TakeJournal.isCommitted(bundleURL: bundleURL) {
+        if BundleFile.isRegular(journalURL, maxBytes: TakeJournal.maxReadBytes), !TakeJournal.isCommitted(bundleURL: bundleURL) {
             if let j = try? TakeJournal(bundleURL: bundleURL, append: true) {
                 await j.commitAndClose(fields: ["recovered": true, "playable": playable])
                 actions.append("Committed recovery entry to journal.jsonl")
@@ -370,7 +370,7 @@ enum TakeRecovery {
 
         // 9. Remove any stale manifest invalidated by recovery edits.
         let manifestURL = bundleURL.appending(path: ManifestEngine.filename)
-        if fm.fileExists(atPath: manifestURL.path) {
+        if BundleFile.isRegular(manifestURL, maxBytes: SafeJSON.maxReadBytes) {
             if (try? fm.removeItem(at: manifestURL)) != nil {
                 actions.append("Removed stale \(ManifestEngine.filename)")
             }
@@ -383,7 +383,8 @@ enum TakeRecovery {
     /// Truncates any trailing bytes after the last `\n` (0x0A). Returns `true` if the file was modified.
     @discardableResult
     static func trimTrailingPartialLine(at url: URL) -> Bool {
-        guard let h = try? FileHandle(forUpdating: url) else { return false }
+        let limit = url.pathExtension.lowercased() == "jsonl" ? TakeJournal.maxReadBytes : nil
+        guard let h = try? BundleFile.openRegular(url, flags: O_RDWR, maxBytes: limit) else { return false }
         defer { try? h.close() }
         guard let size = try? h.seekToEnd(), size > 0 else { return false }
 
@@ -428,10 +429,12 @@ enum TakeRecovery {
     /// Returns the number of pruned rows.
     @discardableResult
     static func pruneOrphanDepthRows(csvURL: URL, binURL: URL) -> Int {
+        guard BundleFile.isRegular(csvURL) else { return 0 }
         let fm = FileManager.default
         let binSize: Int64
         do {
             let attrs = try fm.attributesOfItem(atPath: binURL.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular else { return 0 }
             guard let sz = (attrs[.size] as? NSNumber)?.int64Value else {
                 AppLogger.warn("recovery", "missing size attribute for \(binURL.lastPathComponent); skipping depth CSV prune")
                 return 0
@@ -445,7 +448,7 @@ enum TakeRecovery {
                 return 0
             }
         }
-        guard let text = try? String(contentsOf: csvURL, encoding: .utf8), !text.isEmpty else { return 0 }
+        guard let text = BundleFile.readUTF8(csvURL), !text.isEmpty else { return 0 }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         guard let header = lines.first else { return 0 }
 
@@ -485,9 +488,11 @@ enum TakeRecovery {
             let name = u.lastPathComponent
             // Skip macOS metadata / exFAT AppleDouble sidecars while retaining hidden `.part` files for cleanup.
             if name == ".DS_Store" || name.hasPrefix("._") { continue }
-            guard let vals = try? u.resourceValues(forKeys: keySet),
-                  vals.isSymbolicLink != true,
-                  vals.isRegularFile == true else { continue }
+            guard let vals = try? u.resourceValues(forKeys: keySet), vals.isSymbolicLink != true else {
+                e.skipDescendants()
+                continue
+            }
+            guard vals.isRegularFile == true else { continue }
             out.append(u)
         }
         return out

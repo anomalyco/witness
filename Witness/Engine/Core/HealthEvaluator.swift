@@ -203,7 +203,7 @@ final class JudgeEngine: @unchecked Sendable {
         return Verdict(
             grade: grade,
             why: dict["why"] as? String,
-            atSeconds: (dict["at_seconds"] as? NSNumber)?.doubleValue,
+            atSeconds: (dict["at_seconds"] as? NSNumber).flatMap { SafeNumber.double($0.doubleValue, in: SafeNumber.secondsRange) },
             smearUsual: (dict["smear_usual"] as? NSNumber)?.doubleValue ?? 0,
             smearWorst: (dict["smear_worst"] as? NSNumber)?.doubleValue ?? 0,
             darkShare: (dict["dark_share"] as? NSNumber)?.doubleValue ?? 0,
@@ -342,7 +342,7 @@ enum HealthEvaluator {
             if leadGap >= depthGapWarnSeconds {
                 atSeconds = 0
             } else if trailGap >= depthGapWarnSeconds, interiorGap < depthGapWarnSeconds {
-                atSeconds = max(0, st.lastTHost - ref.firstTHost)
+                atSeconds = SafeNumber.double(max(0, st.lastTHost - ref.firstTHost), in: SafeNumber.secondsRange)
             } else {
                 atSeconds = nil
             }
@@ -364,9 +364,11 @@ enum HealthEvaluator {
         var totalThermalShed = 0
 
         for st in input.streamStats {
-            let nonThermal = max(0, st.droppedFrames - st.thermalShed)
-            totalDrops += nonThermal
-            totalThermalShed += st.thermalShed
+            let dropped = SafeNumber.int(st.droppedFrames, in: SafeNumber.countRange) ?? 0
+            let shed = SafeNumber.int(st.thermalShed, in: SafeNumber.countRange) ?? 0
+            let nonThermal = max(0, SafeNumber.subtract(dropped, shed))
+            totalDrops = SafeNumber.add(totalDrops, nonThermal)
+            totalThermalShed = SafeNumber.add(totalThermalShed, shed)
             if nonThermal > 0 {
                 let isMain = st.stream == input.mainStream
                 issues.append(HealthIssue(
@@ -378,12 +380,12 @@ enum HealthEvaluator {
                     atSeconds: nil
                 ))
             }
-            if st.thermalShed > 0 {
+            if shed > 0 {
                 issues.append(HealthIssue(
                     code: "thermal_shed",
                     severity: .warn,
                     title: "\(streamName(st.stream)) paused to keep the iPhone cool",
-                    detail: "\(st.thermalShed) frames shed to protect the main camera from overheating.",
+                    detail: "\(shed) frames shed to protect the main camera from overheating.",
                     stream: st.stream,
                     atSeconds: nil
                 ))

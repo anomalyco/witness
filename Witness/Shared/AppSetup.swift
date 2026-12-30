@@ -210,7 +210,7 @@ extension Gear {
         for (index, path) in used.enumerated() {
             var camera = s[keyPath: path]
             let size = index == 0 ? (width: 3840, height: 2160) : (width: 1920, height: 1080)
-            if camera.width * camera.height > size.width * size.height {
+            if SafeNumber.multiply(camera.width, camera.height) > SafeNumber.multiply(size.width, size.height) {
                 camera.width = size.width
                 camera.height = size.height
             }
