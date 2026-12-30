@@ -499,4 +499,365 @@ struct ContractSmokeTests {
         #expect(store.mode == store.captureMode && store.isFront)
     }
     #endif
+
+    @Test("Previz only starts from an idle camera with no other session or job")
+    func previzEntry() {
+        for mode in CaptureMode.allCases {
+            for flags in 0..<32 {
+                let allowed = PrevizState.canEnter(
+                    mode: mode, idle: flags & 1 == 0, hasJob: flags & 2 != 0,
+                    guided: flags & 4 != 0, ruler: flags & 8 != 0, transitioning: flags & 16 != 0
+                )
+                #expect(allowed == (flags == 0 && [.take, .dual].contains(mode)))
+            }
+        }
+    }
+
+    @Test("Previz selects a tracked wide back camera for every preset, including phones without LiDAR")
+    func previzSetup() {
+        for gear in [Gear.simulatorProfile, Gear.simulatorBaseProfile] {
+            for way in Ways.ready {
+                for lens in ["wide", "ultra wide", "telephoto"] {
+                    var selected = way.setup
+                    selected.back.lens = lens
+                    let film = PrevizState.trackedSetup(selected, gear: gear)
+                    #expect(gear.tracks(film, front: false))
+                    #expect(film.what == .take && film.back.on && !film.face.on && !film.room.on)
+                    #expect(film.light == selected.light && film.files == selected.files)
+                }
+            }
+        }
+    }
+
+    @Test("Every take gets its markers; a standalone save ignores camera motion, units and undone edits")
+    func previzSaveDecisions() {
+        let pin = SurveyPoint(label: "Mark", kind: .actor, position: SIMD3(0, 0, -1), tHost: 1)
+        let original = SurveySnapshot(points: [pin], floorY: 0, cameraHeightM: 1.5)
+        var moved = original
+        moved.useImperial = true
+        moved.points[0].screenPoint = CGPoint(x: 0.2, y: 0.7)
+        moved.cameraHeightM = 2
+        moved.reticleDistanceM = 1
+        var edits = [SurveySnapshot]()
+        for change in 0..<6 {
+            var edited = moved
+            switch change {
+            case 0: edited.floorY = -0.5
+            case 1: edited.points[0].label = "Door"
+            case 2: edited.points[0].kind = .prop
+            case 3: edited.points[0].position.z += 1
+            case 4: edited.points[0].id = UUID()
+            default: edited.points.append(pin)
+            }
+            edits.append(edited)
+        }
+        for intoTake in [true, false] {
+            for saved: SurveySnapshot? in [nil, SurveySnapshot(), original] {
+                let missing = PrevizState.saveDecision(nil, intoTake: intoTake, since: saved)
+                #expect(missing == (intoTake ? .trackingReset : .none))
+                #expect(PrevizState.saveDecision(SurveySnapshot(), intoTake: intoTake, since: saved) == .none)
+                for current in [original, moved] {
+                    let action = PrevizState.saveDecision(current, intoTake: intoTake, since: saved)
+                    #expect(action == (intoTake || saved != original ? .write : .none))
+                }
+                for edited in edits {
+                    #expect(PrevizState.saveDecision(edited, intoTake: intoTake, since: saved) == .write)
+                }
+            }
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("Previz preserves the preset, blocks busy changes and hands off an empty survey without saving")
+    @MainActor
+    func previzHandoffs() throws {
+        let suite = "previz-handoffs-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.gear = .simulatorBaseProfile
+        store.mode = store.captureMode
+        store.isFront = true
+        store.survey.useImperial = true
+        let backend = LiveWitnessBackend(store: store, projectDefaults: defaults)
+        for phase: CapturePhase in [.preparing, .recording, .scanning, .countdown(3), .between(prompt: ""),
+                                   .capturingPhoto(progress: 0, label: ""), .processing(progress: 0, label: ""), .saving(label: "")] {
+            store.phase = phase
+            backend.setPreviz(true)
+            #expect(!store.previzActive && store.isFront)
+        }
+        store.phase = .idle
+        store.sessionOwner = .transitioning(to: "Camera")
+        backend.setPreviz(true)
+        #expect(!store.previzActive)
+        store.sessionOwner = .simulator("dual")
+        store.permissions.camera = .denied
+        backend.setPreviz(true)
+        #expect(!store.previzActive && store.isFront && store.statusToast == "Camera tracking unavailable")
+        store.permissions.camera = .granted
+        store.telemetry.pressureLevel = "serious"
+        backend.setPreviz(true)
+        #expect(!store.previzActive && store.isFront && store.statusToast == "iPhone is too hot for tracking")
+        store.telemetry.pressureLevel = "nominal"
+        store.telemetry.freeBytes = 100
+        backend.setPreviz(true)
+        #expect(!store.previzActive && store.isFront && store.statusToast == "Storage nearly full")
+        store.telemetry.freeBytes = 100_000_000_000
+        backend.setSurveyActive(true)
+        backend.setPreviz(true)
+        #expect(!store.previzActive && store.survey.active)
+        backend.setSurveyActive(false)
+        backend.setPreviz(true)
+        let pins = store.survey.points
+        backend.setPreviz(true)
+        #expect(store.previzActive && store.survey.active && store.survey.useImperial)
+        #expect(!pins.isEmpty && store.survey.points == pins && !store.isFront && !store.hasSecondaryFeed)
+        backend.clearSurveyPoints()
+        backend.setPreviz(false)
+        backend.setPreviz(false)
+        #expect(store.isFront && !store.previzActive && !store.survey.active && store.survey.useImperial)
+        #expect(store.survey.points.isEmpty && store.activeProjectID == nil)
+        backend.setPreviz(true)
+        backend.clearSurveyPoints()
+        backend.setSurveyActive(true)
+        #expect(!store.previzActive && store.survey.active)
+        backend.setSurveyActive(false)
+        backend.setPreviz(true)
+        backend.clearSurveyPoints()
+        backend.selectViewfinderMode(.light)
+        #expect(!store.previzActive && !store.survey.active && store.toolCapture == .hdri)
+        backend.pauseForModal(allowPassiveCalibration: false)
+        backend.endToolCapture()
+        #expect(store.mode == store.captureMode && store.isFront && store.activeProjectID == nil)
+    }
+
+    @Test("Two simulated tracked takes share pins and a project; later edits save separately before an append")
+    @MainActor
+    func previzRecordings() async throws {
+        let suite = "previz-recordings-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.ntpSync = false
+        store.ways.setup.files.photos = false
+        store.ways.setup.files.computeManifest = false
+        store.ways.setup.live = false
+        store.ways.setup.back.lens = "ultra wide"
+        let selected = store.setup
+        let both = store.recordBothCameras
+        store.mode = .dual
+        store.isFront = true
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        backend.setPreviz(true)
+        try #require(store.previzActive && store.survey.active && !store.isFront)
+        #expect(store.activeCamera.lens == "wide" && store.setup.back.lens == "ultra wide")
+        backend.addSurveyPoint(kind: .prop, label: "Table")
+        let pins = store.survey.points
+        let deadline = ContinuousClock.now + .seconds(20)
+        for count in 1...2 {
+            backend.triggerPrimaryAction()
+            while store.phase == .preparing && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(store.phase == .recording)
+            backend.setPreviz(false)
+            backend.setSurveyActive(true)
+            backend.setFrontCamera(true)
+            #expect(store.previzActive && store.survey.active && !store.isFront)
+            try await Task.sleep(for: .milliseconds(180))
+            backend.triggerPrimaryAction()
+            while store.phase != .idle && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(store.phase == .idle && store.recordings.count == count)
+            #expect(store.previzActive && store.survey.active && store.survey.points == pins)
+            #expect(store.setup == selected && store.recordBothCameras == both)
+        }
+        let project = try #require(store.activeProject)
+        #expect(project.checklist.first { $0.kind == .markers }?.state == .done)
+        for take in store.recordings {
+            #expect(take.projectID == project.id && take.hasSurvey && !take.hasBothCameras)
+            #expect(take.mainKind == "phone back" && take.parts == ["take"] && take.hasVideo)
+            let info = try #require(SafeJSON.readDictionary(from: take.url.appending(path: "info.json")))
+            #expect(info["has_survey"] as? Bool == true && info["mode"] as? String == store.ways.now.name)
+            let detail = try #require(await BundleLibrary.loadDetail(for: take))
+            #expect(detail.surveyPoints == pins)
+            let csv = try String(contentsOf: take.url.appending(path: "survey/points.csv"), encoding: .utf8)
+            #expect(csv.split(separator: "\n").count == pins.count + 1)
+            let path = try String(contentsOf: take.url.appending(path: "take/path.csv"), encoding: .utf8)
+            let rows = path.split(separator: "\n")
+            #expect(rows.first == Substring(WitnessCSV.path) && rows.count > 1)
+            #expect(rows.dropFirst().allSatisfy { $0.split(separator: ",").count == 28 })
+            let frames = try String(contentsOf: take.url.appending(path: "take/frames.csv"), encoding: .utf8)
+            let times = frames.split(separator: "\n").dropFirst().map { $0.split(separator: ",")[2] }
+            #expect(times == rows.dropFirst().map { $0.split(separator: ",")[1] })
+        }
+        backend.setPreviz(false)
+        #expect(store.mode == store.captureMode && store.isFront && store.setup == selected)
+        let take = try #require(store.recordings.first)
+        backend.setPreviz(true)
+        backend.removeLastSurveyPoint()
+        let changed = store.survey.points
+        backend.startPostTakeScan(for: take)
+        #expect(!store.previzActive && !store.survey.active && store.appendTarget?.id == take.id)
+        backend.pauseForModal(allowPassiveCalibration: false)
+        while store.recordings.count < 3 && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        await backend.refreshLibrary()
+        #expect(store.recordings.count == 3)
+        let standalone = try #require(store.recordings.first { !$0.hasVideo })
+        #expect(standalone.projectID == project.id && standalone.hasSurvey)
+        let saved = try #require(await BundleLibrary.loadDetail(for: standalone))
+        let original = try #require(await BundleLibrary.loadDetail(for: take))
+        #expect(saved.surveyPoints == changed && original.surveyPoints == pins)
+        backend.endToolCapture()
+    }
+
+    @Test("A world reset clears idle pins once and never attaches invalid pins to a take")
+    @MainActor
+    func previzWorldReset() async throws {
+        let suite = "previz-reset-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.ntpSync = false
+        store.ways.setup.files.photos = false
+        store.ways.setup.files.computeManifest = false
+        store.survey.useImperial = true
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        backend.setPreviz(true)
+        let pins = store.survey.points
+        try #require(!pins.isEmpty)
+        backend.previzSpaceReset()
+        #expect(store.survey.active && store.survey.useImperial && store.survey.points.isEmpty)
+        #expect(store.statusToast == "Tracking reset. Place markers again.")
+        store.statusToast = nil
+        backend.previzSpaceReset()
+        backend.setPreviz(false)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while store.recordings.isEmpty && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let saved = try #require(store.recordings.first)
+        let detail = try #require(await BundleLibrary.loadDetail(for: saved))
+        #expect(detail.surveyPoints == pins && store.statusToast == nil)
+
+        backend.setPreviz(true)
+        backend.triggerPrimaryAction()
+        while store.phase == .preparing && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .recording && store.previzActive)
+        try await Task.sleep(for: .milliseconds(180))
+        backend.previzSpaceReset()
+        #expect(store.statusToast == nil && store.survey.points.isEmpty)
+        backend.triggerPrimaryAction()
+        while store.phase != .idle && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .idle && !store.previzActive && !store.survey.active)
+        #expect(store.statusToast == "Markers were not saved with this take: tracking was reset")
+        #expect(store.recordings.count == 2)
+        let take = try #require(store.recordings.first { $0.hasVideo })
+        #expect(!take.hasSurvey && !FileManager.default.fileExists(atPath: take.url.appending(path: "survey").path))
+        #expect(take.projectID == saved.projectID)
+    }
+    #endif
+
+    @Test("Only the preview resumed by a failed Previz session can request AV recovery")
+    func previzFallbackLifetime() {
+        for failed in [false, true] {
+            for resume in [false, true] {
+                var state = PrevizState(useAVFallback: failed)
+                let recover = state.finish(resumeCamera: resume)
+                #expect(recover == (failed && resume))
+                #expect(!state.useAVFallback)
+                let next = state.finish(resumeCamera: true)
+                #expect(!next)
+            }
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("A manual marker save gives feedback and never duplicates on exit", arguments: [false, true])
+    @MainActor
+    func previzManualSave(exitImmediately: Bool) async throws {
+        let suite = "previz-save-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.computeManifest = false
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        backend.setPreviz(true)
+        let points = store.survey.points
+        try #require(!points.isEmpty)
+        backend.saveSurvey(attachTo: nil)
+        if exitImmediately { backend.setPreviz(false) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (store.recordings.isEmpty || backend.previz.manualSave != nil) && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.statusToast == "Saved \(points.count) survey points")
+        if !exitImmediately { backend.setPreviz(false) }
+        #expect(!store.previzActive)
+        let folders = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        #expect(folders.filter { $0.pathExtension == "witness" }.count == 1)
+        let saved = try #require(store.recordings.first)
+        let detail = try #require(await BundleLibrary.loadDetail(for: saved))
+        #expect(detail.surveyPoints == points)
+    }
+
+    @Test("A modal queued during a failed Previz take stops the camera until dismissal")
+    @MainActor
+    func previzPreparationFailure() async throws {
+        let suite = "previz-prepare-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        // Capacity checks succeed on a file, but a take folder cannot be created inside it.
+        try Data().write(to: root, options: .withoutOverwriting)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.sessionOwner = .simulator("take")
+        store.isSessionReady = true
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        backend.setPreviz(true)
+        backend.clearSurveyPoints()
+        backend.triggerPrimaryAction()
+        try #require(store.phase == .preparing && store.previzActive)
+        backend.pauseForModal(allowPassiveCalibration: false)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (store.phase == .preparing || store.sessionOwner != .none) && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.phase == .idle && !store.previzActive)
+        #expect(store.sessionOwner == .none && !store.isSessionReady)
+        #expect(store.statusToast?.hasPrefix("Could not start recording:") == true)
+        backend.setPreviz(true)
+        #expect(!store.previzActive)
+        backend.resumeFromModal()
+        while !store.previzActive && .now < deadline {
+            backend.setPreviz(true)
+            if !store.previzActive { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(store.previzActive)
+        backend.clearSurveyPoints()
+        backend.setPreviz(false)
+    }
+    #endif
 }

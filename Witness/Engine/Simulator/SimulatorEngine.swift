@@ -136,19 +136,19 @@ final class SimulatorEngine {
     }
 
     func updateSecondaryFeedFlag() {
-        let s = store.effectiveSetup()
+        let s = store.previzActive ? PrevizState.trackedSetup(store.setup, gear: store.gear) : store.effectiveSetup()
         let second = s.second(front: store.effectiveIsFront(for: s))
         store.hasSecondaryFeed = s[keyPath: second].on
             && (store.mode == .take || store.mode == .dual || store.mode == .doItAll)
-        let cam = store.activeCamera
+        let cam = store.previzActive ? s.back : store.activeCamera
         if cam.width > 0, cam.height > 0 {
             store.activePreviewAspect = CGFloat(cam.width) / CGFloat(cam.height)
         }
     }
 
     func updateReading() {
-        let s = store.setup
-        let cam = store.activeCamera
+        let s = store.previzActive ? PrevizState.trackedSetup(store.setup, gear: store.gear) : store.setup
+        let cam = store.previzActive ? s.back : store.activeCamera
         let isFront = !s.beside && store.isFront
         let lens = store.gear.lens(front: isFront, cam.lens)
         let role = s.beside ? "room" : (isFront ? "face" : "back")
@@ -382,7 +382,7 @@ final class SimulatorEngine {
     func startTake(bundleURL: URL, takeDir: URL, audioDir: URL, setup: Setup, isFront: Bool) async throws {
         let session = try SimTakeSession(
             bundleURL: bundleURL, takeDir: takeDir, audioDir: audioDir,
-            setup: setup, isFront: isFront,
+            setup: setup, isFront: isFront, previz: store.previzActive,
             orientation: store.interfaceOrientation, clockSync: clockSync
         )
         takeSession = session
@@ -946,6 +946,7 @@ private final class SimTakeSession: @unchecked Sendable {
     private let auxWriter: MovieWriter?
     private let framesCSV: AsyncTableWriter
     private let framesV2CSV: AsyncTableWriter
+    private let pathCSV: AsyncTableWriter?
     private let attCSV: AsyncTableWriter
     private let imuCSV: AsyncTableWriter
     private let tracker: DropTracker
@@ -964,7 +965,7 @@ private final class SimTakeSession: @unchecked Sendable {
 
     init(
         bundleURL: URL, takeDir: URL, audioDir: URL,
-        setup: Setup, isFront: Bool,
+        setup: Setup, isFront: Bool, previz: Bool,
         orientation: UIInterfaceOrientation, clockSync: ClockSync
     ) throws {
         self.bundleURL = bundleURL; self.takeDir = takeDir; self.audioDir = audioDir
@@ -1012,6 +1013,7 @@ private final class SimTakeSession: @unchecked Sendable {
 
         self.framesCSV = try AsyncTableWriter(url: takeDir.appending(path: "frames.csv"), header: WitnessCSV.frames)
         self.framesV2CSV = try AsyncTableWriter(url: takeDir.appending(path: "frames_v2.csv"), header: WitnessCSV.framesV2)
+        self.pathCSV = previz ? try AsyncTableWriter(url: takeDir.appending(path: "path.csv"), header: WitnessCSV.path) : nil
         self.attCSV = try AsyncTableWriter(url: bundleURL.appending(path: "attitude.csv"), header: WitnessCSV.attitude, append: true)
         self.imuCSV = try AsyncTableWriter(url: bundleURL.appending(path: "imu.csv"), header: WitnessCSV.imu, append: true)
         self.tracker = DropTracker(csvURL: takeDir.appending(path: "drops.csv"))
@@ -1085,6 +1087,17 @@ private final class SimTakeSession: @unchecked Sendable {
     private func writeRow(role: String, wi: Int, seq: Int, t: Double) {
         let exp = setup.light.seconds(fps)
         let fx = Double(w) * 0.75
+        if let pathCSV, role == mainRole {
+            // The simulated floor is y=0. Match the plate's drift at roughly three metres.
+            let phase = Double(frameIndex - 1) * 0.08
+            let x = -sin(phase * 1.1) * 0.018 * Double(w) * 3 / fx
+            let y = 1.48 - cos(phase * 0.8) * 0.014 * Double(h) * 3 / fx
+            pathCSV.appendRow([
+                "\(wi)", WitnessCSV.fmt(t), "1", "0", "0", "0", "0", "0.939693", "-0.342020", "0",
+                "0", "0.342020", "0.939693", "0", WitnessCSV.fmt(x), WitnessCSV.fmt(y), "2.1", "1",
+                "\(fx)", "\(fx)", "\(w / 2)", "\(h / 2)", WitnessCSV.fmt(exp), "0", "2", "1080", "5200", "200",
+            ])
+        }
         let tc = clockSync.formattedTimecode(atHost: t, fps: fps)
         framesCSV.appendRow([role, "\(wi)", WitnessCSV.fmt(t), WitnessCSV.fmt(exp), "200", "0.64", WitnessCSV.fmt(fx, decimals: 2), WitnessCSV.fmt(fx, decimals: 2), "\(w / 2)", "\(h / 2)", "200.0", "1.92", "1.00", "1.61"])
         framesV2CSV.appendRow([role, "\(wi)", "\(seq)", WitnessCSV.fmt(t), WitnessCSV.fmt(t), "\(Int64(t * 1_000_000))", "1000000", WitnessCSV.fmt(1.0 / fps), WitnessCSV.fmt(t + 0.002), WitnessCSV.fmt(exp), "200.0", "1.6", "0.64", "1.85", "lens_position_est", "1.92", "1.00", "1.61", "5200", "2", "0", WitnessCSV.fmt(fx, decimals: 2), WitnessCSV.fmt(fx, decimals: 2), "\(w / 2)", "\(h / 2)", "0", "1", "1", "1", "0", "", role == "face" ? "left_to_right" : "top_to_bottom", "1", colorSpace.rawValue, "tv", tc])
@@ -1104,6 +1117,7 @@ private final class SimTakeSession: @unchecked Sendable {
         if let auxWriter { _ = await auxWriter.finish() }
         await framesCSV.close()
         await framesV2CSV.close()
+        await pathCSV?.close()
         await attCSV.close()
         await imuCSV.close()
         await frontWAV?.close()

@@ -402,7 +402,9 @@ final class WitnessStore {
     }
 
     var activeCamera: Setup.Camera {
-        setup[keyPath: setup.lead(front: isFront)]
+        // Slate sync, timecode and matched exposure all need the actual lens and frame rate.
+        if previzActive { return PrevizState.trackedSetup(setup, gear: gear).back }
+        return setup[keyPath: setup.lead(front: isFront)]
     }
 
     var currentClash: Gear.Clash? {
