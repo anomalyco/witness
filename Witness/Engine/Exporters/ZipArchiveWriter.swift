@@ -122,12 +122,14 @@ enum ZipArchiveWriter {
         progress: @escaping @Sendable (Double) -> Void
     ) throws -> URL {
         var items = try plan(entries)
-        let totalBytes = items.reduce(UInt64(0)) { $0 + $1.size }
-        let overhead = items.reduce(UInt64(256)) { $0 + 200 + 2 * UInt64($1.name.count) }
+        let totalBytes = SafeNumber.sum(items.lazy.map { Int(clamping: $0.size) })
+        let overhead = items.reduce(256) { SafeNumber.add($0, 200 + 2 * $1.name.count) }
+        let archiveBytes = SafeNumber.add(totalBytes, overhead)
+        guard archiveBytes < Int.max else { throw ZipArchiveError.unreadable(url.lastPathComponent) }
 
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try checkFreeSpace(for: Int64(clamping: totalBytes + overhead), at: folder)
+        try checkFreeSpace(for: Int64(archiveBytes), at: folder)
 
         let temp = folder.appending(path: ".witness-zip-\(UUID().uuidString).tmp")
         let output = try Output(url: temp)
@@ -502,10 +504,9 @@ enum LocationScrubber {
             let name = plain(key)
             if let list = value as? [Any], name.hasPrefix("direction") {
                 out[key] = list.compactMap { ($0 as? NSNumber)?.doubleValue }.map { ($0 * 100).rounded() / 100 + 0 }
-            } else if name.hasSuffix("deg"), let n = (value as? NSNumber)?.doubleValue, n.isFinite {
-                let whole = n.rounded() + 0
+            } else if name.hasSuffix("deg"), let n = (value as? NSNumber)?.doubleValue {
                 let isBearing = name.hasPrefix("azimuth") || name.contains("heading")
-                out[key] = isBearing && whole == 360 ? 0 : Int(whole)
+                out[key] = SafeNumber.int(n).map { isBearing && $0 == 360 ? 0 : $0 }
             }
         }
         return out
@@ -585,8 +586,17 @@ enum LocationScrubber {
                 files[index]["bytes"] = data.count
                 files[index]["sha256"] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             }
+            var total = 0
+            for file in files {
+                guard let number = file["bytes"] as? NSNumber, let bytes = Int(exactly: number),
+                      bytes >= 0, bytes < Int.max - total else {
+                    edits.omitting.insert(name)
+                    return
+                }
+                total += bytes
+            }
             manifest["files"] = files
-            manifest["total_bytes"] = files.reduce(Int64(0)) { $0 + (($1["bytes"] as? NSNumber)?.int64Value ?? 0) }
+            manifest["total_bytes"] = total
             edits.replacing[name] = try jsonData(manifest)
         }
     }

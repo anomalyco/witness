@@ -33,6 +33,11 @@ final class StorageManager: NSObject, @unchecked Sendable {
         var name: String
         var bookmarkData: Data
         var lastMeasuredMBps: Double?
+
+        var slowWriteSpeedMBps: Int? {
+            guard let mbps = lastMeasuredMBps, (0..<120).contains(mbps) else { return nil }
+            return Int(mbps)
+        }
     }
 
     static let internalID = "internal"
@@ -306,8 +311,8 @@ final class StorageManager: NSObject, @unchecked Sendable {
                 }
             }
 
-            if let mbps = bm.lastMeasuredMBps, mbps < 120 {
-                warnings.append("Slow for ProRes (\(Int(mbps)) MB/s)")
+            if let mbps = bm.slowWriteSpeedMBps {
+                warnings.append("Slow for ProRes (\(mbps) MB/s)")
             }
 
             targets.append(StorageTarget(

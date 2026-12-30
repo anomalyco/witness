@@ -651,7 +651,8 @@ struct InspectorView: View {
     }
 
     private func soundDuration(_ tracks: [AudioTrackRef]) -> Double {
-        let lengths = tracks.map { max(waveforms[$0.id]?.durationSeconds ?? 0, $0.durationSeconds) }
+        let lengths = tracks.flatMap { [waveforms[$0.id]?.durationSeconds ?? 0, $0.durationSeconds] }
+            .filter { SafeNumber.secondsRange.contains($0) }
         return max(lengths.max() ?? 0, 0.001)
     }
 
@@ -1069,23 +1070,31 @@ struct InspectorView: View {
 
     /// Best known length before the video has opened, or for a recording without one.
     private var fallbackDuration: Double {
-        var lengths = [detail?.bundle.durationSeconds ?? 0, currentBundle.durationSeconds]
-        if let video = activeVideo, video.frameCount > 0, video.fps > 0 {
+        Self.recordingDuration(bundle: currentBundle, detail: detail, video: activeVideo, poses: mesh.poses)
+    }
+
+    nonisolated static func recordingDuration(
+        bundle: RecordingBundle, detail: RecordingDetail?, video: VideoStreamRef?, poses: [CameraPoseSample]
+    ) -> Double {
+        var lengths = [detail?.bundle.durationSeconds ?? 0, bundle.durationSeconds]
+        if let video, SafeNumber.countRange.contains(video.frameCount), SafeNumber.fpsRange.contains(video.fps) {
             lengths.append(Double(video.frameCount) / video.fps)
         }
-        if let first = mesh.poses.first, let last = mesh.poses.last {
+        if let first = poses.first, let last = poses.last {
             lengths.append(last.tHost - first.tHost)
         }
-        lengths.append(detail?.streamStats.map { $0.lastTHost - $0.firstTHost }.filter(\.isFinite).max() ?? 0)
-        if let depth = detail?.depthStreams.first, depth.frameCount > 1 {
+        lengths.append(detail?.streamStats.compactMap {
+            SafeNumber.double($0.lastTHost - $0.firstTHost, in: SafeNumber.secondsRange)
+        }.max() ?? 0)
+        if let depth = detail?.depthStreams.first, depth.frameCount > 1, SafeNumber.countRange.contains(depth.frameCount) {
             lengths.append(Double(depth.frameCount) / 30)
         }
-        return lengths.first { $0.isFinite && $0 > 0 } ?? 0
+        return lengths.first { $0 > 0 && SafeNumber.secondsRange.contains($0) } ?? 0
     }
 
     private var frameRate: Double {
-        if let video = activeVideo, video.fps.isFinite, video.fps > 0 { return video.fps }
-        return detail?.streamStats.map(\.nominalFPS).first { $0.isFinite && $0 > 0 } ?? 30
+        if let video = activeVideo, SafeNumber.fpsRange.contains(video.fps) { return video.fps }
+        return detail?.streamStats.map(\.nominalFPS).first { SafeNumber.fpsRange.contains($0) } ?? 30
     }
 
     private func syncPlaybackMetrics() {

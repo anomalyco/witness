@@ -414,6 +414,33 @@ struct ExporterTests {
         #expect(LocationScrubber.hasLocation(in: bundle), "the recording itself never changes")
     }
 
+    @Test("Scrubbing preserves rounded angles, omits unrepresentable ones and skips impossible manifests only in the copy")
+    func scrubExtremeNumbers() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let info = Data(#"{"sun":{"azimuth_deg":1e300,"trueHeadingDeg":-90,"headingDeg":450,"xdeg":1e20,"elevationDeg":410.5}}"#.utf8)
+        let infoURL = dir.appending(path: "info.json")
+        try info.write(to: infoURL)
+        let url = dir.appending(path: ManifestEngine.filename)
+        let single = #"{"path":"a","bytes":9223372036854775807,"sha256":"x"}"#
+        let overflow = #"{"path":"info.json","bytes":1,"sha256":"x"},"# + single
+        for entries in [single, overflow, #"{"path":"a","bytes":-1,"sha256":"x"}"#] {
+            let manifest = Data(#"{"schema":1,"created_at":"x","total_bytes":0,"files":[\#(entries)]}"#.utf8)
+            try manifest.write(to: url)
+            let edits = try LocationScrubber.edits(for: dir)
+            #expect(edits.omitting.contains(ManifestEngine.filename))
+            let cleaned = try #require(edits.replacing["info.json"])
+            let doc = try #require(try JSONSerialization.jsonObject(with: cleaned) as? [String: [String: Int]])
+            #expect(doc["sun"] == ["trueHeadingDeg": -90, "headingDeg": 450, "elevationDeg": 411])
+            #expect(try Data(contentsOf: url) == manifest)
+            #expect(try Data(contentsOf: infoURL) == info)
+        }
+        try Data(#"{"sun":{"azimuth_deg":359.7,"elevationDeg":-12.5}}"#.utf8).write(to: infoURL)
+        var expected = try SafeJSON.data(from: ["sun": ["azimuth_deg": 0, "elevationDeg": -13]], pretty: true, keepNulls: true)
+        expected.append(0x0A)
+        #expect(try LocationScrubber.edits(for: dir).replacing["info.json"] == expected)
+    }
+
     @Test("Floor plan keeps the room the right way round, labels walls in metres and 1/16 inches, and slices a scan")
     func floorPlan() throws {
         #expect(FloorPlanExporter.metric(2.6529655) == "2.65 m")
@@ -448,6 +475,12 @@ struct ExporterTests {
         #expect(text.contains("Scanned dimensions. Check on site before building."))
         #expect(PDFDocument(data: FloorPlanExporter.pdf(plan, title: "Kitchen"))?.pageCount == 1)
 
+        var large = plan
+        let short = FloorPlanExporter.Plan.Segment(a: .zero, b: SIMD2(0.1, 0))
+        large.walls.insert(contentsOf: Array(repeating: short, count: 1_024), at: 0)
+        let labelled = String(decoding: FloorPlanExporter.svg(large, title: "Kitchen"), as: UTF8.self)
+        #expect(labelled.contains(">2.00 m<") && labelled.contains(">2.65 m<"))
+
         let slice = try #require(FloorPlanExporter.slice(StudioSceneRenderer.makeArchitecturalRoomMesh()))
         #expect(slice.isSlice && slice.walls.count >= 3)
         let xs = slice.walls.flatMap { [$0.a.x, $0.b.x] }
@@ -455,6 +488,26 @@ struct ExporterTests {
         #expect(String(decoding: FloorPlanExporter.svg(slice, title: "Studio"), as: UTF8.self).contains("LiDAR slice"))
         #expect(FloorPlanExporter.slice(sampleMesh()) != nil)
         #expect(FloorPlanExporter.slice(sampleMesh(), heightM: 5) == nil)
+
+        let identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        let invalid: [[String: Any]] = [
+            ["dimensions": [4.0, 1e300, 0], "transform": identity],
+            ["dimensions": [1e100, 2.5, 0], "transform": identity],
+        ]
+        try SafeJSON.writeThrowing(["walls": invalid], to: url)
+        #expect(throws: FloorPlanError.self) { try FloorPlanExporter.plan(roomJSON: url) }
+        let wall = surface(2, 0, 4, 0)
+        try SafeJSON.writeThrowing(["walls": [wall]], to: url)
+        let expected = FloorPlanExporter.svg(try FloorPlanExporter.plan(roomJSON: url), title: "Room")
+        let mixed: [String: Any] = ["walls": invalid + [wall], "summary": ["ceiling_height_m": 1e300]]
+        try SafeJSON.writeThrowing(mixed, to: url)
+        let filtered = try FloorPlanExporter.plan(roomJSON: url)
+        #expect(FloorPlanExporter.svg(filtered, title: "Room") == expected)
+        #expect(FloorPlanExporter.imperial(1e300).isEmpty)
+        let obj = dir.appending(path: "room.obj")
+        try Data("v 1e20 0 0\nv 2e20 0 0\nv 1e20 3 0\nf 1 2 3\n".utf8).write(to: obj)
+        let distant = try OBJExporter.read(from: obj)
+        #expect(FloorPlanExporter.slice(distant) == nil)
     }
 
     @Test("Set report is one page, uses VES column names, and leaves coordinates out unless asked")
@@ -486,6 +539,187 @@ struct ExporterTests {
         #expect(String(decoding: try located.json(), as: UTF8.self).contains("latitude"))
     }
 
+    @Test("Frame tables and camera sheets omit bad measurements, modes and time spans")
+    func invalidFrameTables() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for folder in ["take", "survey", "audio"] {
+            try FileManager.default.createDirectory(at: dir.appending(path: folder), withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: dir.appending(path: "info.json"))
+        let info = #"{"rotation_from":"x","cameras":{"back":{"width":9223372036854775807,"height":1080,"rotation":0}}}"#
+        try Data(info.utf8).write(to: dir.appending(path: "take/info.json"))
+        try Data(repeating: 0, count: 257).write(to: dir.appending(path: "take/back.mov"))
+        try Data(repeating: 0, count: 45).write(to: dir.appending(path: "audio/front.wav"))
+        try Data(#"{"sample_rate":1e300}"#.utf8).write(to: dir.appending(path: "audio/info.json"))
+        try Data(#"{"camera_height_m":1e300}"#.utf8).write(to: dir.appending(path: "survey/points.json"))
+        try Data("camera,t\nback,0\nback,1e300\n".utf8).write(to: dir.appending(path: "take/frames.csv"))
+        let bundle = try #require(await BundleLibrary.readBundle(at: dir))
+        var detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        let video = try #require(detail.videos.firstIndex { $0.id == "back" })
+        let audio = try #require(detail.audioTracks.firstIndex { $0.url.lastPathComponent == "front.wav" })
+        // Exercise export even when the library already discarded the outliers.
+        detail.videos[video].width = Int.max
+        detail.videos[video].fps = 1e300
+        detail.audioTracks[audio].sampleRate = 1e300
+        detail.cameraHeightM = 1e300
+        detail.acam = ACamMetadata(body: "A", focusDistanceM: 1e300, cameraHeightM: 1e300, subjectDistanceM: 1e300)
+        let report = try SetReport.make(bundle: bundle, detail: detail, includeLocation: false)
+        #expect(!report.phone.contains { $0.label == "Duration" || $0.label == "Picture" })
+        #expect(!report.set.contains { $0.label == "Camera height" })
+        #expect(!report.mainCamera.contains { ["Focus", "Height", "To subject"].contains($0.label) })
+        #expect(report.cameraRows.allSatisfy { $0["Tk Lens Height"] == nil && $0["Tk Lens Focus"] == nil })
+        #expect(SetReport.feetInches(1e300).isEmpty)
+        let scene = await PackScene.load(name: "Test", bundle: bundle, detail: detail, mesh: MeshData())
+        #expect(scene.main?.seconds == 0 && scene.lastFrame == 1 && scene.fps == 30)
+        #expect(scene.sounds.first?.sampleRate == 48_000)
+        #expect(PackTimeline(scene) == nil)
+        #expect(scene.width == 0 && scene.height == 1080)
+
+        let url = dir.appending(path: "take/frames_v2.csv")
+        let rows = """
+        camera,t_host,focus_dist_m,stab_mode,readout_sign,timecode
+        back,0,1,1e300,1e300,9223372036854775807:00:00:00
+        back,1e300,1,-1e300,-1e300,
+        back,1,1e300,NaN,NaN,
+        """
+        try Data(rows.utf8).write(to: url)
+        let lens = LensMapExporter.Lens(bundleURL: dir, video: detail.videos[video])
+        #expect(lens.stabilization == nil && lens.shutter["sign"] == nil && lens.rawWidth == 0)
+        var pack = await PackScene.load(name: "Test", bundle: bundle, detail: detail, mesh: MeshData())
+        #expect(pack.focus == [1: 1] && pack.timecode == nil)
+        #expect(PackTimeline(pack)?.firstFrame == 0)
+        let filtered = try SetReport.make(bundle: bundle, detail: detail, includeLocation: false)
+        #expect(filtered.cameraRows.last?["Tk Lens Focus End"] == "3' 3\"")
+        #expect(filtered.cameraRows.last?["Tk Timecode"] == "")
+        pack.rawWidth = Double(Int.max)
+        pack.markers = [.init(seconds: 1e300, label: "Bad marker")]
+        let data = try pack.trackJSON(detail: detail, videoFile: nil, includeLocation: false)
+        let track = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(track["raw_width"] as? Int == 0 && track["width"] as? Int == 0)
+        #expect((track["timeline_markers"] as? [Any])?.isEmpty == true)
+    }
+
+    @Test("Valid lens, report, timeline and track values retain their units, rounding and orientation")
+    func exportFrameNumbers() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let take = dir.appending(path: "take")
+        try FileManager.default.createDirectory(at: take, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: dir.appending(path: "info.json"))
+        let info = #"{"rotation_from":"x","cameras":{"back":{"width":1920,"height":1080,"rotation":90,"fps":30}}}"#
+        try Data(info.utf8).write(to: take.appending(path: "info.json"))
+        try Data(repeating: 0, count: 257).write(to: take.appending(path: "back.mov"))
+        let rows = "camera,t_host,focus_dist_m,stab_mode,readout_sign,timecode\nback,10,1.48,2,-1,23:59:59;29\nback,11,2,0,-1,\n"
+        try Data(rows.utf8).write(to: take.appending(path: "frames_v2.csv"))
+        let bundle = try #require(await BundleLibrary.readBundle(at: dir))
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        let video = try #require(detail.videos.first)
+        let lens = try LensMapExporter.distortionJSON(bundleURL: dir, video: video, stmaps: false)
+        let expected: [String: Any] = [
+            "format": "witness_lens_distortion", "version": 1, "camera": "back", "rotation_deg": 90,
+            "video_size": [1920, 1080], "upright_size": [1080, 1920], "stabilization_mode": 2,
+            "rolling_shutter": ["sign": -1], "stmap_skipped_reason": "The lens that filmed this video is unknown.",
+        ]
+        let expectedLens = try SafeJSON.data(from: expected) + Data([0x0A])
+        #expect(lens == expectedLens)
+        let report = try SetReport.make(bundle: bundle, detail: detail, includeLocation: false)
+        #expect(report.cameraRows.first?["Tk Lens Focus"] == "4' 10\"")
+        #expect(report.cameraRows.first?["Tk Timecode"] == "23:59:59;29")
+        var scene = await PackScene.load(name: "Test", bundle: bundle, detail: detail, mesh: MeshData())
+        #expect(scene.focus == [1: 1.48, 31: 2] && scene.lastFrame == 31)
+        let track = try scene.trackJSON(detail: detail, videoFile: nil, includeLocation: false)
+        let json = try #require(try JSONSerialization.jsonObject(with: track) as? [String: Any])
+        #expect(json["raw_width"] as? Int == 1920 && json["raw_height"] as? Int == 1080)
+        #expect(json["width"] as? Int == 1080 && json["height"] as? Int == 1920)
+        let timeline = try #require(PackTimeline(scene))
+        #expect(timeline.timecode == "23:59:59:29" && timeline.length == 31)
+        #expect(String(decoding: TimelineXML.finalCutPro(timeline), as: UTF8.self).contains("tcStart=\"259199900/3000s\""))
+        scene.timecode = "00:00:00:30"
+        #expect(PackTimeline(scene)?.timecode == "00:00:01:00")
+        for bad in ["9223372036854775807:00:00:00", "24:00:00:01", "00:60:00:00", "00:00:60:00",
+                    "00:00:00:256", "00:00:00:-1", "01::02:03:04", "01:a:02:03:04"] {
+            scene.timecode = bad
+            #expect(PackTimeline(scene)?.timecode == "00:00:00:00")
+        }
+
+        // A 30 fps clock supplies its own frame field to a 24 fps camera.
+        var external = detail
+        external.videos[0].fps = 24
+        let cases: [(first: String, selected: String?, frame: Int, displayed: String)] = [
+            ("01:00:00:28", "01:00:00:28", 86_428, "01:00:01:04"),
+            ("", "01:00:01:00", 86_424, "01:00:01:00"),
+            ("01:00:00:256", nil, 0, "00:00:00:00"),
+        ]
+        for sample in cases {
+            let csv = "camera,t_host,timecode\nback,10,\(sample.first)\nback,10.083333,01:00:01:00\n"
+            try Data(csv.utf8).write(to: take.appending(path: "frames_v2.csv"))
+            let sheet = try SetReport.make(bundle: bundle, detail: external, includeLocation: false)
+            #expect(sheet.cameraRows.first?["Tk Timecode"] == (sample.selected ?? ""))
+            let pack = await PackScene.load(name: "Test", bundle: bundle, detail: external, mesh: MeshData())
+            #expect(pack.timecode == sample.selected)
+            let edit = try #require(PackTimeline(pack))
+            #expect(edit.firstFrame == sample.frame && edit.timecode == sample.displayed)
+        }
+        #expect(ParcelExporter.formatFPS(1e300) == "30")
+        #expect(PackFrameRate(1e300) == PackFrameRate(30))
+        #expect(PackFrameRate(29.97).frames(1e300) == 0)
+
+        // Both sides fit individually, but the map exceeds the encoder's pixel budget.
+        let card = #"{"x":{"fx":1000,"fy":1000,"cx":500,"cy":500,"reference":[1000,1000],"distortion_table":[0,1],"undistortion_table":[0,1]}}"#
+        try Data(card.utf8).write(to: dir.appending(path: "lenses.json"))
+        try Data(#"{"cameras":{"back":{"type":"x"}}}"#.utf8).write(to: take.appending(path: "info.json"))
+        try Data("camera,fx,fy,cx,cy\nback,1000,1000,500,500\n".utf8).write(to: take.appending(path: "frames_v2.csv"))
+        var large = video
+        large.width = 65_536
+        large.height = 65_536
+        #expect(LensMapExporter.Lens(bundleURL: dir, video: video).skipReason == nil)
+        #expect(LensMapExporter.Lens(bundleURL: dir, video: large).skipReason == "The video size is unknown.")
+    }
+
+    @Test("Inspector ignores implausible camera facts, durations and drop counters")
+    func inspectorNumbers() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"seconds":1e300}"#.utf8).write(to: dir.appending(path: "info.json"))
+        let take = dir.appending(path: "take")
+        try FileManager.default.createDirectory(at: take, withIntermediateDirectories: true)
+        let raw = """
+        {"rotation_from":"x","cameras":{"back":{"rotation":9223372036854775807,"iso":1e300,"width":"1e300","height":1080,
+        "exposure":1e-300,"kelvin":1e300,"focal_length_35mm":"1e300"}}}
+        """
+        try Data(raw.utf8).write(to: take.appending(path: "info.json"))
+        let rotation = try #require(VideoDeveloper.resolveFallbackRotation(forVideoURL: take.appending(path: "back.mov")))
+        #expect(VideoDeveloper.normalizeRotation(rotation) == 0)
+        var bundle = try #require(await BundleLibrary.readBundle(at: dir))
+        var detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        #expect(CameraFacts.all(in: detail).isEmpty)
+        detail.cameraMetadata["back"] = ["width": "1920", "height": "1080", "iso": "199.6", "exposure": "0.008",
+                                         "kelvin": "5600", "focal_length_35mm": "23.9"]
+        let facts = try #require(CameraFacts.all(in: detail).first)
+        #expect(facts.rows.map(\.value) == ["1920 × 1080", "1/125 s", "200", "5600 K", "24 mm"])
+
+        var stat = StreamDropStats(
+            stream: "back", nominalFPS: 30, writtenFrames: 10, expectedSlots: 10,
+            droppedFrames: Int.max, boundaryIgnored: 0, thermalShed: -Int.max,
+            minDtMs: 33, medianDtMs: 33, maxDtMs: 33, firstTHost: 1, lastTHost: 2, reasons: [:]
+        )
+        let issue = HealthIssue(code: "dropped_frames", severity: .warn, title: "", detail: "", stream: "back", atSeconds: 1e300)
+        #expect(PlainHealth.title(issue, stats: [stat]) == "Back camera missed some frames")
+        stat.droppedFrames = 3
+        stat.thermalShed = 1
+        #expect(PlainHealth.title(issue, stats: [stat]) == "Back camera missed 2 frames")
+        bundle.durationSeconds = 1e300
+        detail.bundle = bundle
+        detail.streamStats = [stat]
+        var poses = sampleMesh().poses
+        poses[0].tHost = 0
+        poses[poses.count - 1].tHost = 1e300
+        #expect(InspectorView.recordingDuration(bundle: bundle, detail: detail, video: nil, poses: poses) == 1)
+        bundle.durationSeconds = 2.5
+        #expect(InspectorView.recordingDuration(bundle: bundle, detail: detail, video: nil, poses: poses) == 2.5)
+    }
+
     @Test("Face animation CSV follows the Live Link Face column order and matches shapes by name")
     func liveLinkFace() throws {
         let dir = try makeTempDir()
@@ -507,6 +741,12 @@ struct ExporterTests {
         #expect(row["Timecode"]?.hasSuffix(":00:30.000") == true, "half a second is frame 30 at 60 fps")
         #expect(row["BlendShapeCount"] == "52")
         #expect(row["EyeBlinkLeft"] == "0.2500000000" && row["JawOpen"] == "0.7500000000" && row["EyeBlinkRight"] == "0.0000000000")
+        let validRow = cells.joined(separator: ",") + "\n"
+        cells[1] = "1e300"
+        let badRow = cells.joined(separator: ",") + "\n"
+        try Data((ARScanEngine.faceCSVHeader + "\n" + validRow + badRow).utf8).write(to: url)
+        let filtered = try AppPackExporter.liveLinkFaceCSV(faceCSV: url, clockOffsetToUnix: 1_700_000_000, fps: 1e300)
+        #expect(filtered == Data(out.utf8))
     }
 
     @Test("Rotation-only cameras are right handed, stay at the origin and point the right way")
@@ -535,6 +775,9 @@ struct ExporterTests {
             #expect(eye.fx == 1610)
         }
         #expect(AppPackExporter.rotationOnlyPoses(bundleURL: dir, camera: "room").isEmpty)
+        let damaged = frames.replacingOccurrences(of: "back,9,", with: "back,1e300,")
+        try Data(damaged.utf8).write(to: dir.appending(path: "take/frames.csv"))
+        #expect(AppPackExporter.rotationOnlyPoses(bundleURL: dir, camera: "back").last?.frame == 9)
     }
 
     @Test("STMap EXR stores G then R as 32-bit floats, top row first")
