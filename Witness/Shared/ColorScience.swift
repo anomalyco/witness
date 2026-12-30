@@ -491,13 +491,17 @@ struct CubeLUT: Equatable, Sendable {
         return out
     }
 
-    static func parse(data: Data, fallbackTitle: String = "Custom LUT") throws -> CubeLUT {
+    static func decodeText(_ data: Data) throws -> String {
         guard let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .windowsCP1252)
             ?? String(data: data, encoding: .isoLatin1) else {
             throw ParseError.invalidEncoding
         }
-        return try parse(string: text, fallbackTitle: fallbackTitle)
+        return text
+    }
+
+    static func parse(data: Data, fallbackTitle: String = "Custom LUT") throws -> CubeLUT {
+        try parse(string: decodeText(data), fallbackTitle: fallbackTitle)
     }
 
     static func excerpt(_ text: Substring) -> String {

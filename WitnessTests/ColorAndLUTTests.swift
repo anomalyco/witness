@@ -142,6 +142,26 @@ struct ColorAndLUTTests {
         #expect(lib.list().isEmpty)
     }
 
+    @Test("A LUT with a Latin-1 header stays listed after reopening the library")
+    func lutLibraryHeaderEncoding() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "witness-lut-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let src = dir.appending(path: "Film.cube")
+        var bytes = Data("# caf".utf8)
+        bytes.append(0xE9)
+        bytes.append(contentsOf: "\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n".utf8)
+        try bytes.write(to: src)
+
+        let folder = dir.appending(path: "LUTs")
+        let library = LUTLibrary(directory: folder)
+        let item = try library.importLUT(from: src)
+        #expect(library.list().map(\.filename) == [item.filename])
+        let reopened = LUTLibrary(directory: folder)
+        #expect(reopened.list().map(\.filename) == [item.filename])
+    }
+
     @Test("VideoDeveloper develops BGRA frame via precompiled Metal shader and tags Rec.709")
     func videoDeveloperSmoke() async throws {
         guard VideoDeveloper.shared.isAvailable else { return }

@@ -300,9 +300,7 @@ final class LUTLibrary: @unchecked Sendable {
 
         func processLine(_ bytes: Data) throws -> Bool {
             lineNo += 1
-            guard var text = String(data: bytes, encoding: .utf8) else {
-                throw CubeLUT.ParseError.invalidEncoding
-            }
+            var text = try CubeLUT.decodeText(bytes)
             if !sawFirstLine {
                 sawFirstLine = true
                 if text.hasPrefix("\u{FEFF}") {
