@@ -1195,4 +1195,248 @@ struct RecoveryAndStorageTests {
         )
         #expect(r6.errors.isEmpty && !r6.hasArtifacts && !fm.fileExists(atPath: s6.path))
     }
+
+    private var projectCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+        return calendar
+    }
+
+    private let projectLocale = Locale(identifier: "en_GB")
+
+    private var projectMidnight: Date {
+        projectCalendar.date(from: DateComponents(year: 2026, month: 12, day: 30))!
+    }
+
+    private func projectBundle(
+        in root: URL, at date: Date, info: [String: Any] = [:], files: [String] = []
+    ) throws -> RecordingBundle {
+        let url = try SafeJSON.createBundleFolder(in: root, date: date)
+        var metadata = info
+        metadata["format"] = "witness"
+        metadata["version"] = 2
+        metadata["date"] = SafeJSON.isoString(date)
+        try SafeJSON.writeThrowing(metadata, to: url.appending(path: "info.json"))
+        for path in files {
+            let file = url.appending(path: path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 300).write(to: file)
+        }
+        return try #require(BundleLibrary.readBundleSync(at: url))
+    }
+
+    @Test("Projects round trip independently of corrupt files and unknown checklist rows")
+    func projectStoreRoundTrip() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ProjectStore(documentsRoot: dir)
+        let project = Project(
+            id: UUID().uuidString, name: "Kitchen", createdAt: projectMidnight,
+            updatedAt: projectMidnight.addingTimeInterval(30.5), skipped: [.lighting, .scan], notes: "Window left"
+        )
+        try store.save(project)
+        let url = dir.appending(path: "Projects/\(project.id).json")
+        var json = try #require(SafeJSON.readDictionary(from: url))
+        #expect(json["createdAt"] as? String == ScriptJSON.formatDate(project.createdAt))
+        #expect(json["updatedAt"] as? String == ScriptJSON.formatDate(project.updatedAt))
+        let corrupt = store.rootURL.appending(path: "\(UUID().uuidString).json")
+        try Data("{".utf8).write(to: corrupt)
+        let reopened = ProjectStore(projectsDirectory: store.rootURL)
+        #expect(reopened.list() == [project])
+        json["skipped"] = ["scan", "futureRow"]
+        json.removeValue(forKey: "notes")
+        try SafeJSON.writeThrowing(json, to: url)
+        let decoded = try #require(store.list().first)
+        #expect(decoded.skipped == [.scan] && decoded.notes.isEmpty)
+        try reopened.delete(id: project.id)
+        #expect(store.list().isEmpty)
+        #expect(try Data(contentsOf: corrupt) == Data("{".utf8))
+    }
+
+    @Test("Invalid project IDs and linked files cannot overwrite or remove a file outside Projects")
+    func projectStoreInvalidIDs() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ProjectStore(documentsRoot: dir)
+        var project = Project(id: UUID().uuidString, name: "Set", createdAt: projectMidnight, updatedAt: projectMidnight)
+        let outside = dir.appending(path: "outside.json")
+        let original = try ScriptJSON.encode(project)
+        try original.write(to: outside)
+        try FileManager.default.createDirectory(at: store.rootURL, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: store.rootURL.appending(path: "\(project.id).json"), withDestinationURL: outside
+        )
+        #expect(store.list().isEmpty)
+        #expect(throws: ProjectStore.Error.invalidID(project.id)) { try store.save(project) }
+        #expect(throws: ProjectStore.Error.notFound(project.id)) { try store.delete(id: project.id) }
+        for id in ["../outside", "/outside", "a/b", "a\\b", "", "\(project.id)\0/../outside"] {
+            project.id = id
+            #expect(throws: ProjectStore.Error.invalidID(id)) { try store.save(project) }
+            #expect(throws: ProjectStore.Error.invalidID(id)) { try store.delete(id: id) }
+        }
+        #expect(try Data(contentsOf: outside) == original)
+    }
+
+    @Test("Assigning and clearing a project preserves the script link and a valid bundle manifest")
+    func projectMembership() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let take = try projectBundle(in: dir, at: projectMidnight, info: ["script_id": "intro"])
+        let infoURL = take.url.appending(path: "info.json")
+        let generated = await ManifestEngine.generate(for: take.url)
+        try #require(generated.state == .valid)
+        let id = UUID().uuidString
+        let linked = try #require(await BundleLibrary.assignProject(take, projectID: id, projectName: "Kitchen"))
+        let info = try #require(SafeJSON.readDictionary(from: infoURL))
+        #expect(info["project_id"] as? String == id && info["project_name"] as? String == "Kitchen")
+        #expect(linked.projectID == id && linked.projectName == "Kitchen")
+        #expect(linked.scriptID == "intro")
+        let assigned = await ManifestEngine.verify(for: take.url)
+        #expect(assigned.state == .valid)
+        let cleared = try #require(await BundleLibrary.assignProject(linked, projectID: nil, projectName: nil))
+        let updated = try #require(SafeJSON.readDictionary(from: infoURL))
+        #expect(updated["project_id"] == nil && updated["project_name"] == nil)
+        #expect(cleared.projectID == nil && cleared.projectName == nil && cleared.scriptID == "intro")
+        let removed = await ManifestEngine.verify(for: take.url)
+        #expect(removed.state == .valid)
+    }
+
+    @Test("Legacy recordings split at local midnight and remain untouched until assigned")
+    func implicitProjects() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let before = try projectBundle(in: dir, at: projectMidnight.addingTimeInterval(-1))
+        let first = try projectBundle(in: dir, at: projectMidnight, info: ["take_seconds": 4.25])
+        let last = try projectBundle(in: dir, at: projectMidnight.addingTimeInterval(90), info: ["take_seconds": 2])
+        let infoURL = first.url.appending(path: "info.json")
+        let original = try Data(contentsOf: infoURL)
+        let summaries = ProjectCatalog.summaries(
+            projects: [], recordings: [first, before, last], gear: .empty, hasLensCalibration: false,
+            calendar: projectCalendar, locale: projectLocale
+        )
+        #expect(summaries.map(\.id) == ["day-2026-12-30", "day-2026-12-29"])
+        #expect(summaries.map(\.project.name) == ["30 Dec", "29 Dec"])
+        #expect(summaries.allSatisfy { $0.isImplicit })
+        let today = try #require(summaries.first)
+        #expect(today.recordings == [last, first] && today.lastActivity == last.date)
+        #expect(today.totalBytes == first.sizeBytes + last.sizeBytes && today.totalSeconds == 6.25)
+        #expect(today.extras == [.colorChart])
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: today.id, summaries: summaries, now: last.date) == nil)
+        let saved = ProjectCatalog.materialized(today, now: last.date)
+        #expect(UUID(uuidString: saved.id) != nil && saved.name == "30 Dec")
+        #expect(saved.createdAt == first.date && saved.updatedAt == last.date)
+        #expect(try Data(contentsOf: infoURL) == original)
+    }
+
+    @Test("Saved names win; missing projects recover their ID, name and earliest recording across days")
+    func savedAndRecoveredProjects() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let now = projectMidnight
+        let saved = Project(id: UUID().uuidString, name: "Renamed", createdAt: now, updatedAt: now)
+        let empty = Project(id: UUID().uuidString, name: "New", createdAt: now, updatedAt: now)
+        let linked = try projectBundle(in: dir, at: now.addingTimeInterval(10), info: [
+            "project_id": saved.id, "project_name": "Original",
+        ])
+        let id = UUID().uuidString
+        let first = try projectBundle(in: dir, at: now.addingTimeInterval(-60), info: ["project_id": id, "project_name": "Hall"])
+        let last = try projectBundle(in: dir, at: now.addingTimeInterval(20), info: ["project_id": id])
+        let unnamed = try projectBundle(in: dir, at: now.addingTimeInterval(-10), info: ["project_id": UUID().uuidString])
+        let summaries = ProjectCatalog.summaries(
+            projects: [empty, saved], recordings: [linked, first, unnamed, last], gear: .simulatorProfile,
+            hasLensCalibration: false, calendar: projectCalendar, locale: projectLocale
+        )
+        #expect(summaries.map(\.project.name) == ["Hall", "Renamed", "New", "29 Dec"])
+        #expect(!summaries.contains { $0.isImplicit })
+        #expect(summaries.first { $0.id == saved.id }?.recordings == [linked])
+        #expect(summaries.first { $0.id == empty.id }?.recordings.isEmpty == true)
+        let recovered = try #require(summaries.first { $0.id == id })
+        #expect(recovered.recordings == [last, first])
+        let materialized = ProjectCatalog.materialized(recovered, now: last.date)
+        #expect(materialized.id == id && materialized.name == "Hall" && materialized.createdAt == first.date)
+    }
+
+    #if DEBUG || targetEnvironment(simulator)
+    @Test("Scan probes give partial lighting; the base phone offers only supported checklist rows and extras")
+    func projectChecklist() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let options = LaunchOptions.current(args: ["Witness", "-gear", "base"])
+        let base = await GearDiscovery.discover(gearPath: options.gearPath)
+        #expect(base == Gear.simulatorBaseProfile && base.isSimulated)
+        #expect(!base.laser && !base.supports(.room) && !base.supports(.lidar) && !base.supports(.object))
+        #expect(base.supports(.face) && base.supportsMultiCam && !base.proRes && !base.supportsPhotogrammetry)
+        #expect(base.lenses.map(\.name) == ["ultra wide", "wide", "truedepth"])
+        #expect(base.lenses.allSatisfy { $0.apertures.isEmpty })
+        #expect((base.lenses.flatMap(\.formats) + base.live).allSatisfy { $0.colours == [.hlg, .normal] })
+        var project = Project(
+            id: UUID().uuidString, name: "Set", createdAt: projectMidnight, updatedAt: projectMidnight,
+            skipped: [.markers, .scan]
+        )
+        let probe = try projectBundle(
+            in: dir, at: projectMidnight, info: ["project_id": project.id, "has_room_plan": true], files: ["hdri/probe.exr"]
+        )
+        #expect(probe.hasHDRI && probe.hasScanLighting)
+        func summary(_ recordings: [RecordingBundle], gear: Gear, calibrated: Bool = false) throws -> ProjectSummary {
+            let summaries = ProjectCatalog.summaries(
+                projects: [project], recordings: recordings, gear: gear, hasLensCalibration: calibrated,
+                calendar: projectCalendar, locale: projectLocale
+            )
+            try #require(summaries.count == 1)
+            return try #require(summaries.first)
+        }
+        let full = try summary([probe], gear: .simulatorProfile)
+        #expect(full.checklist.map(\.kind) == ProjectChecklistKind.allCases)
+        #expect(full.checklist.map(\.state) == [.todo, .partial, .done, .todo, .skipped, .todo])
+        #expect(full.extras == [.objectScan, .faceScan, .colorChart])
+        let limited = try summary([probe], gear: base, calibrated: true)
+        #expect(limited.checklist.map(\.kind) == [.footage, .lighting, .cleanPlate, .markers, .lensCalibration])
+        #expect(limited.checklist.map(\.state) == [.todo, .partial, .todo, .skipped, .done])
+        #expect(limited.extras == [.faceScan, .colorChart])
+        project.skipped.insert(.lighting)
+        let skipped = try summary([probe], gear: base)
+        #expect(skipped.checklist.first { $0.kind == .lighting }?.state == .skipped)
+        let take = try projectBundle(
+            in: dir, at: projectMidnight.addingTimeInterval(10),
+            info: ["project_id": project.id, "has_survey": true, "has_clean_plate": true],
+            files: ["take/back.mov", "hdri/probe.exr", "hdri/env.exr"]
+        )
+        #expect(take.hasHDRI && !take.hasScanLighting)
+        let complete = try summary([probe, take], gear: .simulatorProfile, calibrated: true)
+        #expect(complete.checklist.allSatisfy { $0.state == .done })
+    }
+    #endif
+
+    @Test("Project names use the first available suffix for the local date")
+    func projectDefaultName() {
+        let date = projectMidnight.addingTimeInterval(30)
+        func name(_ names: [String]) -> String {
+            let projects = names.map { Project(id: UUID().uuidString, name: $0, createdAt: date, updatedAt: date) }
+            return ProjectCatalog.defaultName(for: date, existing: projects, calendar: projectCalendar, locale: projectLocale)
+        }
+        #expect(name([]) == "30 Dec")
+        #expect(name(["30 Dec", "30 Dec 3"]) == "30 Dec 2")
+        #expect(name(["30 Dec", "30 Dec 2", "30 Dec 4"]) == "30 Dec 3")
+    }
+
+    @Test("Resuming uses the newest take or an empty project's update, strictly under four hours")
+    func activeProjectWindow() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let date = projectMidnight
+        let later = date.addingTimeInterval(3600)
+        let project = Project(id: UUID().uuidString, name: "Kitchen", createdAt: date, updatedAt: later)
+        let empty = Project(id: UUID().uuidString, name: "Empty", createdAt: date, updatedAt: later)
+        let take = try projectBundle(in: dir, at: date, info: ["project_id": project.id])
+        let summaries = ProjectCatalog.summaries(
+            projects: [project, empty], recordings: [take], gear: .empty, hasLensCalibration: false,
+            calendar: projectCalendar, locale: projectLocale
+        )
+        let boundary = date.addingTimeInterval(4 * 3600)
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: project.id, summaries: summaries, now: boundary.addingTimeInterval(-1)) == project.id)
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: project.id, summaries: summaries, now: boundary) == nil)
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: empty.id, summaries: summaries, now: boundary) == empty.id)
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: "missing", summaries: summaries, now: boundary) == nil)
+        #expect(ProjectCatalog.activeProjectID(lastActiveID: empty.id, summaries: summaries, now: date) == nil)
+    }
 }

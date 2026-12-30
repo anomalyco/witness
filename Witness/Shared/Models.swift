@@ -1168,6 +1168,11 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var scriptID: String? = nil
     var scriptTitle: String? = nil
     var scriptTakeNumber: Int? = nil
+    /// Optional project membership and fallback name from the recording's `info.json`.
+    var projectID: String? = nil
+    var projectName: String? = nil
+    /// The scan supplied a lighting probe, but there is no stitched environment EXR.
+    var hasScanLighting: Bool = false
 }
 
 struct RecordingDetail: Equatable, Sendable {

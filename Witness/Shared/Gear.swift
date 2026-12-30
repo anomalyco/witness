@@ -553,6 +553,43 @@ struct Gear: Codable, Equatable, Sendable {
         )
     }()
 
+    #if DEBUG || targetEnvironment(simulator)
+    /// Fixed-aperture dual rear cameras and a TrueDepth front camera, without LiDAR.
+    static let simulatorBaseProfile: Gear = {
+        let colours: [Setup.Colour] = [.hlg, .normal]
+        let stabs = [0, 1, 2, 3]
+        func formats(maxHD: Double, depth: Bool = false) -> [Format] {
+            [
+                Format(width: 3840, height: 2160, least: 24, most: 30, colours: colours, beside: true, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 3840, height: 2160, least: 24, most: 60, colours: colours, beside: false, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1920, height: 1080, least: 24, most: 60, colours: colours, beside: true, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1920, height: 1080, least: 24, most: maxHD, colours: colours, beside: false, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1280, height: 720, least: 24, most: 60, colours: colours, beside: true, depth: depth, binned: true, stabilisations: [0, 1]),
+            ]
+        }
+        let lenses = [
+            Lens(front: false, name: "ultra wide", formats: formats(maxHD: 120), straightens: true, apertures: [], iso: [25, 3200], angle: 106.2, focalLength35mm: 13, defaultAperture: 2.4),
+            Lens(front: false, name: "wide", formats: formats(maxHD: 240), straightens: false, apertures: [], iso: [25, 3200], angle: 73.7, focalLength35mm: 26, minFocusDistanceMM: 120, defaultAperture: 1.5),
+            Lens(front: true, name: "truedepth", formats: formats(maxHD: 120, depth: true), straightens: false, apertures: [], iso: [25, 3200], angle: 73.2, focalLength35mm: 23, minFocusDistanceMM: 150, defaultAperture: 1.9),
+        ]
+        let live = [
+            Format(width: 3840, height: 2160, least: 30, most: 30, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+            Format(width: 1920, height: 1440, least: 60, most: 60, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+            Format(width: 1920, height: 1080, least: 30, most: 60, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+        ]
+        let together = [
+            ["front truedepth", "back ultra wide"],
+            ["front truedepth", "back wide"],
+            ["back ultra wide", "back wide"],
+        ]
+        return Gear(
+            lenses: lenses, live: live, together: together, proRes: false,
+            deviceModel: "iPhone 14 (Sim)", osVersion: "27.2",
+            supportsMultiCam: true, supportsFaceTracking: true, isSimulated: true
+        )
+    }()
+    #endif
+
     init(
         lenses: [Lens], live: [Format], together: [[String]], proRes: Bool,
         deviceModel: String = "iPhone", osVersion: String = "",

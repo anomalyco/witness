@@ -79,6 +79,9 @@ enum GearDiscovery {
     @MainActor
     static func discover(gearPath: String? = nil, probeSession: Bool = true) async -> Gear {
         let requestedPath = gearPath ?? LaunchOptions.current().gearPath
+        #if DEBUG || targetEnvironment(simulator)
+        if requestedPath == "base" { return .simulatorBaseProfile }
+        #endif
         if let requestedPath, !requestedPath.isEmpty {
             if let loaded = await loadAsync(from: requestedPath) {
                 AppLogger.info("gear", "loaded fixture from \(requestedPath) (\(loaded.lenses.count) lenses, \(loaded.live.count) live)")

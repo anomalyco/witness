@@ -244,7 +244,7 @@ enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
 
 extension Gear {
     func supports(_ scan: ScanSubmode) -> Bool {
-        if isSimulated { return true }
+        if isSimulated && self == Self.simulatorProfile { return true }
         switch scan {
         case .room: return supportsRoomPlan
         case .lidar: return supportsSceneReconstruction

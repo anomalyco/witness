@@ -207,10 +207,12 @@ enum BundleLibrary {
         let hasDepth = existsNonEmpty("take/face_depth.bin", minBytes: 4) || existsNonEmpty("take/room_depth.bin", minBytes: 4) || existsNonEmpty("scan/room_depth.bin", minBytes: 4)
         // Only count exportable HDRI files here (preview-only `env_preview.png` and unstitched
         // `hdri/brackets/` are still protected from deletion inside `isEmptyBundle(_:)`).
+        let hasEnvironmentEXR = existsNonEmpty("hdri/env.exr")
+        let hasProbeEXR = existsNonEmpty("hdri/probe.exr")
         let hasHDRI = (info["has_hdri"] as? Bool ?? false)
-            || existsNonEmpty("hdri/env.exr")
+            || hasEnvironmentEXR
             || existsNonEmpty("hdri/env.hdr")
-            || existsNonEmpty("hdri/probe.exr")
+            || hasProbeEXR
             || existsNonEmpty("hdri/probe.hdr")
         let hasRoomTone = (info["has_room_tone"] as? Bool ?? false) || existsNonEmpty("audio/room_tone.wav", minBytes: 45)
         let hasIR = (info["has_ir"] as? Bool ?? false) || hasMatchingFile(in: url.appending(path: "audio"), prefix: "ir_", ext: "wav")
@@ -330,7 +332,10 @@ enum BundleLibrary {
             hasBothCameras: hasFaceMov && (hasRoomMov || hasBackMov),
             scriptID: scriptText(info["script_id"]),
             scriptTitle: scriptText(info["script_title"]).map(displayText),
-            scriptTakeNumber: scriptTakeNumber(info["script_take_number"])
+            scriptTakeNumber: scriptTakeNumber(info["script_take_number"]),
+            projectID: scriptText(info["project_id"]),
+            projectName: scriptText(info["project_name"]).map(displayText),
+            hasScanLighting: hasProbeEXR && !hasEnvironmentEXR
         )
     }
 
@@ -862,6 +867,30 @@ enum BundleLibrary {
             } catch {
                 return false
             }
+        }
+    }
+
+    static func assignProject(_ bundle: RecordingBundle, projectID: String?, projectName: String?) async -> RecordingBundle? {
+        await ManifestEngine.withSerializedAccess(for: bundle.url) {
+            guard BundleFile.isDirectory(bundle.url) else { return nil }
+            let infoURL = bundle.url.appending(path: "info.json")
+            var info: [String: Any]
+            switch SafeJSON.readDictionaryResult(from: infoURL) {
+            case .value(let dict): info = dict
+            case .missing: info = ["format": "witness", "version": 2]
+            case .readError, .parseError: return nil
+            }
+
+            if let id = scriptText(projectID) {
+                info["project_id"] = id
+                info["project_name"] = scriptText(projectName)
+            } else {
+                info.removeValue(forKey: "project_id")
+                info.removeValue(forKey: "project_name")
+            }
+            guard SafeJSON.write(info, to: infoURL) else { return nil }
+            refreshManifestEntries(in: bundle.url, relPaths: ["info.json"])
+            return readBundleSync(at: bundle.url, isExternal: bundle.isExternal)
         }
     }
 
