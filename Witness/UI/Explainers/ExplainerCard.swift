@@ -119,12 +119,12 @@ extension Explainer {
         case .bothCameras: .bothCameras
 
         // Exposure and lens
-        case .iso: .placeholder(self)
-        case .whiteBalance: .placeholder(self)
-        case .focus: .placeholder(self)
-        case .aperture: .placeholder(self)
-        case .frameRate: .placeholder(self)
-        case .stabilization: .placeholder(self)
+        case .iso: .iso
+        case .whiteBalance: .whiteBalance
+        case .focus: .focus
+        case .aperture: .aperture
+        case .frameRate: .frameRate
+        case .stabilization: .stabilization
 
         // Capture for VFX
         case .tracking: .tracking
