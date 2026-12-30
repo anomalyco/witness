@@ -67,6 +67,8 @@ camera,written_frame,seq,t_host,t_raw_pts,pts_value,pts_timescale,duration_s,t_c
 | `sensors/attitude_heading.csv` | `t_host,true_heading_deg,magnetic_heading_deg,accuracy_deg,lat,lon,alt_m,horiz_acc_m` |
 | `sensors/altitude_abs.csv` | `t_host,altitude_m,accuracy_m,precision_m` |
 
+`free_bytes` matches the value the app displays and may be an estimate between exact readings taken at least every 10 seconds.
+
 ## Video and depth
 
 Movies are named for their streams: `take/face.mov`, `take/room.mov` and `take/back.mov`. Match each movie's samples in order to the rows for its camera in `take/frames.csv`. Movies use a single format description, two-second fragments and a timescale of 1,000,000 for movie and video media. HEVC frame reordering is disabled. Pixels retain sensor orientation; use the track's preferred transform or `rotation_in_file` for display. A live-tracked rear take can include `take/path.csv` and `take/room.obj`.

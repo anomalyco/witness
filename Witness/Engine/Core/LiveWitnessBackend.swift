@@ -212,7 +212,9 @@ final class LiveWitnessBackend: WitnessBackend {
     private var gearDiscoveryTask: Task<Gear, Never>?
     private var isRequestingCorePermissions = false
     private var lastSyncedOrientation: UIInterfaceOrientation = .unknown
-    private var isStopping = false
+    private var isStopping = false {
+        didSet { if oldValue && !isStopping { updateStorageTelemetry(force: true) } }
+    }
     private var stopTask: Task<Void, Never>?
     private var prepareCaptureTask: Task<Void, Never>?
     private var prepareCaptureTaskID: UInt64 = 0
@@ -299,7 +301,9 @@ final class LiveWitnessBackend: WitnessBackend {
     private var completedTakeCount: Int = UserDefaults.standard.integer(forKey: "witness.completedTakes.v2")
     private var lastThermalLevel: Int = 0
     private var lastCoachSignal: CoachEngine.Signal?
-    private var activeAudioTargetBundleURL: URL?
+    private var activeAudioTargetBundleURL: URL? {
+        didSet { if oldValue != nil && activeAudioTargetBundleURL == nil { updateStorageTelemetry(force: true) } }
+    }
     private var activeAudioTargetIsNew = false
     private var isStartingAudioTool = false
     private var isStoppingAudioTool = false
@@ -310,14 +314,20 @@ final class LiveWitnessBackend: WitnessBackend {
     private var didHandleRoomToneDone = false
     private var didHandleIRDone = false
     private var isStoppingRoomToneExplicitly = false
-    private var activeHDRIBundleURL: URL?
+    private var activeHDRIBundleURL: URL? {
+        didSet { if oldValue != nil && activeHDRIBundleURL == nil { updateStorageTelemetry(force: true) } }
+    }
     private var activeHDRIBundleIsNew = false
-    private var activeObjectBundleURL: URL?
+    private var activeObjectBundleURL: URL? {
+        didSet { if oldValue != nil && activeObjectBundleURL == nil { updateStorageTelemetry(force: true) } }
+    }
     private var activeObjectBundleIsNew = false
     private var activeObjectStagingDir: URL?
     private var isStartingObjectCapture = false
     private var objectCaptureStartGeneration: UInt64 = 0
-    private var activeRoomPlanBundleURL: URL?
+    private var activeRoomPlanBundleURL: URL? {
+        didSet { if oldValue != nil && activeRoomPlanBundleURL == nil { updateStorageTelemetry(force: true) } }
+    }
     private var activeRoomPlanBundleIsNew = false
     private var isStartingRoomPlan = false
     private var roomPlanStartGeneration: UInt64 = 0
@@ -341,7 +351,8 @@ final class LiveWitnessBackend: WitnessBackend {
     private var backgroundTaskNextToken: UInt64 = 0
     private var activeBackgroundTokens: Set<UInt64> = []
     private var isSamplingStorageTelemetry = false
-    private var cachedStorageCapacity: (path: String, free: Int64, total: Int64)?
+    private var storageInvalidatedAt = 0.0
+    private var cachedStorageCapacity: (path: String, sample: StorageManager.CapacitySample)?
     private var isMeasuringBundleSize = false
     private var isAutoStoppingAuxCapture = false
 
@@ -832,6 +843,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func enterForeground() {
         Task { @MainActor [weak self] in await self?.refreshScripts() }
         AppForegroundGate.setBackgrounded(false)
+        let wasBackgrounded = isBackgrounded
         isBackgrounded = false
         AppLogger.info("app", "enterForeground owner=\(store.sessionOwner.label) mode=\(store.mode.rawValue)")
         lifecycleGeneration &+= 1
@@ -840,7 +852,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let prevMic = store.permissions.microphone
         refreshPermissions()
         let permsChanged = prevCam != store.permissions.camera || prevMic != store.permissions.microphone
-        refreshStorageTargets()
+        if wasBackgrounded || storageRefreshTask == nil { refreshStorageAfterChange() }
         #if !targetEnvironment(simulator)
         if store.interfaceOrientation != .unknown {
             sensors.setInterfaceOrientation(store.interfaceOrientation)
@@ -2124,7 +2136,7 @@ final class LiveWitnessBackend: WitnessBackend {
             if !parsed.isEmpty { store.doItAll.steps = parsed }
         }
         if previous?.files.storageTargetID != setup.files.storageTargetID {
-            updateSlowTelemetry()
+            updateSlowTelemetry(forceStorage: true)
         }
     }
 
@@ -3798,6 +3810,10 @@ final class LiveWitnessBackend: WitnessBackend {
         if cap.total > 0 && cap.free < needed {
             store.showToast("Not enough free storage to record")
             return false
+        }
+        // An attachment or pending append can preflight a take while telemetry still samples the root.
+        if cap.total > 0, capacityURL == (activeBundle?.url ?? cachedActiveStorageInfo().url) {
+            cachedStorageCapacity = (Self.normalizedPath(capacityURL), cap)
         }
         return true
     }
@@ -7618,6 +7634,7 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         cleanupStateForRemovedBundle(id: bundle.id, url: bundle.url)
+        refreshStorageAfterChange()
         await refreshLibrary()
     }
 
@@ -7632,6 +7649,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let removed = await BundleLibrary.deleteEmpty(in: eligible)
         if removed > 0 {
+            refreshStorageAfterChange()
             await refreshLibrary()
         }
         return removed
@@ -8057,6 +8075,16 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    /// Invalidate any work started before the event. The target scan also supplies
+    /// the exact idle internal reading; an open bundle or SSD needs its own URL.
+    private func refreshStorageAfterChange() {
+        storageInvalidatedAt = ClockSync.hostTimeNow()
+        refreshStorageTargets()
+        if activeBundle != nil || cachedActiveStorageInfo().isExternal {
+            updateStorageTelemetry(force: true)
+        }
+    }
+
     func refreshStorageTargets() {
         if storageRefreshTask != nil {
             storageRefreshPending = true
@@ -8073,11 +8101,20 @@ final class LiveWitnessBackend: WitnessBackend {
                     }
                 }
             }
-            let targets = await Task.detached(priority: .userInitiated) {
-                sm.refreshTargets()
+            let result = await Task.detached(priority: .userInitiated) {
+                sm.refreshTargetsAndCapacity()
             }.value
             guard let self else { return }
-            self.store.storageTargets = targets
+            let previousURL = self.cachedActiveStorageInfo().url
+            self.store.storageTargets = result.targets
+            if self.activeBundle == nil {
+                let target = self.cachedActiveStorageInfo()
+                if !target.isExternal {
+                    self.publishStorageCapacity(result.internalCapacity, path: Self.normalizedPath(target.url))
+                } else if target.url != previousURL {
+                    self.updateStorageTelemetry(force: true)
+                }
+            }
         }
     }
 
@@ -8358,7 +8395,7 @@ final class LiveWitnessBackend: WitnessBackend {
             Task { @MainActor [weak self] in self?.updateFastTelemetry() }
         }
         slowTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.updateSlowTelemetry() }
+            Task { @MainActor [weak self] in self?.updateSlowTelemetry(timer: true) }
         }
     }
 
@@ -8405,21 +8442,8 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func updateSlowTelemetry() {
-        let now = ClockSync.hostTimeNow()
-        _ = clockSync.recordAnchorIfDue(force: false)
-
-        let thermal = ProcessInfo.processInfo.thermalState.rawValue
-        store.telemetry.thermalLevel = thermal
-        if thermal != lastThermalLevel {
-            activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(now), "thermal", "level_\(thermal)", "\(thermal)"])
-            lastThermalLevel = thermal
-        }
-
-        let bat = UIDevice.current.batteryLevel
-        store.telemetry.batteryLevel = bat >= 0 ? bat : 1.0
-        store.telemetry.batteryCharging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
-
+    @discardableResult
+    private func updateStorageTelemetry(force: Bool = false, coalesce: Bool = false) -> StorageManager.CapacitySample {
         // Read the cached storage target on @MainActor (never resolve SSD bookmarks synchronously at 1 Hz).
         let cachedTarget = cachedActiveStorageInfo()
         let sampleURL: URL
@@ -8446,45 +8470,94 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         let samplePath = Self.normalizedPath(sampleURL)
-        let cap: (free: Int64, total: Int64)
-        if let cached = cachedStorageCapacity, cached.path == samplePath {
-            cap = (cached.free, cached.total)
-        } else {
-            cap = (cachedTarget.freeBytes, cachedTarget.totalBytes)
+        let cached = cachedStorageCapacity.flatMap { entry -> StorageManager.CapacitySample? in
+            // A newly created take can use the exact preflight of its containing folder.
+            if entry.path == samplePath || (activeBundle != nil && Self.isPath(samplePath, insideFolder: entry.path)) {
+                return entry.sample
+            }
+            return nil
         }
+        let cap = cached ?? StorageManager.CapacitySample(
+            free: cachedTarget.freeBytes, total: cachedTarget.totalBytes, source: .fallback
+        )
         store.telemetry.freeBytes = cap.free
         store.telemetry.totalBytes = cap.total
 
-        if !isSamplingStorageTelemetry {
-            isSamplingStorageTelemetry = true
-            Task.detached(priority: .utility) { [weak self] in
-                let fresh = StorageManager.capacity(of: sampleURL)
-                let externalMissing = activeExternalURL.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isSamplingStorageTelemetry = false
-                    if externalMissing, let extURL = activeExternalURL,
-                       let cur = self.activeBundle, cur.isExternal, Self.sameBundleURL(cur.url, extURL),
-                       !self.isStopping {
-                        Task { @MainActor [weak self] in
-                            await self?.stopActiveCaptureAndFinalize(reason: "External drive disconnected", forceCloseBundle: true)
-                        }
-                        return
+        // One read at a time. A burst of invalidations requests a single follow-up.
+        let requestedAt = ClockSync.hostTimeNow()
+        if force { storageInvalidatedAt = requestedAt }
+        guard !isSamplingStorageTelemetry else { return cap }
+        let external = store.telemetry.storageIsExternal
+        let policy = storageCapacityPolicy
+        let rateChanged = cap.estimatedStandard.map { !policy.allowsEstimate(free: cap.free, standard: $0) } ?? false
+        let needsExact = force || external || rateChanged || cap.sampledAt < storageInvalidatedAt
+        if coalesce && !needsExact {
+            if let cached, requestedAt - cached.sampledAt < 0.75 { return cap }
+            // Launch already has an internal volume read in flight. Timer ticks never wait for it.
+            if cached == nil, activeBundle == nil, storageRefreshTask != nil { return cap }
+        }
+
+        let previous = needsExact ? nil : cached
+        isSamplingStorageTelemetry = true
+        Task.detached(priority: .utility) { [weak self] in
+            let fresh = StorageManager.telemetryCapacity(of: sampleURL, previous: previous, policy: policy)
+            let externalMissing = activeExternalURL.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSamplingStorageTelemetry = false
+                if externalMissing, let extURL = activeExternalURL,
+                   let cur = self.activeBundle, cur.isExternal, Self.sameBundleURL(cur.url, extURL),
+                   !self.isStopping {
+                    Task { @MainActor [weak self] in
+                        await self?.stopActiveCaptureAndFinalize(reason: "External drive disconnected", forceCloseBundle: true)
                     }
-                    let currentURL = self.activeBundle?.url ?? self.cachedActiveStorageInfo().url
-                    guard Self.normalizedPath(currentURL) == samplePath else { return }
-                    self.cachedStorageCapacity = (path: samplePath, free: fresh.free, total: fresh.total)
-                    self.store.telemetry.freeBytes = fresh.free
-                    self.store.telemetry.totalBytes = fresh.total
-                    self.updateRemainingSeconds(freeBytes: fresh.free, estMBps: self.store.telemetry.estimatedMBps)
-                    self.evaluateThermalAndStorageAutoStop(
-                        thermal: ProcessInfo.processInfo.thermalState.rawValue,
-                        freeBytes: fresh.free,
-                        totalBytes: fresh.total
-                    )
+                    return
                 }
+                let currentURL = self.activeBundle?.url ?? self.cachedActiveStorageInfo().url
+                if requestedAt < self.storageInvalidatedAt || Self.normalizedPath(currentURL) != samplePath {
+                    self.updateStorageTelemetry(force: true)
+                    return
+                }
+                self.publishStorageCapacity(fresh, path: samplePath)
             }
         }
+        return cap
+    }
+
+    private func publishStorageCapacity(_ sample: StorageManager.CapacitySample, path: String) {
+        guard sample.sampledAt >= storageInvalidatedAt else { return }
+        if let cached = cachedStorageCapacity, cached.path == path, cached.sample.sampledAt > sample.sampledAt { return }
+        // The throughput task can raise the stop threshold while the volume read is in flight.
+        if let standard = sample.estimatedStandard, !storageCapacityPolicy.allowsEstimate(free: sample.free, standard: standard) {
+            updateStorageTelemetry(force: true)
+            return
+        }
+        cachedStorageCapacity = (path, sample)
+        store.telemetry.freeBytes = sample.free
+        store.telemetry.totalBytes = sample.total
+        updateRemainingSeconds(freeBytes: sample.free)
+        evaluateThermalAndStorageAutoStop(thermal: ProcessInfo.processInfo.thermalState.rawValue, capacity: sample)
+    }
+
+    private func updateSlowTelemetry(timer: Bool = false, forceStorage: Bool = false) {
+        let now = ClockSync.hostTimeNow()
+        _ = clockSync.recordAnchorIfDue(force: false)
+
+        let thermal = ProcessInfo.processInfo.thermalState.rawValue
+        store.telemetry.thermalLevel = thermal
+        if thermal != lastThermalLevel {
+            activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(now), "thermal", "level_\(thermal)", "\(thermal)"])
+            lastThermalLevel = thermal
+        }
+
+        let bat = UIDevice.current.batteryLevel
+        store.telemetry.batteryLevel = bat >= 0 ? bat : 1.0
+        store.telemetry.batteryCharging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
+
+        let eff = effectiveSetup()
+        let estMBps = store.gear.estimatedMBps(eff, front: effectiveIsFront(for: eff))
+        store.telemetry.estimatedMBps = estMBps
+        let cap = updateStorageTelemetry(force: forceStorage, coalesce: !timer)
 
         #if !targetEnvironment(simulator)
         if #available(iOS 27.0, *), AVProVideoStorage.isSupported, let pvs = AVProVideoStorage.shared {
@@ -8508,10 +8581,6 @@ final class LiveWitnessBackend: WitnessBackend {
             resetStaleTelemetryForOwner(store.sessionOwner)
         }
         #endif
-
-        let eff = effectiveSetup()
-        let estMBps = store.gear.estimatedMBps(eff, front: effectiveIsFront(for: eff))
-        store.telemetry.estimatedMBps = estMBps
 
         // Measure actual write throughput while recording (serialized off main thread, EMA-smoothed).
         if let b = activeBundle, store.phase.isActivelyRecording {
@@ -8549,8 +8618,8 @@ final class LiveWitnessBackend: WitnessBackend {
             store.telemetry.writeSpeedMBps = 0
         }
 
-        updateRemainingSeconds(freeBytes: cap.free, estMBps: estMBps)
-        evaluateThermalAndStorageAutoStop(thermal: thermal, freeBytes: cap.free, totalBytes: cap.total)
+        updateRemainingSeconds(freeBytes: cap.free)
+        evaluateThermalAndStorageAutoStop(thermal: thermal, capacity: cap)
     }
 
     private func cachedActiveStorageInfo() -> (url: URL, isExternal: Bool, name: String, freeBytes: Int64, totalBytes: Int64) {
@@ -8650,12 +8719,21 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func updateRemainingSeconds(freeBytes: Int64, estMBps: Double) {
-        let activeRateMBps = store.phase.isActivelyRecording && store.telemetry.writeSpeedMBps > 1.0
+    private var storageBytesPerSecond: Double {
+        let rate = store.phase.isActivelyRecording && store.telemetry.writeSpeedMBps > 1.0
             ? store.telemetry.writeSpeedMBps
-            : max(0.5, estMBps)
+            : max(0.5, store.telemetry.estimatedMBps)
+        return rate * 1_000_000.0
+    }
+
+    private var storageCapacityPolicy: StorageManager.CapacityPolicy {
+        let rate = storageBytesPerSecond
+        return .init(bytesPerSecond: rate, stopBytes: Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate)
+    }
+
+    private func updateRemainingSeconds(freeBytes: Int64) {
         let usableBytes = max(Int64(0), freeBytes - Self.storageFloorBytes)
-        store.telemetry.remainingSeconds = Double(usableBytes) / (activeRateMBps * 1_000_000.0)
+        store.telemetry.remainingSeconds = Double(usableBytes) / storageBytesPerSecond
     }
 
     private func isCurrentlySeriousHeat(thermal: Int) -> Bool {
@@ -8674,7 +8752,10 @@ final class LiveWitnessBackend: WitnessBackend {
         #endif
     }
 
-    private func evaluateThermalAndStorageAutoStop(thermal: Int, freeBytes: Int64, totalBytes: Int64) {
+    private func evaluateThermalAndStorageAutoStop(thermal: Int, capacity: StorageManager.CapacitySample) {
+        // The target list can be stale while the first reading for a new path is in flight.
+        let hasExactCapacity = capacity.canTriggerStorageStop
+        let lowDisk = hasExactCapacity && capacity.free < Self.storageFloorBytes
         let pLevel = store.telemetry.pressureLevel.lowercased()
         let isCriticalHeat = thermal >= ProcessInfo.ThermalState.critical.rawValue
             || pLevel == "critical" || pLevel == "shutdown"
@@ -8684,7 +8765,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 Task { @MainActor [weak self] in
                     await self?.stopActiveCaptureAndFinalize(reason: "iPhone overheated", forceCloseBundle: true)
                 }
-            } else if totalBytes > 0 && (freeBytes < Self.storageFloorBytes || store.telemetry.remainingSeconds <= Self.storageFloorSeconds) {
+            } else if lowDisk || (hasExactCapacity && store.telemetry.remainingSeconds <= Self.storageFloorSeconds) {
                 Task { @MainActor [weak self] in
                     await self?.stopActiveCaptureAndFinalize(reason: "Storage nearly full", forceCloseBundle: true)
                 }
@@ -8707,22 +8788,21 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         // Also protect audio tools, Object Capture, and RoomPlan (which leave `store.phase == .idle`).
-        let lowDiskForAux = totalBytes > 0 && freeBytes < Self.storageFloorBytes
-        if (isCriticalHeat || lowDiskForAux), !isAutoStoppingAuxCapture,
+        if (isCriticalHeat || lowDisk), !isAutoStoppingAuxCapture,
            (isAudioToolActive || isObjectOrRoomPlanActive) {
             isAutoStoppingAuxCapture = true
             let reason = isCriticalHeat ? "iPhone overheated" : "Storage nearly full"
             store.showToast("Stopped: \(reason)")
             if isObjectCaptureActive {
                 if (store.objectCapture.stage == .capturing || store.objectCapture.stage == .passDone),
-                   store.objectCapture.shotsTaken > 0, !lowDiskForAux {
+                   store.objectCapture.shotsTaken > 0, !lowDisk {
                     objectCaptureFinish(reconstructOnDevice: false)
                 } else {
                     objectCaptureCancel()
                 }
             }
             if isRoomPlanActive {
-                if store.roomPlan.stage == .scanning && !lowDiskForAux {
+                if store.roomPlan.stage == .scanning && !lowDisk {
                     roomPlanFinish()
                 } else {
                     roomPlanCancel()
@@ -8840,6 +8920,8 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.cachedStorageCapacity = nil
                 if let b = self.activeBundle, b.isExternal, !FileManager.default.fileExists(atPath: b.url.path) {
                     await self.stopActiveCaptureAndFinalize(reason: "External drive disconnected", forceCloseBundle: true)
+                } else {
+                    self.updateStorageTelemetry(force: true)
                 }
                 self.pruneMissingBundleState()
                 if self.started && !self.scannedRecoveryRootPaths.isEmpty {

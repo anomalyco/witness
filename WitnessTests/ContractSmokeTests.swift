@@ -6,6 +6,116 @@ import simd
 
 @Suite("Shared Contract Smoke")
 struct ContractSmokeTests {
+    @Test("Capacity follows writes and deletions without moving the exact reference")
+    func capacityChanges() throws {
+        let policy = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000)
+        let initial = StorageManager.CapacitySample(
+            free: 10_010_000_000, total: 64_000_000_000, source: .exact, sampledAt: 100,
+            reference: ("disk", 10_000_000_000, 10_010_000_000, 100)
+        )
+        let written = try #require(initial.estimateIfSafe(
+            standard: 9_980_000_000, total: initial.total, volume: "disk", now: 101, policy: policy
+        ))
+        #expect(written.free == 9_990_000_000)
+        #expect(!written.canTriggerStorageStop)
+        #expect(written.estimateIfSafe(
+            standard: 9_980_000_000, total: initial.total, volume: "disk", now: 100.5, policy: policy
+        ) == nil)
+        let deleted = try #require(written.estimateIfSafe(
+            standard: 10_100_000_000, total: initial.total, volume: "disk", now: 109, policy: policy
+        ))
+        #expect(deleted.free == 10_110_000_000)
+        #expect(deleted.estimateIfSafe(
+            standard: 10_100_000_000, total: initial.total, volume: "disk", now: 110, policy: policy
+        ) == nil)
+        #expect(StorageManager.CapacitySample.estimatedFree(important: 15, standard: 20, current: 1) == 0)
+        #expect(StorageManager.CapacitySample.estimatedFree(important: .max, standard: 1, current: 2) == .max)
+    }
+
+    @Test("A 20 GB purgeable allowance permits idle and recording estimates with a cumulative gain cap")
+    func largePurgeableAllowance() throws {
+        let idle = StorageManager.CapacityPolicy(bytesPerSecond: 0, stopBytes: 500_000_000)
+        let recording = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000)
+        let exact = StorageManager.CapacitySample(
+            free: 70_000_000_000, total: 128_000_000_000, source: .exact, sampledAt: 100,
+            reference: ("disk", 50_000_000_000, 70_000_000_000, 100)
+        )
+        let unchanged = try #require(exact.estimateIfSafe(
+            standard: 50_000_000_000, total: exact.total, volume: "disk", now: 101, policy: idle
+        ))
+        #expect(unchanged.free == exact.free)
+        let written = try #require(unchanged.estimateIfSafe(
+            standard: 49_980_000_000, total: exact.total, volume: "disk", now: 102, policy: recording
+        ))
+        #expect(written.free == 69_980_000_000)
+
+        // Each rise is below the jump threshold, but together they exceed the cap.
+        let firstRise = try #require(written.estimateIfSafe(
+            standard: 50_200_000_000, total: exact.total, volume: "disk", now: 103, policy: recording
+        ))
+        #expect(firstRise.free == 70_200_000_000)
+        let capped = try #require(firstRise.estimateIfSafe(
+            standard: 50_400_000_000, total: exact.total, volume: "disk", now: 104, policy: recording
+        ))
+        #expect(capped.free == 70_250_000_000)
+    }
+
+    @Test("Volume replacement, a missing identifier and abrupt changes require exact capacity")
+    func capacityInvalidation() {
+        let sample = StorageManager.CapacitySample(
+            free: 10_000_000_000, total: 64_000_000_000, source: .exact, sampledAt: 100,
+            reference: ("disk", 10_000_000_000, 10_000_000_000, 100)
+        )
+        func canEstimate(_ standard: Int64, volume: String? = "disk", total: Int64 = 64_000_000_000) -> Bool {
+            sample.estimateIfSafe(
+                standard: standard, total: total, volume: volume, now: 101,
+                policy: .init(bytesPerSecond: 20_000_000, stopBytes: 900_000_000)
+            ) != nil
+        }
+        #expect(canEstimate(9_750_000_000))
+        #expect(!canEstimate(9_749_999_999))
+        #expect(!canEstimate(10_250_000_001))
+        #expect(!canEstimate(sample.free, volume: "replacement"))
+        #expect(!canEstimate(sample.free, volume: nil))
+        #expect(!canEstimate(sample.free, total: 128_000_000_000))
+    }
+
+    @Test("A stale target value cannot trigger a storage stop while the sampler reads the new path")
+    func capacityStopEligibility() {
+        let low = StorageManager.CapacitySample(free: 400_000_000, total: 64_000_000_000, source: .exact)
+        let stale = StorageManager.CapacitySample(free: low.free, total: low.total, source: .fallback)
+        #expect(low.canTriggerStorageStop)
+        #expect(!stale.canTriggerStorageStop)
+        #expect(!StorageManager.CapacitySample(free: 0, total: 0, source: .exact).canTriggerStorageStop)
+    }
+
+    @Test("Exact readings protect both the library warning and high-rate recording stop")
+    func capacityGuardBands() {
+        let normal = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000)
+        #expect(!normal.allowsEstimate(free: 5_260_000_000, standard: 5_250_000_000))
+        #expect(normal.allowsEstimate(free: 5_260_000_001, standard: 5_250_000_001))
+        #expect(normal.allowsEstimate(free: 28_000_000_000, standard: 8_000_000_000))
+        let approachingWarning = StorageManager.CapacitySample(
+            free: 25_350_000_000, total: 64_000_000_000, source: .exact, sampledAt: 100,
+            reference: ("disk", 5_350_000_000, 25_350_000_000, 100)
+        )
+        #expect(approachingWarning.estimateIfSafe(
+            standard: 5_250_000_000, total: approachingWarning.total, volume: "disk", now: 101, policy: normal
+        ) == nil)
+        let fast = StorageManager.CapacityPolicy(bytesPerSecond: 300_000_000, stopBytes: 6_500_000_000)
+        #expect(!fast.allowsEstimate(free: 9_500_000_000, standard: 9_500_000_000))
+        #expect(fast.allowsEstimate(free: 9_500_000_001, standard: 9_500_000_001))
+        #expect(!fast.allowsEstimate(free: 28_000_000_000, standard: 8_000_000_000))
+    }
+
+    @Test("Zero important usage on an external volume falls back to standard or device discovery")
+    func externalCapacityFallback() {
+        #expect(StorageManager.availableBytes(important: 0, standard: 123) == 123)
+        #expect(StorageManager.availableBytes(important: nil, standard: 123) == 123)
+        #expect(StorageManager.availableBytes(important: 456, standard: 123) == 456)
+        #expect(StorageManager.availableBytes(important: 0, standard: 0) == 0)
+    }
+
     @Test("Apple Log 18% grey and round-trip")
     func appleLogRoundTrip() {
         let encoded = ColorScience.linearToAppleLog(0.18)
