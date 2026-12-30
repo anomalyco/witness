@@ -5379,7 +5379,8 @@ final class LiveWitnessBackend: WitnessBackend {
                     recording: saved,
                     health: health,
                     verdict: b.verdict,
-                    offerScanAfter: b.scriptSnapshot == nil && finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true),
+                    offerScanAfter: b.scriptSnapshot == nil && finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true)
+                        && store.gear.supports(.lidar),
                     offerRoomTone: finishedTake && !saved.hasRoomTone,
                     expiresAt: Date().addingTimeInterval(saved.scriptID != nil ? 10 : 8),
                     scriptID: saved.scriptID ?? b.scriptSnapshot?.scriptID,
