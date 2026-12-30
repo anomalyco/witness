@@ -32,6 +32,7 @@ All additions are optional. A 2.1 reader can ignore the new fields and files. Ex
 - Camera records add lens measurements. Depth sidecars add source and capture quality.
 - Tracked takes and scans can include feature points and plane anchors.
 - Rear stereo capture can store **relative disparity** in a separate stream.
+- A take filmed with Previz on carries its markers in `survey/`, and its `has_survey` flag is true.
 
 ### Project, monitor and device
 

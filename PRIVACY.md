@@ -43,7 +43,11 @@ Witness asks for each permission before using it, and you can change your choice
 
 ### Camera, depth and 3D scans
 
-Video, photos, LiDAR depth, camera position, room meshes, RoomPlan models and Object Capture photos and models. These can show people, your surroundings and the layout of a room.
+Video, photos, LiDAR depth, stereo depth from the rear cameras if you turn it on, camera position, the points and flat surfaces ARKit finds while it tracks the camera, markers you place, room meshes, RoomPlan models and Object Capture photos and models. These can show people, your surroundings and the layout of a room.
+
+### Projects
+
+The name you give a project is saved on your iPhone and inside each recording you add to it. Each recording also notes which capture features your iPhone supports, such as LiDAR.
 
 ### Microphone
 
