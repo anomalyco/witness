@@ -246,7 +246,7 @@ struct InspectorView: View {
                 router.openFiles(currentBundle)
             }
             Menu("Add to This Take", systemImage: "plus") {
-                if store.gear.laser || store.isSimulated {
+                if (store.gear.laser || store.isSimulated) && !BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: currentBundle.url) {
                     Button("3D Scan", systemImage: "cube", action: addScan)
                 }
                 Button("Room Tone", systemImage: "waveform", action: addRoomTone)

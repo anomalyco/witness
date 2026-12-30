@@ -291,7 +291,6 @@ final class LiveWitnessBackend: WitnessBackend {
     private var activeScanPrevHasFace = false
     private var activeScanPrevStartHost: Double?
     private var activeScanPreexistingFiles: Set<String> = []
-    private var activeScanCreatedFaceDir = false
     private var countdownTask: Task<Void, Never>?
     private var pendingAutoStartOnStill = false
     private var lastMatchedExposure: HDRIEngine.MatchedExposure?
@@ -3471,7 +3470,6 @@ final class LiveWitnessBackend: WitnessBackend {
         let prevHasFace = activeScanPrevHasFace
         let prevStartHost = activeScanPrevStartHost
         let preexisting = activeScanPreexistingFiles
-        let createdFaceDir = activeScanCreatedFaceDir
         let wasScanFirst = isScanFirstFlow
         isScanFirstFlow = false
 
@@ -3488,21 +3486,13 @@ final class LiveWitnessBackend: WitnessBackend {
             break
         }
 
-        if let b = bundle {
-            let fm = FileManager.default
-            if isFace && createdFaceDir {
-                try? fm.removeItem(at: b.url.appending(path: "scan/face"))
-            } else if addedPart && (hadExisting || b.isAppend || store.doItAll.active) {
-                try? fm.removeItem(at: b.url.appending(path: "scan"))
-            }
-        }
-
         await cleanupFailedPartStart(
             bundle: bundle,
             partName: "scan",
             addedPart: addedPart,
             hadExistingBundle: hadExisting,
             startedSensors: part == "scan_ar" || part == "scan_face",
+            scan: isFace ? .face : .mesh,
             preexistingFiles: preexisting
         ) { b in
             b.scanPosition = prevPos
@@ -3566,7 +3556,6 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("That recording is no longer available")
             return
         }
-        store.appendTarget = bundle
         store.postTakeBanner = nil
         // Ensure any existing `scan_shares_space` is cleared once a new scan/take is appended after pause/reset.
         lastARSessionActive = false
@@ -3586,6 +3575,8 @@ final class LiveWitnessBackend: WitnessBackend {
         } else {
             selectMode(mode)
         }
+        guard WitnessStore.keepsAppendTarget(from: mode, to: store.mode) else { return }
+        store.appendTarget = bundle
         store.showToast("Adding to \(bundle.slateCode ?? bundle.name)")
     }
 
@@ -3605,10 +3596,11 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             return
         }
-        guard preflightCanRecord() else { return }
+        let forceNew = store.mode != .doItAll || store.appendTarget == nil
+        guard preflightCanRecord(forceNew: forceNew) else { return }
         let steps = store.doItAll.steps.isEmpty ? DoItAllStep.allCases : store.doItAll.steps
         do {
-            let b = try openOrReuseBundle(modeName: "Do It All", wanted: "take", forceNew: store.appendTarget == nil)
+            let b = try openOrReuseBundle(modeName: "Do It All", wanted: "take", forceNew: forceNew)
             doItAllGeneration &+= 1
             store.roomTone = RoomToneSnapshot()
             didHandleRoomToneDone = false
@@ -3768,7 +3760,7 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Take & Scan Execution
 
-    private func preflightCanRecord(estimatedMBpsOverride: Double? = nil, targetURLOverride: URL? = nil) -> Bool {
+    private func preflightCanRecord(estimatedMBpsOverride: Double? = nil, targetURLOverride: URL? = nil, forceNew: Bool = false) -> Bool {
         if store.isCalibrating {
             store.showToast("Wait for lens calibration to finish")
             return false
@@ -3781,22 +3773,23 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("That recording is no longer available")
             return false
         }
-        if targetURLOverride == nil, activeBundle == nil, let append = store.appendTarget,
+        let append = forceNew ? nil : store.appendTarget
+        if targetURLOverride == nil, activeBundle == nil, let append,
            !FileManager.default.fileExists(atPath: append.url.path) {
             cleanupStateForRemovedBundle(id: append.id, url: append.url)
             store.showToast("That recording is no longer available")
             return false
         }
         let resolved = storage.resolveActiveRoot(preferredID: store.setup.files.storageTargetID)
-        if resolved.didFallback && targetURLOverride == nil && activeBundle == nil && store.appendTarget == nil {
+        if resolved.didFallback && targetURLOverride == nil && activeBundle == nil && append == nil {
             store.showToast("External drive unplugged · recording to iPhone")
         }
-        let capacityURL = targetURLOverride ?? activeBundle?.url ?? store.appendTarget?.url ?? resolved.url
+        let capacityURL = targetURLOverride ?? activeBundle?.url ?? append?.url ?? resolved.url
         let cap = StorageManager.capacity(of: capacityURL)
         if cap.total <= 0 {
             let mustExist = targetURLOverride != nil
                 || activeBundle?.isExternal == true
-                || store.appendTarget != nil
+                || append != nil
                 || !FileManager.default.fileExists(atPath: capacityURL.path)
             if mustExist {
                 store.showToast("Storage drive is unavailable")
@@ -3966,7 +3959,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 #endif
 
-                let bundle = try self.openOrReuseBundle(modeName: modeLabel, wanted: "take", forceNew: false)
+                let bundle = try self.openOrReuseBundle(modeName: modeLabel, wanted: "take", forceNew: false, output: .video)
                 openedBundle = bundle
                 if bundle.isAppend {
                     preexistingFiles = Self.snapshotPartSidecarFiles(in: bundle.url)
@@ -4231,10 +4224,10 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 #endif
 
-                let bundle = try self.openOrReuseBundle(modeName: modeLabel, wanted: wanted, forceNew: false)
+                let bundle = try self.openOrReuseBundle(modeName: modeLabel, wanted: wanted, forceNew: false, output: isFace ? .face : .mesh)
                 openedBundle = bundle
-                if bundle.isAppend {
-                    preexistingFiles = Self.snapshotPartSidecarFiles(in: bundle.url)
+                if bundle.isAppend || hadExistingBundle {
+                    preexistingFiles = Self.snapshotPartSidecarFiles(in: bundle.url, scan: isFace ? .face : .mesh)
                 }
                 prevScanPosition = bundle.scanPosition
                 prevHasFaceScan = bundle.hasFaceScan
@@ -4243,7 +4236,6 @@ final class LiveWitnessBackend: WitnessBackend {
 
                 let scanDir = bundle.url.appending(path: "scan")
                 let faceDir = scanDir.appending(path: "face")
-                let createdFaceDir = isFace && !FileManager.default.fileExists(atPath: faceDir.path)
                 try FileManager.default.createDirectory(at: scanDir, withIntermediateDirectories: true)
                 let hadTake = bundle.parts.contains("take")
                 addedPart = !bundle.parts.contains("scan")
@@ -4274,7 +4266,6 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.activeScanPrevHasFace = prevHasFaceScan
                 self.activeScanPrevStartHost = prevScanStartHost
                 self.activeScanPreexistingFiles = preexistingFiles
-                self.activeScanCreatedFaceDir = createdFaceDir
 
                 self.beginCaptureToken()
                 #if targetEnvironment(simulator)
@@ -4326,6 +4317,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     addedPart: addedPart,
                     hadExistingBundle: hadExistingBundle,
                     startedSensors: startedSensors,
+                    scan: isFace ? .face : .mesh,
                     preexistingFiles: preexistingFiles
                 ) { b in
                     b.scanPosition = prevScanPosition
@@ -4380,7 +4372,7 @@ final class LiveWitnessBackend: WitnessBackend {
         "take/practical_light.json",
     ]
 
-    private static func snapshotPartSidecarFiles(in bundleURL: URL) -> Set<String> {
+    private static func snapshotPartSidecarFiles(in bundleURL: URL, scan: BundleLibrary.CaptureOutput? = nil) -> Set<String> {
         let fm = FileManager.default
         var found = Set<String>()
         for rel in fixedPartSidecarRelPaths where fm.fileExists(atPath: bundleURL.appending(path: rel).path) {
@@ -4389,6 +4381,14 @@ final class LiveWitnessBackend: WitnessBackend {
         let sensorsDir = bundleURL.appending(path: "sensors")
         if let items = try? fm.contentsOfDirectory(atPath: sensorsDir.path) {
             for name in items { found.insert("sensors/\(name)") }
+        }
+        if let scan {
+            for folder in scan.scanFolders {
+                let dir = bundleURL.appending(path: folder)
+                guard BundleFile.isDirectory(dir) else { break }
+                found.insert(folder)
+                for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] { found.insert("\(folder)/\(name)") }
+            }
         }
         return found
     }
@@ -4399,6 +4399,7 @@ final class LiveWitnessBackend: WitnessBackend {
         addedPart: Bool,
         hadExistingBundle: Bool,
         startedSensors: Bool,
+        scan: BundleLibrary.CaptureOutput? = nil,
         preexistingFiles: Set<String> = [],
         restoreFields: (ActiveBundle) -> Void
     ) async {
@@ -4411,6 +4412,13 @@ final class LiveWitnessBackend: WitnessBackend {
         if let rw = b.rideWriter {
             b.rideWriter = nil
             await rw.close()
+        }
+        if let scan, hadExistingBundle || b.isAppend {
+            let current = Self.snapshotPartSidecarFiles(in: b.url, scan: scan)
+            for path in scan.addedScanPaths(before: preexistingFiles, after: current) {
+                // POSIX remove only accepts files and empty directories.
+                _ = Darwin.remove(b.url.appending(path: path).path)
+            }
         }
         if hadExistingBundle || store.doItAll.active {
             if addedPart {
@@ -4442,7 +4450,7 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             var touched = Set(["info.json", "journal.jsonl", "events.csv"])
             touched.formUnion(currentSidecars)
-            touched.formUnion(preexistingFiles)
+            touched.formUnion(preexistingFiles.filter { $0 != "scan" && !$0.hasPrefix("scan/") })
             await syncManifestAfterMutation(for: b.url, relPaths: Array(touched).sorted())
         } else {
             await b.eventsWriter?.close()
@@ -4728,7 +4736,12 @@ final class LiveWitnessBackend: WitnessBackend {
 
     // MARK: - Bundle Open / Info / Finalize
 
-    private func openOrReuseBundle(modeName: String, wanted: String, forceNew: Bool) throws -> ActiveBundle {
+    private func openOrReuseBundle(modeName: String, wanted: String, forceNew: Bool,
+                                   output: BundleLibrary.CaptureOutput? = nil) throws -> ActiveBundle {
+        if !forceNew, let output, let url = activeBundle?.url ?? store.appendTarget?.url, output.wouldOverwrite(in: url) {
+            store.showToast("Already saved in this take")
+            throw CancellationError()
+        }
         if !forceNew, let existing = activeBundle {
             return existing
         }
@@ -5396,7 +5409,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     health: health,
                     verdict: b.verdict,
                     offerScanAfter: b.scriptSnapshot == nil && finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true)
-                        && store.gear.supports(.lidar),
+                        && store.gear.supports(.lidar) && !BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: saved.url),
                     offerRoomTone: finishedTake && !saved.hasRoomTone,
                     expiresAt: Date().addingTimeInterval(saved.scriptID != nil ? 10 : 8),
                     scriptID: saved.scriptID ?? b.scriptSnapshot?.scriptID,

@@ -4,6 +4,39 @@ import simd
 
 /// Async off-main-thread scanner, reader, and mutator for v1 and v2.1 `.witness` bundles.
 enum BundleLibrary {
+    /// Guided scans request a "take", and Mesh and Face share the "scan" part.
+    enum CaptureOutput {
+        case video, mesh, face
+        private var paths: [String] {
+            switch self {
+            case .video: ["take/back.mov", "take/face.mov", "take/room.mov"]
+            case .mesh: [
+                "scan/room.mov", "scan/path.csv", "scan/room.obj", "scan/room_colored.ply", "scan/info.json",
+                "scan/lighting.csv", "scan/drops.csv", "scan/world.arexperience", "scan/room_depth.bin",
+                "scan/room_depth.csv", "scan/room_depth_camera.json", "scan/room_depth_confidence.bin",
+                "scan/room_depth_confidence.csv", "scan/face.csv", "scan/face_vertices.f32", "scan/face_topology.json",
+                "scan/keyframes/keyframes.json", "scan/keyframes/frame_0000.jpg",
+            ]
+            case .face: ["scan/face/face.csv", "scan/face/face_vertices.f32", "scan/face/face_topology.json",
+                         "scan/face/neutral.obj", "scan/face/info.json"]
+            }
+        }
+
+        func wouldOverwrite(_ exists: (String) -> Bool) -> Bool { paths.contains(where: exists) }
+        func wouldOverwrite(in root: URL) -> Bool {
+            wouldOverwrite { FileManager.default.fileExists(atPath: root.appending(path: $0).path) }
+        }
+
+        var scanFolders: [String] { ["scan", self == .face ? "scan/face" : "scan/keyframes"] }
+
+        func addedScanPaths(before: Set<String>, after: Set<String>) -> [String] {
+            let owned = Set(paths + scanFolders)
+            return after.subtracting(before).filter {
+                owned.contains($0) || (self == .mesh && $0.hasPrefix("scan/keyframes/frame_") && $0.hasSuffix(".jpg"))
+            }.sorted(by: >) // Children before their folders.
+        }
+    }
+
     static func writeSurvey(points: [SurveyPoint], cameraHeightM: Double?, to dir: URL) async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var dict: [String: Any] = ["points": points.compactMap(SafeJSON.dictionary(from:))]

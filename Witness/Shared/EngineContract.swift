@@ -271,7 +271,18 @@ final class WitnessStore {
     }
 
     // Active mode & session
-    var mode: CaptureMode = .take
+    var mode: CaptureMode = .take {
+        didSet {
+            guard appendTarget != nil, !Self.keepsAppendTarget(from: oldValue, to: mode) else { return }
+            if oldValue == .hdri && !doItAll.active { backend?.resetHDRISession() } // Guided Set resets on entry.
+            appendTarget = nil
+        }
+    }
+
+    nonisolated static func keepsAppendTarget(from: CaptureMode, to: CaptureMode) -> Bool {
+        from == to || ((from == .take || from == .dual) && (to == .take || to == .dual))
+    }
+
     var scanSubmode: ScanSubmode = .lidar
     var hdriSubmode: HDRISubmode = .probe
     var audioSubmode: AudioSubmode = .roomTone
