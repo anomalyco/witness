@@ -169,8 +169,8 @@ enum ProjectCatalog {
         let names = Set(existing.map(\.name))
         guard names.contains(base) else { return base }
         var suffix = 2
-        while names.contains("\(base) \(suffix)") { suffix += 1 }
-        return "\(base) \(suffix)"
+        while names.contains("\(base) (\(suffix))") { suffix += 1 }
+        return "\(base) (\(suffix))"
     }
 
     static func activeProjectID(lastActiveID: String?, summaries: [ProjectSummary], now: Date = Date()) -> String? {

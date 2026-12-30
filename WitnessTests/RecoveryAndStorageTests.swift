@@ -1415,8 +1415,8 @@ struct RecoveryAndStorageTests {
             return ProjectCatalog.defaultName(for: date, existing: projects, calendar: projectCalendar, locale: projectLocale)
         }
         #expect(name([]) == "30 Dec")
-        #expect(name(["30 Dec", "30 Dec 3"]) == "30 Dec 2")
-        #expect(name(["30 Dec", "30 Dec 2", "30 Dec 4"]) == "30 Dec 3")
+        #expect(name(["30 Dec", "30 Dec (3)"]) == "30 Dec (2)")
+        #expect(name(["30 Dec", "30 Dec (2)", "30 Dec (4)"]) == "30 Dec (3)")
     }
 
     @Test("Resuming uses the newest take or an empty project's update, strictly under four hours")
