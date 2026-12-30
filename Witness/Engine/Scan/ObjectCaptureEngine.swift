@@ -25,6 +25,7 @@ final class ObjectCaptureEngine {
     private var imagesDir: URL?
     private var checkpointDir: URL?
     private var observerTasks: [Task<Void, Never>] = []
+    private var flipTask: Task<Void, Never>?
     private var reconstructionTask: Task<Void, Never>?
     private var photogrammetry: PhotogrammetrySession?
 
@@ -163,16 +164,55 @@ final class ObjectCaptureEngine {
 
     func beginNewPass(flipped: Bool) {
         guard let session, case .capturing = session.state else { return }
-        passCount += 1
-        if flipped {
-            didFlip = true
-            session.beginNewScanPassAfterFlip()
-        } else {
+        if !flipped {
+            passCount += 1
             session.beginNewScanPass()
+            snapshot.passCount = passCount
+            snapshot.stage = .capturing
+            emitSnapshot()
+            return
         }
-        snapshot.passCount = passCount
-        snapshot.stage = .capturing
-        emitSnapshot()
+
+        // RealityKit traps on a flip until the asynchronous pause has completed.
+        guard flipTask == nil else { return }
+        let gen = generation
+        flipTask = Task { @MainActor [weak self] in
+            if !session.isPaused {
+                session.pause()
+                _ = await Self.waitForPaused(true, session: session, timeout: .seconds(3))
+            }
+            guard let self, !Task.isCancelled, self.generation == gen,
+                  self.session === session, !self.isCancelled else { return }
+            guard session.isPaused, case .capturing = session.state else {
+                session.resume()
+                AppLogger.warn("object", "Skipping flip: pause timed out or capture state changed")
+                self.flipTask = nil
+                return
+            }
+
+            self.passCount += 1
+            self.didFlip = true
+            session.beginNewScanPassAfterFlip()
+            session.resume()
+            self.snapshot.passCount = self.passCount
+            self.snapshot.stage = .capturing
+            self.emitSnapshot()
+
+            _ = await Self.waitForPaused(false, session: session, timeout: .seconds(3))
+            if self.generation == gen {
+                self.flipTask = nil
+            }
+        }
+    }
+
+    private static func waitForPaused(_ target: Bool, session: ObjectCaptureSession, timeout: Duration) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while session.isPaused != target {
+            guard !Task.isCancelled, clock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
     }
 
     func setAutoCapture(_ enabled: Bool) {
@@ -790,6 +830,8 @@ final class ObjectCaptureEngine {
     }
 
     private func cancelObservers() {
+        flipTask?.cancel()
+        flipTask = nil
         for t in observerTasks { t.cancel() }
         observerTasks.removeAll()
     }
