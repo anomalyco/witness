@@ -47,7 +47,7 @@ Video, photos, LiDAR depth, camera position, room meshes, RoomPlan models and Ob
 
 ### Microphone
 
-Sound recorded with video, plus room tone, wild tracks and impulse responses you choose to record. Witness also listens for its own sync tone to line up audio and video.
+Sound recorded with video, plus wild tracks and impulse responses you choose to record. Witness also listens for its own sync tone to line up audio and video.
 
 ### Motion and pressure
 

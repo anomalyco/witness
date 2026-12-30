@@ -116,6 +116,18 @@ struct ContractSmokeTests {
         #expect(StorageManager.availableBytes(important: 0, standard: 0) == 0)
     }
 
+    @Test("Guided Set Capture skips mesh scanning when this phone cannot reconstruct a scene")
+    func guidedSetSteps() {
+        var gear = Gear.empty
+        let guided = DoItAllState()
+        #expect(Setup().doItAllSteps == ["scan", "hdri", "take", "cleanPlate"])
+        #expect(guided.availableSteps(for: gear) == [.hdri, .take, .cleanPlate])
+        #expect(DoItAllState(steps: [.take, .scan, .hdri]).availableSteps(for: gear) == [.take, .hdri])
+        #expect(DoItAllState(steps: [.scan]).availableSteps(for: gear) == [.take])
+        gear.supportsSceneReconstruction = true
+        #expect(guided.availableSteps(for: gear) == [.scan, .hdri, .take, .cleanPlate])
+    }
+
     @Test("Apple Log 18% grey and round-trip")
     func appleLogRoundTrip() {
         let encoded = ColorScience.linearToAppleLog(0.18)
@@ -380,7 +392,7 @@ struct ContractSmokeTests {
             parts: [], durationSeconds: 0, sizeBytes: 0, formatSummary: "", health: .clean, healthSummary: "",
             verdictWord: nil, droppedTotal: 0, mainDropped: 0, unfinished: false, recovered: false,
             flagged: false, isSimulated: false, isExternal: false, hasVideo: false, hasMesh: false,
-            hasDepth: false, hasHDRI: false, hasRoomTone: false, hasIR: false, hasCleanPlate: false,
+            hasDepth: false, hasHDRI: false, hasIR: false, hasCleanPlate: false,
             hasSurvey: false, hasObjectScan: false, hasRoomPlan: false, hasFaceScan: false, hasManifest: false,
             slateCode: nil, notes: "", primaryVideoURL: nil, primaryColorSpace: .rec709, scriptID: "intro"
         )

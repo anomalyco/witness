@@ -84,16 +84,13 @@ protocol WitnessBackend: AnyObject {
     func captureCleanPlate()
     func captureReferenceChart(label: String)
 
-    // Audio / Room Tone / Wild Track / IR
+    // Audio / Wild Track / IR
     func refreshAudioRoute()
     func setAudioDataSource(_ name: String)
     func setAudioPolarPattern(_ polar: Setup.Sound.Polar)
     func setInputGain(_ gain: Float)
     func resetClipHold()
     func showSystemMicModePicker()
-    func startRoomTone(seconds: Int, attachTo: RecordingBundle?)
-    func extendRoomTone(by seconds: Int)
-    func stopRoomTone(discard: Bool)
     func startWildTrack(tag: String, note: String, attachTo: RecordingBundle?)
     func stopWildTrack()
     func startIRCapture(method: IRSnapshot.Method, attachTo: RecordingBundle?)
@@ -285,7 +282,7 @@ final class WitnessStore {
 
     var scanSubmode: ScanSubmode = .lidar
     var hdriSubmode: HDRISubmode = .probe
-    var audioSubmode: AudioSubmode = .roomTone
+    var audioSubmode: AudioSubmode = .wild
     var isFront: Bool = false
     var sessionOwner: SessionOwner = .none
     var isSessionReady: Bool = false
@@ -326,7 +323,6 @@ final class WitnessStore {
     var objectCapture = ObjectCaptureSnapshot()
     var roomPlan = RoomPlanSnapshot()
     var hdriProgress = HDRIProgress()
-    var roomTone = RoomToneSnapshot()
     var irSnapshot = IRSnapshot()
     var isRecordingWildTrack: Bool = false
     var wildTrackElapsed: Double = 0

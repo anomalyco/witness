@@ -949,8 +949,23 @@ struct ExporterTests {
         scene.sounds[front].start = start - 0.25
         let timeline = try #require(PackTimeline(scene))
         #expect(timeline.main.start == 8 && timeline.sounds.first { $0.path == "audio/front.wav" }?.start == 0)
-        #expect(timeline.extras.contains { $0.path == "audio/room_tone.wav" })
+        #expect(timeline.extras.contains { $0.path == "audio/ir_clap_01.wav" })
         #expect(XMLParser(data: TimelineXML.finalCutPro(timeline)).parse())
+
+        let legacyURL = dir.appending(path: DemoBundleSeeder.demo2Name)
+        let legacy = try #require(await BundleLibrary.readBundle(at: legacyURL))
+        let sound = try #require(await BundleLibrary.loadDetail(for: legacy))
+        let oldScene = await PackScene.load(name: "Legacy", bundle: legacy, detail: sound, mesh: await BundleLibrary.loadMesh(for: sound))
+        let oldTimeline = try #require(PackTimeline(oldScene))
+        #expect(oldTimeline.extras.contains { $0.path == "audio/room_tone.wav" })
+        let archive = try await ParcelExporter.exportAudioStems(
+            bundle: legacy, detail: sound, outputDir: dir.appending(path: "out")
+        ) { _, _ in }
+        let stems = try unzip(Data(contentsOf: archive))
+        for path in ["audio/room_tone.wav", "audio/room_tone.json"] {
+            let archived = try #require(stems.first { $0.key.hasSuffix("/" + path) })
+            #expect(archived.value == (try Data(contentsOf: legacyURL.appending(path: path))))
+        }
 
         let script = String(decoding: PackScripts.afterEffects(scene, videoFile: "video.mp4"), as: UTF8.self)
         #expect(script.unicodeScalars.allSatisfy { $0.isASCII })

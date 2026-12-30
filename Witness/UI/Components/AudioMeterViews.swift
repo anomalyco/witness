@@ -915,7 +915,7 @@ struct AudioCorrelationBar: View {
     }
 }
 
-// MARK: - 4. Room Tone 10 Hz RMS Trace Chart
+// MARK: - 4. Legacy Room Tone 10 Hz RMS Trace Chart
 
 struct RoomToneTraceChart: View {
     let snapshot: RoomToneSnapshot
@@ -933,7 +933,7 @@ struct RoomToneTraceChart: View {
             }
 
             if snapshot.historyDB.isEmpty {
-                Text("Waiting for room tone")
+                Text("No level history")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(WT.inkTertiary)
                     .padding(.horizontal, 8)
@@ -956,7 +956,7 @@ struct RoomToneTraceChart: View {
     }
 
     private var accessibilityValue: String {
-        guard !snapshot.historyDB.isEmpty else { return "Waiting for room tone" }
+        guard !snapshot.historyDB.isEmpty else { return "No level history" }
         var parts: [String] = []
         if snapshot.noiseFloorDBFS.isFinite && snapshot.noiseFloorDBFS > -90 {
             parts.append("Noise floor \(WT.dbString(snapshot.noiseFloorDBFS)) dBFS")

@@ -522,6 +522,40 @@ struct RecoveryAndStorageTests {
         #expect(try Data(contentsOf: imported.url.appending(path: "info.json")) == info)
     }
 
+    @Test("Earlier room tone recordings retain their audio, level history and manifest")
+    func legacyRoomToneBundle() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try SafeJSON.createBundleFolder(in: root)
+        try SafeJSON.writeThrowing([
+            "format": "witness", "version": 2, "parts": ["audio"], "has_room_tone": true
+        ], to: url.appending(path: "info.json"))
+        let samples = [Float](repeating: 0.001, count: 4800)
+        try StreamingWAVWriter.writeWAV(url: url.appending(path: "audio/room_tone.wav"), planar: [samples])
+        let snapshot = Data("""
+        {"phase":"done","countdownRemaining":0,"targetSeconds":15,"elapsedSeconds":0.1,
+         "noiseFloorDBFS":-60,"currentRMSDBFS":-60,"peakDBFS":-60,"lufsM":-62,
+         "lowBandDB":-61,"midBandDB":-70,"highBandDB":-75,"spikes":[],"historyDB":[-60],
+         "savedPath":"audio/room_tone.wav"}
+        """.utf8)
+        try snapshot.write(to: url.appending(path: "audio/room_tone.json"))
+        let generated = await ManifestEngine.generate(for: url)
+        #expect(generated.state == .valid && generated.fileCount == 3)
+
+        let bundles = await BundleLibrary.scan(roots: [(root, false)])
+        let bundle = try #require(bundles.first)
+        #expect(bundle.hasRoomTone)
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        let track = try #require(detail.audioTracks.first { $0.role == "room_tone" })
+        #expect(track.id == "audio/room_tone.wav")
+        #expect(abs(track.durationSeconds - 0.1) < 0.001)
+        let tone = try #require(detail.roomTone)
+        #expect(tone.phase == .done && tone.savedPath == track.id)
+        #expect(tone.noiseFloorDBFS == -60 && tone.historyDB == [-60])
+        let verified = await ManifestEngine.verify(for: url)
+        #expect(verified.state == .valid)
+    }
+
     @Test("Media paths cannot select another bundle, including through a known movie path")
     func libraryRejectsOutsideMedia() async throws {
         let root = try makeTempDir()
@@ -536,13 +570,13 @@ struct RecoveryAndStorageTests {
         try Data(repeating: 0, count: 300).write(to: movie)
         let samples = [Float](repeating: 0, count: 4800)
         try StreamingWAVWriter.writeWAV(url: other.appending(path: "audio/front.wav"), planar: [samples])
-        try StreamingWAVWriter.writeWAV(url: probe.appending(path: "audio/room_tone.wav"), planar: [samples])
+        try StreamingWAVWriter.writeWAV(url: probe.appending(path: "audio/wild_01_ambience.wav"), planar: [samples])
         try SafeJSON.writeThrowing(["main_video": "../other.witness/take/back.mov"], to: probe.appending(path: "info.json"))
         try SafeJSON.writeThrowing(["sound_in": "../other.witness/audio/front.wav"], to: probe.appending(path: "take/info.json"))
         let bundle = try #require(BundleLibrary.readBundleSync(at: probe))
         #expect(bundle.primaryVideoURL == nil)
         let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
-        #expect(detail.audioTracks.map(\.id) == ["audio/room_tone.wav"])
+        #expect(detail.audioTracks.map(\.id) == ["audio/wild_01_ambience.wav"])
 
         try fm.createSymbolicLink(at: probe.appending(path: "take/back.mov"), withDestinationURL: movie)
         try fm.createSymbolicLink(at: probe.appending(path: "scan"), withDestinationURL: other.appending(path: "take"))

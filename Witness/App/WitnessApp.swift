@@ -335,9 +335,7 @@ struct WitnessApp: App {
     }
 
     private var isAudioOnlyCaptureActive: Bool {
-        store.roomTone.phase == .countdown
-            || store.roomTone.phase == .recording
-            || store.isRecordingWildTrack
+        store.isRecordingWildTrack
             || store.irSnapshot.phase == .armed
             || store.irSnapshot.phase == .capturing
             || store.irSnapshot.phase == .analyzing
@@ -843,7 +841,6 @@ struct WitnessApp: App {
             recording: take,
             health: TakeHealth(grade: take.health, summary: take.healthSummary, issues: []),
             offerScanAfter: false,
-            offerRoomTone: false,
             expiresAt: Date().addingTimeInterval(30),
             scriptID: script.id,
             scriptTitle: script.title,
@@ -860,7 +857,6 @@ struct WitnessApp: App {
         case "cleanplate", "clean_plate", "plate": backend.selectHDRISubmode(.cleanPlate)
         case "360", "hdri": backend.selectHDRISubmode(.probe)
         case "ball", "charts": backend.selectHDRISubmode(.chart)
-        case "room_tone", "tone": backend.selectAudioSubmode(.roomTone)
         case "wildtrack", "wild_track": backend.selectAudioSubmode(.wild)
         case "clap", "sweep": backend.selectAudioSubmode(.ir)
         case "mics", "mic", "mixer": backend.selectAudioSubmode(.console)

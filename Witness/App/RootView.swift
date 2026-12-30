@@ -37,8 +37,6 @@ struct RootView: View {
     }
 
     private var isAudioOnlyCaptureActive: Bool {
-        store.roomTone.phase == .countdown ||
-        store.roomTone.phase == .recording ||
         store.isRecordingWildTrack ||
         store.irSnapshot.phase == .armed ||
         store.irSnapshot.phase == .capturing ||
@@ -61,8 +59,7 @@ struct RootView: View {
     }
 
     private var isAudioStage: Bool {
-        store.mode == .audio ||
-        (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
+        store.mode == .audio
     }
 
     private var canHandleHardwareCapture: Bool {
@@ -508,9 +505,6 @@ struct RootView: View {
     // MARK: - Hardware Capture & Modal Pause
 
     private func stopActiveAudioOnlyCapture() {
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording {
-            store.backend?.stopRoomTone(discard: false)
-        }
         if store.isRecordingWildTrack {
             store.backend?.stopWildTrack()
         }

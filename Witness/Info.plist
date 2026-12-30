@@ -92,7 +92,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>To put the sun where it really stood and record compass heading.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>To record multi-mic audio, room tone, and acoustic sync for your shot.</string>
+	<string>To record multi-mic audio and acoustic sync for your shot.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>To log camera motion and barometric height while you film.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

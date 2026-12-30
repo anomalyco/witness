@@ -935,8 +935,6 @@ enum InspectorPlaybackAudioSession {
 
     static func isCaptureActive(_ store: WitnessStore) -> Bool {
         store.phase.isActivelyRecording
-            || store.roomTone.phase == .countdown
-            || store.roomTone.phase == .recording
             || store.isRecordingWildTrack
             || store.irSnapshot.phase == .armed
             || store.irSnapshot.phase == .capturing

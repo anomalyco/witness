@@ -48,12 +48,10 @@ final class LiveWitnessBackend: WitnessBackend {
         var audioDistinctness: AudioDistinctness = .unverified
         var exposureShifts: [ExposureShiftEvent] = []
         var thermalShedStreams: [String] = []
-        var roomToneSpikes: Int = 0
         var fallbackNote: String?
         var missingDepthStreams: [String] = []
         var endedBy: String?
         var hasHDRI: Bool
-        var hasRoomTone: Bool
         var hasIR: Bool
         var hasCleanPlate: Bool
         var hasSurvey: Bool
@@ -104,7 +102,6 @@ final class LiveWitnessBackend: WitnessBackend {
             self.totalSeconds = (existingInfo["seconds"] as? NSNumber)?.doubleValue ?? 0
             self.takeSeconds = (existingInfo["take_seconds"] as? NSNumber)?.doubleValue ?? 0
             self.hasHDRI = existingInfo["has_hdri"] as? Bool ?? false
-            self.hasRoomTone = existingInfo["has_room_tone"] as? Bool ?? false
             self.hasIR = existingInfo["has_ir"] as? Bool ?? false
             self.hasCleanPlate = existingInfo["has_clean_plate"] as? Bool ?? false
             self.hasSurvey = existingInfo["has_survey"] as? Bool ?? false
@@ -310,9 +307,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private var audioToolStartTask: Task<Void, Never>?
     private var audioToolStopTask: Task<Void, Never>?
     private var audioToolStopTaskID: UInt64 = 0
-    private var didHandleRoomToneDone = false
     private var didHandleIRDone = false
-    private var isStoppingRoomToneExplicitly = false
     private var activeHDRIBundleURL: URL? {
         didSet { if oldValue != nil && activeHDRIBundleURL == nil { updateStorageTelemetry(force: true) } }
     }
@@ -378,9 +373,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private var didWarnAutoSavePhotosDenied = false
 
     private var isAudioToolActive: Bool {
-        store.roomTone.phase == .countdown
-            || store.roomTone.phase == .recording
-            || store.isRecordingWildTrack
+        store.isRecordingWildTrack
             || store.irSnapshot.phase == .armed
             || store.irSnapshot.phase == .capturing
             || store.irSnapshot.phase == .analyzing
@@ -1013,7 +1006,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     await self.stopActiveCaptureAndFinalize(reason: "App moved to background", forceCloseBundle: true)
                 }
                 if self.isAudioToolActive || self.isStartingAudioTool || self.isStoppingAudioTool || self.audioToolStopTask != nil {
-                    await self.stopActiveAudioTools(discardRoomTone: self.store.roomTone.phase == .countdown, forBackground: true)
+                    await self.stopActiveAudioTools(forBackground: true)
                 }
                 guard self.isBackgrounded, self.lifecycleGeneration == bgGen else {
                     self.reconcileAfterBackgroundTaskIfForeground(bgGen: bgGen, forceRestart: true)
@@ -1115,7 +1108,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func stopActiveAudioTools(discardRoomTone: Bool, forBackground: Bool) async {
+    private func stopActiveAudioTools(forBackground: Bool) async {
         audioToolGeneration &+= 1
         if let pending = audioToolStartTask {
             pending.cancel()
@@ -1134,17 +1127,6 @@ final class LiveWitnessBackend: WitnessBackend {
         isStoppingAudioTool = true
         defer { isStoppingAudioTool = false }
         #if targetEnvironment(simulator)
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording {
-            let discard = discardRoomTone || store.roomTone.phase == .countdown
-            let targetURL = activeAudioTargetBundleURL
-            let targetIsNew = activeAudioTargetIsNew
-            simulator.stopRoomTone(discard: discard)
-            if discard, let targetURL {
-                activeAudioTargetBundleURL = nil
-                activeAudioTargetIsNew = false
-                await finishSideCapture(at: targetURL, succeeded: false, isNew: targetIsNew)
-            }
-        }
         if store.isRecordingWildTrack {
             simulator.stopWildTrack()
         }
@@ -1163,28 +1145,6 @@ final class LiveWitnessBackend: WitnessBackend {
             await finishDoItAllAsync(reconcileAfter: false)
         }
         #else
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording {
-            let discard = discardRoomTone || store.roomTone.phase == .countdown
-            let targetURL = activeAudioTargetBundleURL
-            let targetIsNew = activeAudioTargetIsNew
-            isStoppingRoomToneExplicitly = true
-            let snap = await audioTools.stopRoomTone(discard: discard)
-            isStoppingRoomToneExplicitly = false
-            store.roomTone = snap
-            if snap.phase == .done && !discard {
-                await handleRoomToneDoneAsync(snap, bundleURL: targetURL, isNew: targetIsNew, allowDoItAllAdvance: false, restoreSession: false)
-                if forBackground && store.doItAll.active && store.doItAll.current == .roomTone {
-                    store.doItAll.completed.insert(.roomTone)
-                    store.doItAll.skipped.remove(.roomTone)
-                }
-            } else if let targetURL {
-                if activeAudioTargetBundleURL.map({ Self.sameBundleURL($0, targetURL) }) == true {
-                    activeAudioTargetBundleURL = nil
-                    activeAudioTargetIsNew = false
-                }
-                await finishSideCapture(at: targetURL, succeeded: false, isNew: targetIsNew)
-            }
-        }
         if store.isRecordingWildTrack {
             let targetURL = activeAudioTargetBundleURL
             let targetIsNew = activeAudioTargetIsNew
@@ -2505,7 +2465,6 @@ final class LiveWitnessBackend: WitnessBackend {
             case .hdri: return (.hdri, store.scanSubmode, .probe, store.audioSubmode)
             case .take: return (.take, store.scanSubmode, store.hdriSubmode, store.audioSubmode)
             case .cleanPlate: return (.hdri, store.scanSubmode, .cleanPlate, store.audioSubmode)
-            case .roomTone: return (.audio, store.scanSubmode, store.hdriSubmode, .roomTone)
             }
         }
         return (store.mode, store.scanSubmode, store.hdriSubmode, store.audioSubmode)
@@ -3387,12 +3346,6 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         case .audio:
             switch logical.audio {
-            case .roomTone:
-                if store.roomTone.phase == .recording || store.roomTone.phase == .countdown {
-                    stopRoomTone(discard: false)
-                } else {
-                    startRoomTone(seconds: store.setup.sound.roomToneSeconds, attachTo: store.appendTarget)
-                }
             case .wild:
                 if store.isRecordingWildTrack {
                     stopWildTrack()
@@ -3440,9 +3393,6 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             stopTask = task
             return
-        }
-        if store.roomTone.phase == .countdown {
-            stopRoomTone(discard: true)
         }
         if store.irSnapshot.phase == .armed || store.irSnapshot.phase == .capturing {
             cancelIRCapture()
@@ -3598,12 +3548,10 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let forceNew = store.mode != .doItAll || store.appendTarget == nil
         guard preflightCanRecord(forceNew: forceNew) else { return }
-        let steps = store.doItAll.steps.isEmpty ? DoItAllStep.allCases : store.doItAll.steps
+        let steps = store.doItAll.availableSteps(for: store.gear)
         do {
             let b = try openOrReuseBundle(modeName: "Do It All", wanted: "take", forceNew: forceNew)
             doItAllGeneration &+= 1
-            store.roomTone = RoomToneSnapshot()
-            didHandleRoomToneDone = false
             lastMatchedExposure = nil
             hdriEngine.setMatchedExposure(nil)
             store.doItAll = DoItAllState(
@@ -3664,7 +3612,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     await self.stopActiveCaptureAndFinalize(reason: nil, forceCloseBundle: false, autoAdvanceDoItAll: false)
                 }
                 if self.isAudioToolActive || self.isStartingAudioTool || self.isStoppingAudioTool || self.audioToolStopTask != nil {
-                    await self.stopActiveAudioTools(discardRoomTone: skip, forBackground: false)
+                    await self.stopActiveAudioTools(forBackground: false)
                 }
                 guard self.store.doItAll.active,
                       !self.isFinishingDoItAll,
@@ -3740,7 +3688,7 @@ final class LiveWitnessBackend: WitnessBackend {
             await prep.value
         }
         if isAudioToolActive || isStartingAudioTool || isStoppingAudioTool || audioToolStopTask != nil {
-            await stopActiveAudioTools(discardRoomTone: store.roomTone.phase == .countdown, forBackground: false)
+            await stopActiveAudioTools(forBackground: false)
         }
         if store.phase.isActivelyRecording || activePartKind != nil || stopTask != nil
             || isHDRICaptureInFlight || hdriCaptureTask != nil {
@@ -5150,7 +5098,6 @@ final class LiveWitnessBackend: WitnessBackend {
             firstExposureShiftS: b.exposureShifts.first.map { max(0, $0.tHost - (b.takeStartHost ?? b.startedHost)) },
             verdict: b.verdict,
             thermalShedStreams: Array(Set(b.thermalShedStreams)).sorted(),
-            roomToneSpikes: b.roomToneSpikes,
             recovered: info["recovered"] as? Bool ?? false,
             unfinished: unfinished,
             finalizeFailed: b.finalizeFailed,
@@ -5264,7 +5211,6 @@ final class LiveWitnessBackend: WitnessBackend {
         info["recovered"] = info["recovered"] as? Bool ?? false
         info["unfinished"] = unfinished
         info["has_hdri"] = b.hasHDRI
-        info["has_room_tone"] = b.hasRoomTone
         info["has_ir"] = b.hasIR
         info["has_clean_plate"] = b.hasCleanPlate
         info["has_survey"] = b.hasSurvey
@@ -5410,7 +5356,6 @@ final class LiveWitnessBackend: WitnessBackend {
                     verdict: b.verdict,
                     offerScanAfter: b.scriptSnapshot == nil && finishedTake && !saved.hasMesh && (b.verdict?.inside ?? true)
                         && store.gear.supports(.lidar) && !BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: saved.url),
-                    offerRoomTone: finishedTake && !saved.hasRoomTone,
                     expiresAt: Date().addingTimeInterval(saved.scriptID != nil ? 10 : 8),
                     scriptID: saved.scriptID ?? b.scriptSnapshot?.scriptID,
                     scriptTitle: saved.scriptTitle ?? b.scriptSnapshot?.scriptTitle,
@@ -6230,7 +6175,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    // MARK: - Audio / Room Tone / Wild Track / IR
+    // MARK: - Audio / Wild Track / IR
 
     func refreshAudioRoute() {
         #if targetEnvironment(simulator)
@@ -6370,150 +6315,6 @@ final class LiveWitnessBackend: WitnessBackend {
     private func insertRecentWildTrack(_ info: WildTrackInfo) {
         store.recentWildTracks.removeAll { $0.id == info.id }
         store.recentWildTracks.insert(info, at: 0)
-    }
-
-    func startRoomTone(seconds: Int, attachTo: RecordingBundle?) {
-        guard canBeginAudioTool(attachTo: attachTo) else { return }
-        #if targetEnvironment(simulator)
-        do {
-            let (bURL, isNew) = try resolveStandaloneOrAttachedBundle(attachTo: attachTo, modeName: "Room Tone", part: "audio")
-            activeAudioTargetBundleURL = bURL
-            activeAudioTargetIsNew = isNew
-            didHandleRoomToneDone = false
-            let audioDir = bURL.appending(path: "audio")
-            let name = bURL.deletingPathExtension().lastPathComponent
-            simulator.startRoomTone(seconds: seconds, audioDir: audioDir, bundleName: name)
-        } catch {
-            store.showToast(error.localizedDescription)
-        }
-        #else
-        isStartingAudioTool = true
-        audioToolGeneration &+= 1
-        let gen = audioToolGeneration
-        audioToolStartTask?.cancel()
-        audioToolStartTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.audioToolGeneration == gen {
-                    self.isStartingAudioTool = false
-                    self.audioToolStartTask = nil
-                }
-                self.applyPendingModalPauseIfNeeded()
-            }
-            guard await self.ensureAudioOnlyOwner() else {
-                if self.audioToolGeneration == gen {
-                    self.isStartingAudioTool = false
-                    self.restoreSessionAfterAudioToolIfNeeded()
-                }
-                return
-            }
-            guard self.audioToolGeneration == gen, !Task.isCancelled,
-                  !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
-                  !self.isAudioToolActive else {
-                if self.audioToolGeneration == gen {
-                    self.isStartingAudioTool = false
-                }
-                self.restoreSessionAfterAudioToolIfNeeded()
-                return
-            }
-            var opened: (url: URL, isNew: Bool)?
-            do {
-                let target = try self.resolveStandaloneOrAttachedBundle(attachTo: attachTo, modeName: "Room Tone", part: "audio")
-                opened = target
-                self.activeAudioTargetBundleURL = target.url
-                self.activeAudioTargetIsNew = target.isNew
-                self.didHandleRoomToneDone = false
-                let audioDir = target.url.appending(path: "audio")
-                let name = target.url.deletingPathExtension().lastPathComponent
-                self.store.roomTone.phase = .countdown
-                self.audioTools.startRoomTone(seconds: seconds, audioDirectory: audioDir, attachedBundleName: name, countdownSeconds: 3)
-            } catch {
-                if let opened {
-                    self.activeAudioTargetBundleURL = nil
-                    self.activeAudioTargetIsNew = false
-                    await self.finishSideCapture(at: opened.url, succeeded: false, isNew: opened.isNew)
-                }
-                self.isStartingAudioTool = false
-                self.store.showToast(error.localizedDescription)
-                self.restoreSessionAfterAudioToolIfNeeded()
-            }
-        }
-        #endif
-    }
-
-    func extendRoomTone(by seconds: Int) {
-        #if targetEnvironment(simulator)
-        simulator.extendRoomTone(by: seconds)
-        #else
-        audioTools.extendRoomTone(by: seconds)
-        #endif
-    }
-
-    func stopRoomTone(discard: Bool) {
-        audioToolGeneration &+= 1
-        if let pending = audioToolStartTask {
-            pending.cancel()
-            audioToolStartTask = nil
-        }
-        let wasStarting = isStartingAudioTool
-        isStartingAudioTool = false
-        #if targetEnvironment(simulator)
-        let targetURL = activeAudioTargetBundleURL
-        let targetIsNew = activeAudioTargetIsNew
-        simulator.stopRoomTone(discard: discard)
-        if discard, let targetURL {
-            activeAudioTargetBundleURL = nil
-            activeAudioTargetIsNew = false
-            Task { @MainActor [weak self] in
-                await self?.finishSideCapture(at: targetURL, succeeded: false, isNew: targetIsNew)
-            }
-        }
-        #else
-        guard store.roomTone.phase == .countdown || store.roomTone.phase == .recording else {
-            if wasStarting { restoreSessionAfterAudioToolIfNeeded() }
-            return
-        }
-        guard !isStoppingAudioTool else { return }
-        isStoppingAudioTool = true
-        let targetURL = activeAudioTargetBundleURL
-        let targetIsNew = activeAudioTargetIsNew
-        let shouldDiscard = discard || store.roomTone.phase == .countdown
-        let bgToken = beginBackgroundGuard(reason: "stop-room-tone")
-        audioToolStopTaskID &+= 1
-        let stopID = audioToolStopTaskID
-        audioToolStopTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.audioToolStopTaskID == stopID {
-                    self.audioToolStopTask = nil
-                }
-                self.endBackgroundGuard(bgToken)
-            }
-            self.isStoppingRoomToneExplicitly = true
-            let snap = await self.audioTools.stopRoomTone(discard: shouldDiscard)
-            self.isStoppingRoomToneExplicitly = false
-            self.store.roomTone = snap
-            self.isStoppingAudioTool = false
-            if snap.phase == .done && !shouldDiscard {
-                await self.handleRoomToneDoneAsync(
-                    snap,
-                    bundleURL: targetURL,
-                    isNew: targetIsNew,
-                    allowDoItAllAdvance: true,
-                    restoreSession: true
-                )
-            } else {
-                if let targetURL, self.activeAudioTargetBundleURL.map({ Self.sameBundleURL($0, targetURL) }) == true {
-                    self.activeAudioTargetBundleURL = nil
-                    self.activeAudioTargetIsNew = false
-                }
-                self.restoreSessionAfterAudioToolIfNeeded()
-                if let targetURL {
-                    await self.finishSideCapture(at: targetURL, succeeded: false, isNew: targetIsNew)
-                }
-            }
-        }
-        #endif
     }
 
     func startWildTrack(tag: String, note: String, attachTo: RecordingBundle?) {
@@ -8825,7 +8626,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     defer { self.isAutoStoppingAuxCapture = false }
-                    await self.stopActiveAudioTools(discardRoomTone: self.store.roomTone.phase == .countdown, forBackground: false)
+                    await self.stopActiveAudioTools(forBackground: false)
                     self.restoreSessionAfterAudioToolIfNeeded()
                 }
             } else {
@@ -9259,25 +9060,6 @@ final class LiveWitnessBackend: WitnessBackend {
         audioTools.onRouteChange = { [weak self] r in
             Task { @MainActor [weak self] in self?.store.audioRoute = r }
         }
-        audioTools.onRoomTone = { [weak self] snap in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.store.roomTone = snap
-                guard !self.isStoppingRoomToneExplicitly else { return }
-                if snap.phase == .done {
-                    self.handleRoomToneDone(snap, bundleURL: self.activeAudioTargetBundleURL)
-                } else if snap.phase == .failed {
-                    let u = self.activeAudioTargetBundleURL
-                    let isNew = self.activeAudioTargetIsNew
-                    self.activeAudioTargetBundleURL = nil
-                    self.activeAudioTargetIsNew = false
-                    self.restoreSessionAfterAudioToolIfNeeded()
-                    if let u {
-                        await self.finishSideCapture(at: u, succeeded: false, isNew: isNew)
-                    }
-                }
-            }
-        }
         audioTools.onWildTrack = { [weak self] rec, elapsed, info in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -9362,7 +9144,6 @@ final class LiveWitnessBackend: WitnessBackend {
                 await self.stopActiveCaptureAndFinalize(reason: nil, forceCloseBundle: false)
             }
         }
-        simulator.onRoomToneFinished = { [weak self] snap, u in self?.handleRoomToneDone(snap, bundleURL: u) }
         simulator.onWildTrackFinished = { [weak self] info, u in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -9413,59 +9194,6 @@ final class LiveWitnessBackend: WitnessBackend {
             Task { @MainActor [weak self] in
                 await self?.stopActiveCaptureAndFinalize(reason: msg, forceCloseBundle: true)
             }
-        }
-    }
-
-    private func handleRoomToneDone(_ snap: RoomToneSnapshot, bundleURL: URL?) {
-        let isNew = activeAudioTargetIsNew
-        let bgToken = beginBackgroundGuard(reason: "room-tone-done")
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.endBackgroundGuard(bgToken) }
-            await self.handleRoomToneDoneAsync(
-                snap,
-                bundleURL: bundleURL,
-                isNew: isNew,
-                allowDoItAllAdvance: true,
-                restoreSession: true
-            )
-        }
-    }
-
-    private func handleRoomToneDoneAsync(
-        _ snap: RoomToneSnapshot,
-        bundleURL: URL?,
-        isNew: Bool = false,
-        allowDoItAllAdvance: Bool,
-        restoreSession: Bool
-    ) async {
-        guard !didHandleRoomToneDone else {
-            if restoreSession { restoreSessionAfterAudioToolIfNeeded() }
-            return
-        }
-        didHandleRoomToneDone = true
-        let effectiveIsNew = isNew || (bundleURL.map { u in
-            activeAudioTargetBundleURL.map { Self.sameBundleURL($0, u) } == true && activeAudioTargetIsNew
-        } ?? false)
-        if let u = bundleURL, activeAudioTargetBundleURL.map({ Self.sameBundleURL($0, u) }) == true {
-            activeAudioTargetBundleURL = nil
-            activeAudioTargetIsNew = false
-        }
-        if let ab = activeBundle, bundleURL.map({ Self.sameBundleURL(ab.url, $0) }) ?? true {
-            ab.hasRoomTone = true
-            ab.roomToneSpikes = snap.spikes.count
-        }
-        if let u = bundleURL {
-            await finishSideCapture(at: u, succeeded: true, isNew: effectiveIsNew) {
-                $0["has_room_tone"] = true
-            }
-        }
-        await refreshLibrary()
-        if allowDoItAllAdvance && store.doItAll.active && store.mode == .doItAll
-            && store.doItAll.current == .roomTone && !isBackgrounded {
-            advanceDoItAll(skip: false)
-        } else if restoreSession {
-            restoreSessionAfterAudioToolIfNeeded()
         }
     }
 

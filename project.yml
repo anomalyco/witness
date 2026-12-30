@@ -46,7 +46,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: To film your shot, scan rooms, objects, and faces in 3D, and capture lighting probes.
-        NSMicrophoneUsageDescription: To record multi-mic audio, room tone, and acoustic sync for your shot.
+        NSMicrophoneUsageDescription: To record multi-mic audio and acoustic sync for your shot.
         NSMotionUsageDescription: To log camera motion and barometric height while you film.
         NSLocationWhenInUseUsageDescription: To put the sun where it really stood and record compass heading.
         NSSpeechRecognitionUsageDescription: To follow your voice through your script on-device.

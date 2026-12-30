@@ -64,6 +64,39 @@ struct SchemaAndDepthTests {
         #expect(merged.hdri.resolutionWidth == 2048)
     }
 
+    @Test("Saved setups drop retired sound controls and steps without losing the rest of the preset")
+    func legacySoundSetup() throws {
+        var saved = try #require(Setup().dictionary)
+        var sound = try #require(saved["sound"] as? [String: Any])
+        sound["roomToneSeconds"] = 30
+        sound["bluetooth"] = true
+        saved["sound"] = sound
+        saved["doItAllSteps"] = ["take", "roomTone", "cleanPlate"]
+        saved["audioSubmode"] = "roomTone"
+        let json = try JSONSerialization.data(withJSONObject: saved)
+        let decoded = try JSONDecoder().decode(Setup.self, from: json)
+        let merged = try #require(Setup(json: json, over: Setup()))
+
+        let suite = "witness.setup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "witness.simpleControls.v1")
+        defaults.set("go", forKey: "way")
+        defaults.set([["id": "go", "setup": json]], forKey: "ways")
+        for setup in [decoded, merged, Ways(defaults: defaults).setup] {
+            #expect(setup.sound.bluetooth)
+            #expect(setup.doItAllSteps == ["take", "cleanPlate"])
+            let result = try #require(setup.dictionary)
+            #expect(result["doItAllSteps"] as? [String] == ["take", "cleanPlate"])
+            #expect((result["sound"] as? [String: Any])?["roomToneSeconds"] == nil)
+            #expect(result["audioSubmode"] == nil)
+        }
+        for name in ["roomTone", "roomtone"] {
+            let mode = try JSONDecoder().decode(AudioSubmode.self, from: JSONEncoder().encode(name))
+            #expect(mode == .wild)
+        }
+    }
+
     @Test("Restored presets bound camera dimensions, exposure, script and capture controls")
     func restoredSetupBounds() throws {
         let suite = "witness.setup.\(UUID().uuidString)"
@@ -72,7 +105,7 @@ struct SchemaAndDepthTests {
         let data = Data("""
         {"back":{"width":4000000000,"height":4000000000,"fps":1e300},
          "light":{"speed":1e300,"mains":9223372036854775807,"distance":-10,"evBias":-1e20,"kelvin":1e20},
-         "script":{"size":1e20,"pace":-1e20},"sound":{"roomToneSeconds":9223372036854775807},
+         "script":{"size":1e20,"pace":-1e20},"sound":{"volume":1e20},
          "hdri":{"resolutionWidth":9223372036854775807},"screen":{"countdown":9223372036854775807}}
         """.utf8)
         defaults.set(true, forKey: "witness.simpleControls.v1")
@@ -85,7 +118,7 @@ struct SchemaAndDepthTests {
         #expect(restored.light.speed == 100_000 && restored.light.mains == 0 && restored.light.distance == 0)
         #expect(restored.light.evBias == -2 && restored.light.kelvin == 9500)
         #expect(restored.script.size == 56 && restored.script.pace == 100)
-        #expect(restored.sound.roomToneSeconds == 30)
+        #expect(restored.sound.volume == 1)
         #expect(restored.hdri.resolutionWidth == 4096 && restored.screen.countdown == 10)
 
         let partial = Data(#"{"back":{"height":1.5,"fps":-1},"screen":{"countdown":5},"script":{"size":-1}}"#.utf8)
@@ -508,7 +541,8 @@ struct SchemaAndDepthTests {
         #expect(bundles[0].slateCode == "SC04-A T2")
         #expect(bundles[0].health == .clean)
         #expect(bundles[0].flagged == true)
-        #expect(bundles[0].hasHDRI && bundles[0].hasMesh && bundles[0].hasDepth && bundles[0].hasRoomTone && bundles[0].hasIR && bundles[0].hasCleanPlate && bundles[0].hasSurvey)
+        #expect(bundles[0].hasHDRI && bundles[0].hasMesh && bundles[0].hasDepth && bundles[0].hasIR && bundles[0].hasCleanPlate && bundles[0].hasSurvey)
+        #expect(bundles.map(\.hasRoomTone) == [false, true, false])
         #expect(bundles[1].slateCode == "SC04-B T1")
         #expect(bundles[1].health == .warn)
         #expect(bundles[2].slateCode == "SC03-C T4")
@@ -529,6 +563,11 @@ struct SchemaAndDepthTests {
             let info = try #require(SafeJSON.readDictionary(from: b.url.appending(path: "info.json")))
             #expect(info["format"] as? String == "witness")
             #expect(info["version"] as? Int == 2)
+            let legacy = b.slateCode == "SC04-B T1"
+            #expect((info["has_room_tone"] as? Bool) == (legacy ? true : nil))
+            for path in ["audio/room_tone.wav", "audio/room_tone.json"] {
+                #expect(FileManager.default.fileExists(atPath: b.url.appending(path: path).path) == legacy)
+            }
             let mr = await ManifestEngine.verify(for: b.url)
             #expect(mr.state == .valid, "Manifest mismatch in \(b.name): \(mr.mismatchedFiles) \(mr.missingFiles) \(mr.extraFiles)")
         }

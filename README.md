@@ -11,7 +11,7 @@ Witness records video along with lens values for every frame, depth, camera path
 - **Camera:** HEVC and ProRes in Apple Log 2, Apple Log, HLG BT.2020 or Rec.709. Dual mode records the front and rear cameras at once. Intrinsics, exposure, ISO, lens position and white balance are logged for every frame, and dropped frames are listed with a reason.
 - **Depth and 3D:** LiDAR depth and room mesh, live ARKit camera tracking, RoomPlan, Object Capture, and TrueDepth face scans with 52 blendshapes.
 - **Sensors:** 100 Hz attitude, gyroscope, accelerometer, magnetometer, barometric height, compass heading and sun position.
-- **Sound:** First-order ambisonics on supported iPhones, 48 kHz 24-bit stems, room tone, wild tracks and impulse responses.
+- **Sound:** First-order ambisonics on supported iPhones, 48 kHz 24-bit stems, wild tracks and impulse responses.
 - **Light and plates:** Guided 14-position bracketed HDRI to OpenEXR and Radiance HDR, clean plates, chart and ball stills, and a flicker analyzer.
 - **Set tools:** Timecode slate with an audio sync tone, on-screen tracking markers, AR ruler, lens calibration, A-Cam report, voice-following teleprompter and practical light.
 - **Monitoring:** Metal histogram, waveform and RGB parade, false color, zebras, focus peaking and `.cube` LUTs.
@@ -59,7 +59,7 @@ A recording holds only the parts you captured:
 ├── lenses.json             intrinsics and distortion
 ├── take/                   video, per-frame data, depth and drops
 ├── scan/                   mesh, depth, camera path, room, object and face
-├── audio/                  stems, ambisonics, room tone and impulse responses
+├── audio/                  stems, ambisonics, wild tracks and impulse responses
 ├── hdri/                   env.exr and env.hdr
 ├── plates/                 clean plates and chart stills
 ├── slate/

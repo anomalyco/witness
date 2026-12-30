@@ -5,9 +5,7 @@ import SwiftUI
 @MainActor
 extension WitnessStore {
     var vfIsAudioCaptureActive: Bool {
-        roomTone.phase == .countdown
-            || roomTone.phase == .recording
-            || isRecordingWildTrack
+        isRecordingWildTrack
             || irSnapshot.phase == .armed
             || irSnapshot.phase == .capturing
             || irSnapshot.phase == .analyzing
@@ -539,7 +537,6 @@ struct GuidedStepsView: View {
         case .hdri: "Capture the light"
         case .take: "Film the take"
         case .cleanPlate: "Clean plate"
-        case .roomTone: "Room tone"
         }
         return "\(state.currentIndex + 1) of \(state.steps.count) · \(name)"
     }
@@ -551,7 +548,6 @@ struct GuidedStepsView: View {
         case .hdri: "Stand where your subject will be."
         case .take: nil
         case .cleanPlate: "Clear the frame and hold steady."
-        case .roomTone: "Keep everyone quiet for a few seconds."
         }
     }
 }
@@ -1001,8 +997,6 @@ struct RecordButton: View {
         /// White core with progress around it.
         case photoProgress(Double)
         case stop
-        /// Red square with progress around it.
-        case stopProgress(Double)
         /// Everything is captured; the next press finishes.
         case finish
         case wait(label: String)
@@ -1014,7 +1008,7 @@ struct RecordButton: View {
 
     private var progress: Double? {
         switch look {
-        case .photoProgress(let p), .stopProgress(let p): min(max(p.isFinite ? p : 0, 0), 1)
+        case .photoProgress(let p): min(max(p.isFinite ? p : 0, 0), 1)
         case .finish: 1
         case .record, .photo, .stop, .wait: nil
         }
@@ -1022,7 +1016,7 @@ struct RecordButton: View {
 
     private var isStop: Bool {
         switch look {
-        case .stop, .stopProgress: true
+        case .stop: true
         case .record, .photo, .photoProgress, .finish, .wait: false
         }
     }
@@ -1034,7 +1028,7 @@ struct RecordButton: View {
 
     private var coreColor: Color {
         switch look {
-        case .record, .stop, .stopProgress: WT.tally
+        case .record, .stop: WT.tally
         case .photo, .photoProgress, .finish: .white
         case .wait: .white.opacity(0.14)
         }
@@ -1044,7 +1038,7 @@ struct RecordButton: View {
         switch look {
         case .record: "Record"
         case .photo, .photoProgress: "Take photo"
-        case .stop, .stopProgress: "Stop"
+        case .stop: "Stop"
         case .finish: "Finish"
         case .wait(let label): label
         }
@@ -1189,7 +1183,6 @@ struct ShutterDockView: View {
 
     private var isAudioStep: Bool {
         store.mode == .audio
-            || (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
     }
 
     private var isPhotoMode: Bool {
@@ -1253,10 +1246,6 @@ struct ShutterDockView: View {
     }
 
     private var audioLook: RecordButton.Look {
-        if store.roomTone.phase == .recording || store.roomTone.phase == .countdown {
-            let target = store.roomTone.targetSeconds
-            return .stopProgress(target > 0 ? store.roomTone.elapsedSeconds / target : 0)
-        }
         if store.isRecordingWildTrack || store.irSnapshot.phase == .armed || store.irSnapshot.phase == .capturing {
             return .stop
         }

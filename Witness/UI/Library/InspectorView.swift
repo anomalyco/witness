@@ -245,11 +245,10 @@ struct InspectorView: View {
             Button("Browse Files", systemImage: "folder") {
                 router.openFiles(currentBundle)
             }
-            Menu("Add to This Take", systemImage: "plus") {
-                if (store.gear.laser || store.isSimulated) && !BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: currentBundle.url) {
+            if (store.gear.laser || store.isSimulated) && !BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: currentBundle.url) {
+                Menu("Add to This Take", systemImage: "plus") {
                     Button("3D Scan", systemImage: "cube", action: addScan)
                 }
-                Button("Room Tone", systemImage: "waveform", action: addRoomTone)
             }
             Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") {
                 router.openOffload(currentBundle)
@@ -302,15 +301,6 @@ struct InspectorView: View {
             await Task.yield()
             backend?.startAppendCapture(into: target, mode: .scan, submode: ScanSubmode.lidar.rawValue)
         }
-    }
-
-    /// Opens the sound sheet with this take as its target. The camera's mode stays as it is.
-    private func addRoomTone() {
-        notes.flush()
-        closePlayback()
-        store.backend?.selectAudioSubmode(.roomTone)
-        store.appendTarget = currentBundle
-        router.openSheet(.audio)
     }
 
     // MARK: - Preview

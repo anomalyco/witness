@@ -299,7 +299,6 @@ extension Setup {
         sound.bluetooth = old.sound.bluetooth
         sound.windNoiseRemoval = old.sound.windNoiseRemoval
         sound.foaFlipX = old.sound.foaFlipX
-        sound.roomToneSeconds = old.sound.roomToneSeconds
     }
 
     /// Resets every control that no longer has a switch, so nobody keeps a hidden value.

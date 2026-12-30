@@ -129,13 +129,14 @@ struct ToolsMenuSheet: View {
     private var guidedSet: Tool {
         Tool(
             id: "tools.guided", title: ToolCapture.guidedSet.title,
-            detail: "Scan, light, take, plate, and sound", symbol: "list.bullet.clipboard"
+            detail: store.doItAll.availableSteps(for: store.gear).map(\.label).joined(separator: ", "),
+            symbol: "list.bullet.clipboard"
         ) { begin(.guidedSet) }
     }
 
     private var audio: Tool {
         Tool(
-            id: "tools.audio", title: "Room Tone & Audio",
+            id: "tools.audio", title: "Sound",
             symbol: "waveform", value: store.audioRoute.isExternal ? store.audioRoute.inputName : nil
         ) { router.openSheet(.audio) }
     }

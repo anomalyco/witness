@@ -66,11 +66,16 @@ enum HDRISubmode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum AudioSubmode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case roomTone = "roomtone", wild, ir, console
+    case wild, ir, console
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AudioSubmode(rawValue: raw) ?? .wild
+    }
+
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .roomTone: "Room Tone"
         case .wild: "Wild Track"
         case .ir: "Clap IR"
         case .console: "Mics"
@@ -79,15 +84,14 @@ enum AudioSubmode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
-    case scan, hdri, take, cleanPlate, roomTone
+    case scan, hdri, take, cleanPlate
     var id: String { rawValue }
     var label: String {
         switch self {
         case .scan: "3D Scan"
-        case .hdri: "HDRI Probe"
+        case .hdri: "HDRI"
         case .take: "Take"
         case .cleanPlate: "Clean Plate"
-        case .roomTone: "Room Tone"
         }
     }
     var shortLabel: String {
@@ -96,7 +100,6 @@ enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hdri: "HDRI"
         case .take: "Take"
         case .cleanPlate: "Plate"
-        case .roomTone: "Tone"
         }
     }
     var instruction: String {
@@ -105,7 +108,6 @@ enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hdri: "Capture the lighting dome from the subject's spot."
         case .take: "Frame the shot and roll. Tap to drop VFX markers."
         case .cleanPlate: "Clear the frame and hold steady for a matched plate."
-        case .roomTone: "Stay quiet while recording the room's noise floor."
         }
     }
 }
@@ -121,6 +123,12 @@ struct DoItAllState: Equatable, Sendable {
 
     var current: DoItAllStep? { steps.indices.contains(currentIndex) ? steps[currentIndex] : nil }
     var isFinished: Bool { active && currentIndex >= steps.count }
+
+    func availableSteps(for gear: Gear) -> [DoItAllStep] {
+        let requested = steps.isEmpty ? DoItAllStep.allCases : steps
+        let available = requested.filter { $0 != .scan || gear.supports(.lidar) }
+        return available.isEmpty ? [.take] : available
+    }
 }
 
 /// Exclusive hardware camera/session owner (ARKit, AVCapture, ObjectCapture, RoomPlan never overlap).
@@ -381,7 +389,6 @@ struct PostTakeBanner: Equatable, Identifiable, Sendable {
     var health: TakeHealth
     var verdict: Verdict?
     var offerScanAfter: Bool = false
-    var offerRoomTone: Bool = false
     var expiresAt: Date = Date().addingTimeInterval(8)
     var scriptID: String? = nil
     var scriptTitle: String? = nil
@@ -472,7 +479,7 @@ struct SunPositionInfo: Codable, Equatable, Sendable {
     var trueHeadingDeg: Double?
 }
 
-// MARK: - Audio, Room Tone, Wild Track & IR
+// MARK: - Audio, Wild Track & IR
 
 enum AudioDistinctness: String, Codable, Sendable {
     case distinct
@@ -1007,7 +1014,7 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         case .colmap3DGS: "Photos and camera positions for COLMAP tools"
         case .hdriEXR: "Full-range 360° lighting"
         case .hdriHDR: "360° lighting for older apps"
-        case .audioStems: "Every microphone, room tone and room echo"
+        case .audioStems: "Every microphone, wild tracks and room echo"
         case .rawZip: "Every file from this recording"
         case .blenderZip: "Video, camera, 3D scan, lighting and sound"
         case .afterEffectsZip: "Video, camera and sound, with a setup script"
@@ -1144,7 +1151,7 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var hasMesh: Bool
     var hasDepth: Bool
     var hasHDRI: Bool
-    var hasRoomTone: Bool
+    var hasRoomTone: Bool = false
     var hasIR: Bool
     var hasCleanPlate: Bool
     var hasSurvey: Bool

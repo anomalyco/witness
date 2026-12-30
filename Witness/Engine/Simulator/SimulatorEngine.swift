@@ -52,11 +52,6 @@ final class SimulatorEngine {
     private var objectDir: URL?
     private var roomPlanTask: Task<Void, Never>?
     private var roomPlanDir: URL?
-    private var roomToneTask: Task<Void, Never>?
-    private var roomToneTargetS: Double = 15
-    private var roomToneDir: URL?
-    private var roomToneBundleName: String?
-    private var roomToneDiscard = false
     private var wildTask: Task<Void, Never>?
     private var wildStartHost: Double = 0
     private var wildDir: URL?
@@ -74,7 +69,6 @@ final class SimulatorEngine {
     private var simAWBManualLock = false
 
     var onScanCovered: (() -> Void)?
-    var onRoomToneFinished: ((RoomToneSnapshot, URL?) -> Void)?
     var onWildTrackFinished: ((WildTrackInfo, URL?) -> Void)?
     var onIRFinished: ((IRSnapshot, URL?) -> Void)?
     var onObjectCaptureFinished: ((URL?) -> Void)?
@@ -790,71 +784,7 @@ final class SimulatorEngine {
         return img
     }
 
-    // MARK: - Simulated Room Tone, Wild Track & IR
-
-    func startRoomTone(seconds: Int, audioDir: URL, bundleName: String) {
-        roomToneTask?.cancel()
-        roomToneTargetS = Double(max(3, seconds))
-        roomToneDir = audioDir
-        roomToneBundleName = bundleName
-        roomToneDiscard = false
-        let analyzer = RoomToneAnalyzer(sampleRate: 48_000, targetSeconds: roomToneTargetS)
-        store.roomTone = RoomToneSnapshot(phase: .countdown, countdownRemaining: 3, targetSeconds: roomToneTargetS, attachedBundleName: bundleName)
-
-        roomToneTask = Task { @MainActor [weak self] in
-            for c in [3, 2, 1] {
-                guard let self, !Task.isCancelled else { return }
-                self.store.roomTone.countdownRemaining = c
-                try? await Task.sleep(for: .milliseconds(350))
-            }
-            guard let self, !Task.isCancelled else { return }
-            var allSamples: [Float] = []
-            var elapsed = 0.0
-            var seed: UInt64 = 700
-            while !Task.isCancelled && elapsed < self.roomToneTargetS {
-                seed += 1
-                let chunk = StudioSceneRenderer.makeRoomTone(sampleRate: 48_000, duration: 0.1, spikeAtS: nil, seed: seed)
-                allSamples.append(contentsOf: chunk)
-                analyzer.process(chunk)
-                elapsed += 0.1
-                var snap = analyzer.snapshot(phase: .recording)
-                snap.targetSeconds = self.roomToneTargetS
-                snap.attachedBundleName = bundleName
-                self.store.roomTone = snap
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard !Task.isCancelled else { return }
-            guard !self.roomToneDiscard, !allSamples.isEmpty else {
-                self.store.roomTone = RoomToneSnapshot(phase: .idle)
-                return
-            }
-            try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
-            let wavURL = audioDir.appending(path: "room_tone.wav")
-            try? StreamingWAVWriter.writeWAV(url: wavURL, planar: [allSamples], sampleRate: 48_000, bitDepth: 24)
-            var done = analyzer.snapshot(phase: .done)
-            done.savedPath = "audio/room_tone.wav"
-            done.attachedBundleName = bundleName
-            try? SafeJSON.writeEncodable(done, to: audioDir.appending(path: "room_tone.json"))
-            self.store.roomTone = done
-            self.onRoomToneFinished?(done, audioDir.deletingLastPathComponent())
-        }
-    }
-
-    func extendRoomTone(by seconds: Int) {
-        roomToneTargetS += Double(max(1, seconds))
-        store.roomTone.targetSeconds = roomToneTargetS
-    }
-
-    func stopRoomTone(discard: Bool) {
-        roomToneDiscard = discard
-        if discard {
-            roomToneTask?.cancel()
-            roomToneTask = nil
-            store.roomTone = RoomToneSnapshot(phase: .idle)
-        } else {
-            roomToneTargetS = 0 // ends loop cleanly and saves what was captured
-        }
-    }
+    // MARK: - Simulated Wild Track & IR
 
     func startWildTrack(tag: String, note: String, audioDir: URL) {
         wildDir = audioDir

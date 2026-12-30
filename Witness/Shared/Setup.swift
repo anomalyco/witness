@@ -120,8 +120,6 @@ struct Setup: Codable, Equatable, Sendable {
         /// Sync chirp/beep for external camera alignment (0.35 s 1->6 kHz sweep).
         var beep = true
         var volume = 0.85
-        /// Default room-tone duration in seconds (10, 15, 30).
-        var roomToneSeconds = 15
     }
 
     struct Look: Codable, Equatable, Sendable {
@@ -271,8 +269,24 @@ struct Setup: Codable, Equatable, Sendable {
     var screen = Screen()
     var files = Files()
     var hdri = HDRI()
-    /// Ordered enabled step rawValues for guided "Do It All" workflow.
-    var doItAllSteps: [String] = ["scan", "hdri", "take", "cleanPlate", "roomTone"]
+
+    /// Keep the ordered array of raw values on disk, ignoring steps retired since the preset was saved.
+    @propertyWrapper
+    struct GuidedSteps: Codable, Equatable, Sendable {
+        var wrappedValue = DoItAllStep.allCases.map(\.rawValue)
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            wrappedValue = try [String](from: decoder).filter { DoItAllStep(rawValue: $0) != nil }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try wrappedValue.encode(to: encoder)
+        }
+    }
+
+    @GuidedSteps var doItAllSteps: [String]
 
     init(_ change: (inout Setup) -> Void = { _ in }) { change(&self) }
     func with(_ change: (inout Setup) -> Void) -> Setup { var s = self; change(&s); return s }
@@ -340,7 +354,6 @@ struct Setup: Codable, Equatable, Sendable {
         if ![0, 50, 60].contains(light.mains) { light.mains = 0 }
         sound.inputGain = sound.inputGain < 0 ? -1 : clamp(sound.inputGain, 0...1)
         sound.volume = clamp(sound.volume, 0...1)
-        sound.roomToneSeconds = min(30, max(10, sound.roomToneSeconds))
         scan.keyframeMinSpacingM = clamp(scan.keyframeMinSpacingM, 0.02...10)
         scan.keyframeMinAngleDeg = clamp(scan.keyframeMinAngleDeg, 1...180)
         script.size = clamp(script.size, 18...56)

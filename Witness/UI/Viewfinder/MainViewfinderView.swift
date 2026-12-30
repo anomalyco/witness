@@ -50,7 +50,6 @@ struct MainViewfinderView: View {
 
     private var isAudioStage: Bool {
         store.mode == .audio
-            || (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
     }
 
     private var isGuidedStep: (scan: Bool, light: Bool, plate: Bool) {
@@ -898,9 +897,7 @@ struct MainViewfinderView: View {
         AudioModeStageView(
             store: store,
             router: router,
-            attachTarget: store.appendTarget,
-            isEmbeddedInSheet: false,
-            submodeOverride: store.mode == .doItAll ? .roomTone : nil
+            attachTarget: store.appendTarget
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
