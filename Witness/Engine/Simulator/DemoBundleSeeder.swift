@@ -678,7 +678,7 @@ enum StudioSceneRenderer {
     }
 }
 
-/// Seeds 3 genuine, schema-valid `.witness` v2.1 demo bundles in Simulator `Documents/`.
+/// Seeds 3 genuine, schema-valid `.witness` v2.2 demo bundles in Simulator `Documents/`.
 /// Fast (< 3 s total) and idempotent (skips existing complete demo bundles unless `force == true`).
 actor DemoBundleSeeder {
     static let shared = DemoBundleSeeder()
@@ -844,7 +844,8 @@ actor DemoBundleSeeder {
                                           beatTimestamps: timestamps, capturedAt: date)
             try BundleLibrary.writeScriptSnapshot(snapshot, in: dir)
             var info: [String: Any] = [
-                "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+                "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+                "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
                 "bundle_id": UUID().uuidString, "date": SafeJSON.isoString(date), "mode": "Take",
                 "main": "phone front", "main_video": "take/face.mov", "parts": ["take"],
                 "seconds": seconds, "take_seconds": seconds, "health": "CLEAN",
@@ -1142,7 +1143,9 @@ actor DemoBundleSeeder {
         SafeJSON.write(takeInfo, to: takeDir.appending(path: "info.json"))
 
         let rootInfo: [String: Any] = [
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
+            "monitor_look": Setup.Screen(look: .customLUT, customLUT: BuiltInLook.filmic.filename).monitorLook(),
             "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "phone front", "main_video": "take/face.mov",
             "main_camera": "iPhone 18 Pro front camera", "main_lens": "",
@@ -1339,7 +1342,8 @@ actor DemoBundleSeeder {
         ], to: takeDir.appending(path: "info.json"))
 
         SafeJSON.write([
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
             "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "other camera",
             "main_camera": "Sony a6700", "main_lens": "Sony 15mm f/1.4 G",
@@ -1452,7 +1456,8 @@ actor DemoBundleSeeder {
         ], to: takeDir.appending(path: "info.json"))
 
         SafeJSON.write([
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
             "bundle_id": bundleID, "main": "phone front", "main_video": "take/face.mov",
             "main_camera": "iPhone 18 Pro front camera", "main_lens": "",
             "mode": "Dual", "wanted": "take", "format_summary": "4K 60 · HLG",

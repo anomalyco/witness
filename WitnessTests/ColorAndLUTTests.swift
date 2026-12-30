@@ -675,4 +675,75 @@ struct ColorAndLUTTests {
             #expect(BuiltInLook(filename: candidate) == nil, "Expected nil for \(candidate)")
         }
     }
+
+    @Test("Stored LUT identifiers distinguish generated looks, imported files and missing looks")
+    func storedLUTSources() {
+        for look in BuiltInLook.allCases {
+            #expect(LUTLibrary.resolve(filename: look.filename) == .builtIn(look))
+        }
+        for name in ["Filmic.cube", "builtin_filmic.cube", "builtin:filmic.cube", "Film.CUBE"] {
+            #expect(LUTLibrary.resolve(filename: name) == .imported(name))
+        }
+        for name in ["", "builtin:", "builtin:nope", "filmic", "../Film.cube"] {
+            #expect(LUTLibrary.resolve(filename: name) == .missing)
+        }
+    }
+
+    @Test("Each feed resolves its own encoding and a file title cannot select a generated look")
+    func monitorFeedEncodings() throws {
+        let hub = LiveFrameHub()
+        let look = BuiltInLook.filmic
+        hub.setMonitorLUT(look.cube(for: .appleLog), source: .builtIn(look))
+        for space: ColorDescriptor.Space in [.rec709, .hlgBT2020, .appleLog, .appleLog2, .rec709] {
+            #expect(hub.monitorLUT(for: space) == look.cube(for: space))
+        }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "witness-lut-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "builtin:filmic.cube")
+        try Data("TITLE \"builtin:filmic\"\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n".utf8).write(to: url)
+        let library = LUTLibrary(directory: dir.appending(path: "LUTs"))
+        let item = try library.importLUT(from: url)
+        #expect(!item.filename.contains(":"))
+        let file = try #require(library.load(filename: item.filename))
+        #expect(file.title == look.filename)
+        hub.setMonitorLUT(file, source: LUTLibrary.resolve(filename: item.filename))
+        #expect(hub.monitorLUT(for: .appleLog2) == file)
+        library.delete(item)
+        #expect(library.load(filename: item.filename) == nil)
+        hub.setMonitorLUT(nil)
+        #expect(hub.monitorLUT(for: .rec709) == nil)
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("A selected built-in survives preset storage, reloads through applySetup and clears like a file")
+    @MainActor
+    func selectBuiltInLook() async throws {
+        let suite = "witness-looks-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.setup.files.ntpSync = false
+        let backend = LiveWitnessBackend(store: store, projectDefaults: defaults)
+        store.backend = backend
+        let deadline = ContinuousClock.now + .seconds(10)
+        backend.selectLUT(filename: "builtin:filmic")
+        while store.setup.screen.look != .customLUT && .now < deadline { await Task.yield() }
+        let restored = Ways(defaults: defaults).setup
+        #expect(restored.screen.look == .customLUT)
+        #expect(restored.screen.customLUT == "builtin:filmic")
+        #expect(store.frameHub.currentLUT().0?.title == "Filmic")
+        backend.selectLUT(filename: nil)
+        #expect(store.setup.screen.look == .rec709 && store.setup.screen.customLUT.isEmpty)
+        #expect(store.frameHub.currentLUT().0 == nil)
+        store.setup = restored
+        while store.frameHub.currentLUT().0 == nil && .now < deadline { await Task.yield() }
+        #expect(store.frameHub.currentLUT().0?.title == "Filmic")
+        backend.selectLUT(filename: "builtin:nope")
+        while store.setup.screen.look == .customLUT && .now < deadline { await Task.yield() }
+        #expect(store.setup.screen.look == .rec709 && store.setup.screen.customLUT.isEmpty)
+        #expect(store.frameHub.currentLUT().0 == nil)
+    }
+    #endif
 }

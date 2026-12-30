@@ -302,7 +302,7 @@ enum TakeRecovery {
         }
         info["format"] = "witness"
         info["version"] = 2
-        info["schema_minor"] = 1
+        info["schema_minor"] = BundleLibrary.schemaMinor
         info["app_version"] = "2.0"
         if info["bundle_id"] == nil {
             info["bundle_id"] = beginFields["bundle_id"] ?? UUID().uuidString

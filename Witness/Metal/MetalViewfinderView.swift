@@ -1036,6 +1036,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     private var fallbackDepthTextures: [MTLTexture?] = [nil, nil]
     private var fallbackDepthScratch: [UInt16] = []
     private var uploadedLUTVersion: UInt64?
+    private var uploadedLUTSpace: ColorDescriptor.Space?
     private var activeLUT3D: MTLTexture?
     private var activeLUT1D: MTLTexture?
     private var activeLUTKind: UInt32 = 0
@@ -1368,7 +1369,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
             let liveFrame = clearOnly ? nil : (config.isSecondary ? snap.frameHub.latestSecondary() : snap.frameHub.latestPrimary())
             if !clearOnly {
                 syncLiveFramePresence(hasFrame: liveFrame != nil, isSimulated: config.isSimulated)
-                syncLUT(from: snap.frameHub, device: resources.device)
+                syncLUT(from: snap.frameHub, space: liveFrame?.color.space ?? resolved.simSpace, device: resources.device)
             }
 
             if liveFrame == nil, lastWrappedFormat != 0 {
@@ -2119,10 +2120,12 @@ private final class ViewfinderRenderer: @unchecked Sendable {
 
     // MARK: - Custom .cube LUT Upload (renderQueue only)
 
-    private func syncLUT(from hub: LiveFrameHub, device: MTLDevice) {
-        let (lut, version) = hub.currentLUT()
-        guard version != uploadedLUTVersion else { return }
+    private func syncLUT(from hub: LiveFrameHub, space: ColorDescriptor.Space, device: MTLDevice) {
+        let version = hub.currentLUT().1
+        guard version != uploadedLUTVersion || space != uploadedLUTSpace else { return }
         uploadedLUTVersion = version
+        uploadedLUTSpace = space
+        let lut = hub.monitorLUT(for: space)
 
         activeLUT3D = nil
         activeLUT1D = nil

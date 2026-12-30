@@ -67,6 +67,8 @@ final class LiveWitnessBackend: WitnessBackend {
         var lastMeasuredTime: Double = 0
         var scriptSnapshot: ScriptSnapshot? = nil
         var existingInfo: [String: Any]
+        var deviceCapabilities: [String: Bool]?
+        var monitorLook: [String: Any]?
         var wasDaylight: Bool = false
         var mainStream: String?
         var takeStartHost: Double?
@@ -4341,6 +4343,13 @@ final class LiveWitnessBackend: WitnessBackend {
         "take/ride.csv",
         "take/said.json",
         "take/practical_light.json",
+        "take/feature_points.ply",
+        "take/planes.json",
+        "scan/feature_points.ply",
+        "scan/planes.json",
+        "take/room_disparity.bin",
+        "take/room_disparity.csv",
+        "take/room_disparity_camera.json",
     ]
 
     private static func snapshotPartSidecarFiles(in bundleURL: URL, scan: BundleLibrary.CaptureOutput? = nil) -> Set<String> {
@@ -4960,7 +4969,8 @@ final class LiveWitnessBackend: WitnessBackend {
         let url = try SafeJSON.createBundleFolder(in: resolved.url)
         let bid = UUID().uuidString
         var info: [String: Any] = [
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": store.gear.deviceCapabilities(),
             "bundle_id": bid, "main": "", "mode": modeName, "wanted": part,
             "parts": [part], "scan": "none", "seconds": 0.0, "dropped": 0,
             "health": HealthGrade.clean.rawValue, "health_issues": [[String: Any]](),
@@ -5001,7 +5011,9 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private func touchBundleFlags(at url: URL, syncManifest: Bool = true, forceGenerate: Bool = false, mutate: (inout [String: Any]) -> Void) {
         let infoURL = url.appending(path: "info.json")
-        var info = SafeJSON.readDictionary(from: infoURL) ?? ["format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0"]
+        var info = SafeJSON.readDictionary(from: infoURL) ?? ["format": "witness", "version": 2, "app_version": "2.0"]
+        info["schema_minor"] = BundleLibrary.schemaMinor
+        if info["device_capabilities"] == nil { info["device_capabilities"] = store.gear.deviceCapabilities() }
         mutate(&info)
         SafeJSON.write(info, to: infoURL)
         guard syncManifest else { return }
@@ -5168,7 +5180,11 @@ final class LiveWitnessBackend: WitnessBackend {
 
         info["format"] = "witness"
         info["version"] = 2
-        info["schema_minor"] = 1
+        info["schema_minor"] = BundleLibrary.schemaMinor
+        if info["device_capabilities"] == nil {
+            b.deviceCapabilities = b.deviceCapabilities ?? store.gear.deviceCapabilities()
+            info["device_capabilities"] = b.deviceCapabilities
+        }
         info["app_version"] = "2.0"
         info["bundle_id"] = b.bundleID
         info["main"] = b.mainKind
@@ -5197,6 +5213,13 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         if !b.isAppend || info["main_lens"] == nil {
             info["main_lens"] = b.mainKind == "other camera" ? (s.files.lens.isEmpty ? store.acam.lensModel : s.files.lens) : ""
+        }
+        // Snapshot at take start. A scan or sound append keeps the original take's look.
+        if b.takeStartHost != nil {
+            b.monitorLook = b.monitorLook ?? s.screen.monitorLook(lutTitle: store.frameHub.currentLUT().0?.title)
+            info["monitor_look"] = b.monitorLook
+        } else {
+            b.monitorLook = nil
         }
         if b.parts.contains("take") {
             if b.mainKind == "phone front" { info["main_video"] = "take/face.mov" }
@@ -7323,7 +7346,7 @@ final class LiveWitnessBackend: WitnessBackend {
         lutLoadGeneration &+= 1
         let gen = lutLoadGeneration
         if filename.isEmpty {
-            store.frameHub.setLUT(nil)
+            store.frameHub.setMonitorLUT(nil)
             if updateLook {
                 suppressApplySetup = true
                 store.updateSetup { s in
@@ -7335,12 +7358,18 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         let lib = lutLibrary
+        let source = LUTLibrary.resolve(filename: filename)
+        let space = monitorSpace
         Task.detached(priority: .userInitiated) { [weak self] in
-            let lut = lib.load(filename: filename)
+            let lut: CubeLUT? = switch source {
+            case .builtIn(let look): look.cube(for: space)
+            case .imported(let file): lib.load(filename: file)
+            case .missing: nil
+            }
             await MainActor.run { [weak self] in
                 guard let self, self.lutLoadGeneration == gen else { return }
                 if !updateLook && self.store.setup.screen.customLUT != filename { return }
-                self.store.frameHub.setLUT(lut)
+                self.store.frameHub.setMonitorLUT(lut, source: source)
                 if updateLook {
                     self.suppressApplySetup = true
                     self.store.updateSetup { s in
@@ -7572,7 +7601,12 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func makePlaybackComposition(for video: VideoStreamRef, look: Setup.Screen.PreviewLook) async -> AVVideoComposition? {
-        let lut = look == .customLUT ? store.frameHub.currentLUT().0 : nil
+        let lut: CubeLUT?
+        if look == .customLUT, case .builtIn(let builtIn) = LUTLibrary.resolve(filename: store.setup.screen.customLUT) {
+            lut = await Task.detached(priority: .userInitiated) { builtIn.cube(for: video.colorSpace) }.value
+        } else {
+            lut = look == .customLUT ? store.frameHub.currentLUT().0 : nil
+        }
         return await VideoDeveloper.shared.makePlaybackComposition(for: video, look: look, lut: lut)
     }
 

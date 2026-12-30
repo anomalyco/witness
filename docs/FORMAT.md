@@ -1,16 +1,16 @@
-# `.witness` recording format 2.1
+# `.witness` recording format 2.2
 
 A recording is a directory with the `.witness` extension. Paths below are relative to its root. A bundle can contain a take, a scan, or just one or more supporting captures. Inspect `info.json` and check which files exist before opening a stream.
 
 ## Identification and compatibility
 
-The root `info.json` identifies the format. Version 2.1 uses an integer major version and a separate minor version:
+The root `info.json` identifies the format. Version 2.2 uses an integer major version and a separate minor version:
 
 ```json
 {
   "format": "witness",
   "version": 2,
-  "schema_minor": 1,
+  "schema_minor": 2,
   "app_version": "2.0"
 }
 ```
@@ -23,6 +23,37 @@ The root `info.json` identifies the format. Version 2.1 uses an integer major ve
 - Presence flags include `has_hdri`, `has_ir`, `has_clean_plate`, `has_survey`, `has_object_scan`, `has_room_plan` and `has_face_scan`. Only earlier versions wrote `has_room_tone`.
 
 `journal.jsonl` is an append-only recovery log. Its events include `begin`, `part_start`, `checkpoint`, `marker`, `drop`, `part_end`, `finalize_start` and `committed`. The optional `manifest.sha256.json` contains `schema: 1`, `created_at`, `total_bytes` and `files` entries with `path`, `bytes` and `sha256`. It excludes itself, `.DS_Store` and unfinished `.part` files.
+
+### What changed in 2.2
+
+All additions are optional. A 2.1 reader can ignore the new fields and files. Existing CSV headers and the major version are unchanged.
+
+- Root metadata adds the project, monitor look and device capabilities.
+- Camera records add lens measurements. Depth sidecars add source and capture quality.
+- Tracked takes and scans can include feature points and plane anchors.
+- Rear stereo capture can store **relative disparity** in a separate stream.
+
+### Project, monitor and device
+
+`project_id` is the project identifier (a UUID string for new projects). `project_name` is its name when the recording was linked. These are separate from the script fields.
+
+`monitor_look` describes the viewfinder at the start of a camera take. Sound-only captures omit it. `name` is the display name and `baked` is `false`: the movie retains the camera encoding.
+
+| Example `monitor_look` | Selection |
+| --- | --- |
+| `{"kind":"builtin","id":"filmic","name":"Filmic","baked":false}` | `neutral`, `filmic`, `punch`, `soft`, `warm`, `cool`, `mono` or `bleach` |
+| `{"kind":"shader","id":"rec709","name":"Rec.709","baked":false}` | `rec709`, `agx`, `agxPunchy` or `raw` |
+| `{"kind":"custom","file":"Print-2.cube","name":"Print","baked":false}` | Imported `.cube` file name. The recording does not embed the file. |
+
+Witness generates a 33 × 33 × 33 cube for a built-in look in each input encoding (including SDR Rec.709, HLG, Apple Log and Apple Log 2). Playback uses the recorded stream's encoding.
+
+In a saved setup, both generated and imported looks use `screen.look: "customLUT"`. `screen.customLUT` holds `builtin:<id>` for a generated look or the file name for an import. Use `monitor_look` for the take's selection; a saved file name can remain in the setup while a shader is active.
+
+`device_capabilities` records Boolean hardware capabilities, independent of which streams were enabled. Appending a capture preserves an existing snapshot. For example:
+
+```json
+{"lidar":false,"truedepth":true,"multicam":true,"stereo_depth":true,"apple_log":false,"apple_log_2":false,"variable_aperture":false}
+```
 
 ## Time and coordinates
 
@@ -40,7 +71,7 @@ Each file starts with its header. Every row has exactly the header's field count
 | `imu.csv` | `t,sensor,x,y,z` |
 | `height.csv` | `t,relative_m,pressure_kpa` |
 | `take/frames.csv` | `camera,frame,t,exposure,iso,lens,fx,fy,cx,cy,iso_exact,wb_red,wb_green,wb_blue` |
-| `take/face_depth.csv`, `take/room_depth.csv`, `scan/room_depth*.csv` | `frame,t,offset,bytes,width,height,type` |
+| `take/face_depth.csv`, `take/room_depth*.csv`, `scan/room_depth*.csv`, `take/room_disparity.csv` | `frame,t,offset,bytes,width,height,type` |
 | `take/ride.csv` | `t,travel_m,speed_mps,doors,level,headroom` |
 | `scan/path.csv`, `take/path.csv` | `frame,t,m00,m10,m20,m30,m01,m11,m21,m31,m02,m12,m22,m32,m03,m13,m23,m33,fx,fy,cx,cy,exposure,exposure_offset,tracking,light_lumen,light_kelvin,iso` |
 
@@ -77,13 +108,64 @@ Movies are named for their streams: `take/face.mov`, `take/room.mov` and `take/b
 
 For each camera in `cameras`, `log` is `true` for **both** Apple Log and Apple Log 2. Use `color_space` to distinguish `apple_log`, `apple_log_2`, `hlg_bt2020`, `p3_d65` and `rec709`. HLG uses the `arib-std-b67` transfer tag. Camera metadata can also specify primaries, transfer, YCbCr matrix, range, pixel format, chroma subsampling, bit depth, stabilization, exposure locks, lens and rolling-shutter readout, first and last timestamps, and written, expected and dropped frame counts.
 
+Each camera entry can include `focal_35mm` (35 mm equivalent focal length in millimetres), `fov_deg` (field of view in degrees adjusted for zoom), `min_focus_mm` (minimum focus distance in millimetres) and `aperture_min` and `aperture_max` (f-number bounds, equal for a fixed aperture).
+
 Each depth CSV indexes a matching `.bin`. Read `bytes` bytes starting at byte `offset` and decode **one independent LZFSE stream** including its `bvx$` trailer. The result is `width × height` tightly packed samples in unrotated sensor order, without row padding.
 
-- `take/face_depth.bin` and `take/room_depth.bin`: `f16`, two bytes per pixel, metres.
-- `scan/room_depth.bin`: `f32`, four bytes per pixel, metres.
-- `scan/room_depth_confidence.bin`: `u8`, one byte per pixel, values 0, 1 or 2.
+- AVFoundation `take/face_depth.bin` and `take/room_depth.bin`: `f16`, two bytes per pixel, metres.
+- ARKit `take/room_depth.bin` and `scan/room_depth.bin`: `f32`, four bytes per pixel, metres.
+- `take/room_depth_confidence.bin` and `scan/room_depth_confidence.bin`: `u8`, one byte per pixel, values 0, 1 or 2.
 
 `lenses.json` and `*_depth_camera.json` carry calibration data: `fx`, `fy`, `cx`, `cy`, `reference`, `pixel_mm`, distortion and undistortion tables, distortion center, `extrinsic_columns` (four columns of three values, translation in millimetres) and readout information.
+
+AVFoundation `*_depth_camera.json` can include `source` (`lidar` or `truedepth`), `accuracy` (`absolute` or `relative`), `quality` (`high` or `low`) and `filtered` (Boolean) from the first delivered frame. These fields can appear without calibration if the camera supplies none.
+
+### Rear stereo disparity
+
+**Disparity is relative. Never read it as metres or use its reciprocal as metric depth.** On supported phones without LiDAR, `stereoDepth: true` in the setup requests rear dual-wide capture. Check for the files: the session can fall back to video alone.
+
+- `take/room_disparity.csv` uses `frame,t,offset,bytes,width,height,type`. `frame` starts at zero, `t` is host time and `type` is `disparity_f16`. `take/info.json` counts these frames in `room_disparity_frames`, separately from `room_depth_frames`.
+- `take/room_disparity.bin` uses the same independent LZFSE blocks and byte offsets as depth. Each decoded frame contains `width × height` unfiltered, tightly packed little-endian Float16 samples in sensor order, two bytes per sample. The writer preserves the original sample bits.
+- `take/room_disparity_camera.json` uses the calibration fields above when available, plus `source: "stereo_dual_wide"`, `unit: "1/m"`, `filtered: false` and the reported `accuracy` and `quality` when known. For example, `accuracy: "relative"` describes the scale even though the unit is inverse metres. Treat the stream as relative regardless of the calibration fields.
+
+## ARKit scene geometry
+
+At stop, a tracked take or scan can write two files beside its `path.csv`. Each file is omitted if its collection is empty.
+
+`take/feature_points.ply` and `scan/feature_points.ply` store the latest finite position for each sampled ARKit feature identifier, up to 200,000 identifiers. The UTF-8 header below uses `N` for the decimal vertex count:
+
+```text
+ply
+format binary_little_endian 1.0
+comment metres, same ARKit world space as path.csv
+element vertex N
+property float x
+property float y
+property float z
+end_header
+```
+
+Immediately after the newline following `end_header` are `N` vertices. Each is three little-endian Float32 values (`x`, `y`, `z`), 12 bytes with no padding or identifier.
+
+`take/planes.json` and `scan/planes.json` describe the plane anchors at stop:
+
+```json
+{
+  "space": "arkit_world_y_up_m",
+  "planes": [{
+    "id": "093B59B9-2177-4572-A63A-041772179FE1",
+    "alignment": "horizontal",
+    "classification": "floor",
+    "transform": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-1.5,0,1],
+    "center": [0,0,0],
+    "width": 4.5,
+    "height": 3,
+    "rotation_y": 0
+  }]
+}
+```
+
+`id` is the anchor UUID. `alignment` is `horizontal` or `vertical`. Optional `classification` is `floor`, `wall`, `ceiling`, `table`, `seat`, `window`, `door` or `none`. `transform` maps anchor coordinates to world coordinates (16 numbers, column-major). `center` is local `[x,y,z]` in metres. `width` and `height` are the plane extent in metres; `rotation_y` is its rotation in radians about the anchor's Y axis.
 
 ## Optional captures
 

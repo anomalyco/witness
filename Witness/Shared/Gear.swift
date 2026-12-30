@@ -91,6 +91,18 @@ struct Gear: Codable, Equatable, Sendable {
     var trueDepth: Bool { lens(front: true, "truedepth") != nil }
     var isEmpty: Bool { lenses.isEmpty }
 
+    func deviceCapabilities() -> [String: Bool] {
+        [
+            "lidar": laser,
+            "truedepth": trueDepth,
+            "multicam": supportsMultiCam,
+            "stereo_depth": supportsStereoDepth,
+            "apple_log": lenses.contains { $0.formats.contains { $0.colours.contains(.log) } },
+            "apple_log_2": lenses.contains { $0.formats.contains { $0.colours.contains(.log2) } },
+            "variable_aperture": lenses.contains { $0.apertures.count > 1 },
+        ]
+    }
+
     func zoom(_ name: String) -> String? {
         if let f = lens(front: false, name)?.focalLength35mm, let wf = lens(front: false, "wide")?.focalLength35mm, f > 0, wf > 0 {
             let x = f / wf

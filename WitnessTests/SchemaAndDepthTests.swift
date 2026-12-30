@@ -724,4 +724,58 @@ struct SchemaAndDepthTests {
         #expect(card["unit"] as? String == "1/m")
         #expect(try !FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("room_depth") })
     }
+
+    #if DEBUG || targetEnvironment(simulator)
+    @Test("Device capabilities reflect lens formats and aperture stops on both simulator profiles")
+    func deviceCapabilities() {
+        #expect(Gear.simulatorProfile.deviceCapabilities() == [
+            "lidar": true, "truedepth": true, "multicam": true, "stereo_depth": false,
+            "apple_log": true, "apple_log_2": true, "variable_aperture": true,
+        ])
+        var base = Gear.simulatorBaseProfile
+        #expect(base.deviceCapabilities() == [
+            "lidar": false, "truedepth": true, "multicam": true, "stereo_depth": false,
+            "apple_log": false, "apple_log_2": false, "variable_aperture": false,
+        ])
+        base.supportsStereoDepth = true
+        #expect(base.deviceCapabilities()["stereo_depth"] == true)
+    }
+    #endif
+
+    @Test("Monitor metadata distinguishes a built-in, a shader and a file without baking any look")
+    func monitorLookMetadata() {
+        var screen = Setup.Screen()
+        screen.look = .customLUT
+        screen.customLUT = "builtin:filmic"
+        #expect(NSDictionary(dictionary: screen.monitorLook()).isEqual(to: [
+            "kind": "builtin", "id": "filmic", "name": "Filmic", "baked": false,
+        ]))
+        screen.look = .agx
+        #expect(NSDictionary(dictionary: screen.monitorLook()).isEqual(to: [
+            "kind": "shader", "id": "agx", "name": "AgX", "baked": false,
+        ]))
+        screen.look = .customLUT
+        screen.customLUT = "Print-2.cube"
+        #expect(NSDictionary(dictionary: screen.monitorLook(lutTitle: "Print")).isEqual(to: [
+            "kind": "custom", "file": "Print-2.cube", "name": "Print", "baked": false,
+        ]))
+        #expect(screen.monitorLook()["id"] as? String == "rec709")
+    }
+
+    @Test("The 2.2 writer keeps major version 2 and the library still reads minor 1")
+    func schemaMinorCompatibility() async throws {
+        #expect(BundleLibrary.schemaMinor == 2)
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for minor in [1, BundleLibrary.schemaMinor] {
+            let url = try SafeJSON.createBundleFolder(in: dir)
+            try SafeJSON.writeThrowing([
+                "format": "witness", "version": 2, "schema_minor": minor, "parts": ["take"], "title": "Kitchen",
+            ], to: url.appending(path: "info.json"))
+            let bundle = try #require(BundleLibrary.readBundleSync(at: url))
+            let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+            #expect(detail.schemaVersion == "2.\(minor)")
+            #expect(detail.bundle.title == "Kitchen" && detail.bundle.parts == ["take"])
+        }
+    }
 }

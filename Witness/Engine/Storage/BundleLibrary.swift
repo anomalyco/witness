@@ -2,8 +2,10 @@ import Foundation
 import AVFoundation
 import simd
 
-/// Async off-main-thread scanner, reader, and mutator for v1 and v2.1 `.witness` bundles.
+/// Async off-main-thread scanner, reader, and mutator for v1 and v2 `.witness` bundles.
 enum BundleLibrary {
+    static let schemaMinor = 2
+
     /// Guided scans request a "take", and Mesh and Face share the "scan" part.
     enum CaptureOutput {
         case video, mesh, face
@@ -1976,6 +1978,13 @@ extension BundleLibrary {
         "take/room_depth_camera.json": "Room depth lens",
         "take/room_depth_confidence.bin": "Room depth confidence",
         "take/room_depth_confidence.csv": "Room depth confidence times",
+        "take/room_disparity.bin": "Rear disparity (relative)",
+        "take/room_disparity.csv": "Rear disparity times",
+        "take/room_disparity_camera.json": "Rear disparity lens",
+        "take/feature_points.ply": "Feature points",
+        "take/planes.json": "Planes",
+        "scan/feature_points.ply": "Feature points",
+        "scan/planes.json": "Planes",
         "scan/room_depth.bin": "Scan depth",
         "scan/room_depth.csv": "Scan depth times",
         "scan/room_depth_camera.json": "Scan depth lens",

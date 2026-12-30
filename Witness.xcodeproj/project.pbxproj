@@ -112,6 +112,7 @@
 		AE3C4664386AD0B7C6913C25 /* ExplainerScenesA.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1961E038D3A95389E6C06CD2 /* ExplainerScenesA.swift */; };
 		AED7249BFB967AD8E5006F83 /* AudioSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5278708D3064CEAA0E53F851 /* AudioSheetView.swift */; };
 		B540BADDBDD16B61C021B2BF /* FlickerAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A501F23C7A59DB06D23D6D1 /* FlickerAnalyzer.swift */; };
+		B54EFC0CBFE27B21F24031AF /* LiveWitnessBackend+Monitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91DBAEB0BF483B0EC965DCF0 /* LiveWitnessBackend+Monitor.swift */; };
 		B75C5815842E31CF438E317F /* ColorPipeline.metal in Sources */ = {isa = PBXBuildFile; fileRef = D7334260BF01DE364C2F0D06 /* ColorPipeline.metal */; };
 		B8138658F58E9B404976F8BF /* Explainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29B535F2CB29B57F985E520 /* Explainer.swift */; };
 		BD2FFDD209C1004D415A73C2 /* FeedbackSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E5EA250C631E4D56877032B /* FeedbackSheetView.swift */; };
@@ -221,6 +222,7 @@
 		8D57C9FA9860A4B22D74AABC /* COLMAPExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = COLMAPExporter.swift; sourceTree = "<group>"; };
 		8E795EEFA8EF359B78B7BF09 /* SimulatorEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorEngine.swift; sourceTree = "<group>"; };
 		902964EBBC51F9730E03770A /* ManifestEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManifestEngine.swift; sourceTree = "<group>"; };
+		91DBAEB0BF483B0EC965DCF0 /* LiveWitnessBackend+Monitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LiveWitnessBackend+Monitor.swift"; sourceTree = "<group>"; };
 		95556A1BD00C05CF989FFAA5 /* ScopeOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScopeOverlayView.swift; sourceTree = "<group>"; };
 		966BF33C7F6F5E75643BDDB6 /* FaceStillnessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceStillnessMonitor.swift; sourceTree = "<group>"; };
 		96EACAD7CEEE1B3FB0E6D325 /* ExporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExporterTests.swift; sourceTree = "<group>"; };
@@ -549,6 +551,7 @@
 				D102539320440633E9B1FCE9 /* DropTracker.swift */,
 				673595E098315A0F6F86C989 /* HealthEvaluator.swift */,
 				5DF9C747528C7868E60CCAB6 /* LiveWitnessBackend.swift */,
+				91DBAEB0BF483B0EC965DCF0 /* LiveWitnessBackend+Monitor.swift */,
 				BD090C1FCBC723394CBF172A /* LiveWitnessBackend+Projects.swift */,
 				43163FD5F777DA53D87684F4 /* SessionCoordinator.swift */,
 			);
@@ -800,6 +803,7 @@
 				6A8BAD063547C2B880D1A051 /* LensCalibrationEngine.swift in Sources */,
 				98948BF6F6DAF72ABC345062 /* LensMapExporter.swift in Sources */,
 				D10D88BA1C890578A5D5662D /* LibraryView.swift in Sources */,
+				B54EFC0CBFE27B21F24031AF /* LiveWitnessBackend+Monitor.swift in Sources */,
 				101FCFB1A4898539A6448A58 /* LiveWitnessBackend+Projects.swift in Sources */,
 				6BE4FD82B57A99D61E214CD5 /* LiveWitnessBackend.swift in Sources */,
 				CCE60CC89EB9AE8FC1850647 /* MainViewfinderView.swift in Sources */,

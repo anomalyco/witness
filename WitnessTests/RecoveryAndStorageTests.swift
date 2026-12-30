@@ -1717,4 +1717,31 @@ struct RecoveryAndStorageTests {
         #expect(files.list().map(\.id) == [saved.id] && store.recordings.map(\.id) == [chart.id])
     }
     #endif
+
+    @Test("Browse Files lists scene geometry and relative disparity without offering it as metric depth")
+    func sceneAndDisparityFiles() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let labels = [
+            "take/feature_points.ply": "Feature points", "scan/feature_points.ply": "Feature points",
+            "take/planes.json": "Planes", "scan/planes.json": "Planes",
+            "take/room_disparity.bin": "Rear disparity (relative)",
+            "take/room_disparity.csv": "Rear disparity times",
+            "take/room_disparity_camera.json": "Rear disparity lens",
+        ]
+        let bundle = try projectBundle(
+            in: root, at: projectMidnight, info: ["parts": ["take", "scan"], "schema_minor": BundleLibrary.schemaMinor],
+            files: labels.keys.filter { !$0.contains("disparity") }
+        )
+        let writer = try DepthBufferFile(directory: bundle.url.appending(path: "take"), name: "room_disparity")
+        writer.noteFirstFrame(accuracy: .relative, quality: .high, filtered: false)
+        #expect(writer.appendRaw(Data([0, 60]), width: 1, height: 1, type: .f16, tHost: 1))
+        await writer.close()
+        let groups = await BundleLibrary.fileGroups(for: bundle)
+        let group = try #require(groups.first { $0.kind == .depth3D })
+        #expect(Dictionary(uniqueKeysWithValues: group.items.map { ($0.relPath, $0.title) }) == labels)
+        let detail = try #require(await BundleLibrary.loadDetail(for: bundle))
+        #expect(!detail.bundle.hasDepth)
+        #expect(detail.depthStreams.isEmpty)
+    }
 }
