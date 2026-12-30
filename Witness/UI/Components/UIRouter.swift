@@ -53,7 +53,20 @@ enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
     #endif
 }
 
-/// Top-level Library segment filter.
+/// The Library's two halves: projects, or every recording on its own.
+enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
+    case projects, recordings
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .projects: "Projects"
+        case .recordings: "All recordings"
+        }
+    }
+}
+
+/// Filters for All recordings.
 enum LibraryFilter: String, CaseIterable, Identifiable, Sendable {
     case all, scripts, takes, scans, light
 
@@ -84,6 +97,7 @@ enum LibraryRoute: Hashable, Sendable {
     case take(RecordingBundle)
     case files(RecordingBundle)
     case script(String)
+    case project(String)
 }
 
 /// Screens pushed inside the Scripts sheet.
@@ -215,6 +229,7 @@ final class WitnessRouter {
     /// `-screen gallery -tab <name>[:<arg>]` shows one new view on its own for simulator screenshots.
     var debugGallery: String?
     #endif
+    var librarySection: LibrarySection = .projects
     var libraryFilter: LibraryFilter = .all
     var libraryPath: [LibraryRoute] = []
     var librarySheet: LibrarySheet?
@@ -395,7 +410,9 @@ final class WitnessRouter {
         }
     }
 
+    /// Opens on Projects. Asking for a filter opens All recordings instead.
     func openLibrary(filter: LibraryFilter? = nil) {
+        librarySection = filter == nil ? .projects : .recordings
         if let filter { libraryFilter = filter }
         requestedInspectorTab = nil
         libraryPath = []
@@ -434,6 +451,27 @@ final class WitnessRouter {
         }
     }
 
+    /// Opens a project in place when inside the Library, otherwise opens the Library on it.
+    func openProject(_ id: String) {
+        librarySection = .projects
+        if activeSheet == .library {
+            librarySheet = nil
+            libraryPath.append(.project(id))
+        } else {
+            requestedInspectorTab = nil
+            libraryPath = [.project(id)]
+            openSheet(.library)
+        }
+    }
+
+    /// Opens a take from the camera's project sheet, so Back leads to its project.
+    func openProjectTake(_ bundle: RecordingBundle, projectID: String) {
+        requestedInspectorTab = nil
+        librarySection = .projects
+        libraryPath = [.project(projectID), .take(bundle)]
+        openSheet(.library)
+    }
+
     func openScriptImport(_ pending: PendingScriptImport) {
         openSheet(.scriptImport(pending))
     }
@@ -441,6 +479,7 @@ final class WitnessRouter {
     /// Opens a take inside the Library, so Back always leads to every recording.
     func openInspector(_ bundle: RecordingBundle, tab: InspectorTab? = nil) {
         requestedInspectorTab = tab
+        librarySection = .recordings
         libraryPath = [.take(bundle)]
         openSheet(.library)
     }

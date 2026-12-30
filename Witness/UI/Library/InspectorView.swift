@@ -242,6 +242,9 @@ struct InspectorView: View {
             Button("Rename", systemImage: "pencil") {
                 prompt.rename(currentBundle, setup: store.setupMode)
             }
+            Button("Move to Project", systemImage: "rectangle.stack") {
+                prompt.moving = currentBundle
+            }
             Button("Browse Files", systemImage: "folder") {
                 router.openFiles(currentBundle)
             }

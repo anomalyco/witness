@@ -639,7 +639,7 @@ struct WitnessApp: App {
             || (screen == "library" && launch.tab == "scripts")
         let waitsForLibrary = screen == "library" || screen == "recordings"
             || screen == "inspector" || screen == "detail" || screen == "result"
-            || screen == "export" || screen == "files" || waitsForScripts
+            || screen == "export" || screen == "files" || screen == "projects" || screen == "project" || waitsForScripts
         let needsLibrary = launch.seedDemo || waitsForLibrary || screen == "offload" || screen == "wifi"
         if launch.seedDemo {
             await backend.seedDemoBundlesIfNeeded(force: false)
@@ -770,8 +770,25 @@ struct WitnessApp: App {
                 if launch.tab == "scripts" {
                     router.openLibrary(filter: .scripts)
                 } else {
-                    UserDefaults.standard.set(launch.tab == "list", forKey: WitnessRouter.libraryListKey)
-                    router.openLibrary(filter: .all)
+                    let isList = launch.tab == "list"
+                    UserDefaults.standard.set(isList, forKey: WitnessRouter.libraryListKey)
+                    router.openLibrary(filter: isList || launch.tab == "all" ? .all : nil)
+                    await stageProjects(launch.tab)
+                }
+            case "projects":
+                // Set in memory, so a screenshot never changes where the next real take goes.
+                let startsNew = launch.tab?.contains("new") == true
+                store.activeProjectID = startsNew ? nil : ProjectPreview.project(in: store)?.id
+                ProjectPreview.stage(launch.tab, in: store)
+                router.openSheet(.projects)
+            case "project":
+                let wantsDay = launch.tab?.contains("day") == true
+                let day = store.projectSummaries.first(where: \.isImplicit)
+                if let summary = wantsDay ? day : ProjectPreview.project(in: store) {
+                    router.openProject(summary.id)
+                    await stageProjects(launch.tab)
+                } else {
+                    router.openLibrary()
                 }
             case "inspector", "detail", "result":
                 if let b = targetBundle {
@@ -821,6 +838,14 @@ struct WitnessApp: App {
             try? await Task.sleep(for: .milliseconds(250))
             backend.triggerPrimaryAction()
         }
+    }
+
+    /// The Library refreshes as it opens, so a staged state goes in after that.
+    @MainActor
+    private func stageProjects(_ words: String?) async {
+        guard let words else { return }
+        try? await Task.sleep(for: .milliseconds(900))
+        ProjectPreview.stage(words, in: store)
     }
 
     /// The bar shown right after a take. Activating the script clears any bar, so this sets it last.

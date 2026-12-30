@@ -286,10 +286,7 @@ struct RootView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         case .projects:
-            // Filled in by the projects screens; the case exists so the camera can already open it.
-            Text("Projects")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(WT.sheet)
+            ProjectSheet(store: store, router: router)
                 .presentationDetents(halfSheetDetents)
                 .presentationDragIndicator(.visible)
         case .library:
@@ -370,6 +367,9 @@ struct RootView: View {
             BrowseFilesView(store: store, bundle: latest(bundle))
         case .script(let id):
             ScriptProjectDetailView(store: store, router: router, scriptID: id)
+                .overlay(alignment: .top) { LibraryToast(store: store) }
+        case .project(let id):
+            ProjectPage(store: store, router: router, projectID: id)
                 .overlay(alignment: .top) { LibraryToast(store: store) }
         }
     }
