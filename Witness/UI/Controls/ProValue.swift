@@ -8,11 +8,11 @@ enum ProValue: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .frameRate: "Frame rate"
+        case .frameRate: "Frame Rate"
         case .shutter: "Shutter"
-        case .iris: "Iris (aperture)"
+        case .iris: "Iris (Aperture)"
         case .iso: "ISO"
-        case .whiteBalance: "White balance"
+        case .whiteBalance: "White Balance"
         case .tint: "Tint"
         case .focus: "Focus"
         }

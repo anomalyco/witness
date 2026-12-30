@@ -162,7 +162,7 @@ struct AddMarkerButton: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "plus")
-                Text("Add marker")
+                Text("Add Marker")
                     .lineLimit(1)
             }
             .font(.subheadline.weight(.semibold))
@@ -174,7 +174,7 @@ struct AddMarkerButton: View {
             .glassEffect(WT.interactiveGlass, in: .capsule)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Add marker")
+        .accessibilityLabel("Add Marker")
         .accessibilityValue(count == 0 ? "None yet" : "\(count) placed")
         .accessibilityHint("Places it under the crosshair")
         .accessibilityIdentifier("previz.add")

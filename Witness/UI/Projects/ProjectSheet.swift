@@ -75,7 +75,7 @@ struct ProjectSheet: View {
             } action: { _, isPastTitle in
                 withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { showsNavigationTitle = isPastTitle }
             }
-            .navigationTitle(active?.project.name ?? "New project")
+            .navigationTitle(active?.project.name ?? "New Project")
             .navigationBarTitleDisplayMode(.inline)
             .containerBackground(.clear, for: .navigation)
             .toolbar { toolbarContent }
@@ -95,7 +95,7 @@ struct ProjectSheet: View {
         }
         ToolbarItem(placement: .principal) {
             // The large name already says it until it scrolls away.
-            Text(active?.project.name ?? "New project")
+            Text(active?.project.name ?? "New Project")
                 .font(.headline)
                 .lineLimit(1)
                 .opacity(showsNavigationTitle ? 1 : 0)
@@ -159,20 +159,21 @@ private struct ProjectSwitcher: View {
 
     private var recent: [ProjectSummary] {
         let all = store.projectSummaries
-        return Array((all.filter { $0.id == leadID } + all.filter { $0.id != leadID }).prefix(limit))
+        // Day groups of older recordings are not projects, so they are not offered as a destination.
+        return Array((all.filter { $0.id == leadID } + all.filter { $0.id != leadID && !$0.isImplicit }).prefix(limit))
     }
 
     var body: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                chip("New project", symbol: "plus", isSelected: store.activeProjectID == nil) { onPick(nil) }
+                chip("New Project", symbol: "plus", isSelected: store.activeProjectID == nil) { onPick(nil) }
                     .accessibilityIdentifier("project.pick.new")
                 ForEach(recent) { summary in
                     chip(summary.project.name, isSelected: summary.id == store.activeProjectID) { onPick(summary.id) }
                         .accessibilityIdentifier("project.pick.\(summary.id)")
                 }
-                if store.projectSummaries.count > limit {
-                    chip("All projects", isSelected: false) { router.openLibrary() }
+                if store.projectSummaries.filter({ !$0.isImplicit }).count > limit {
+                    chip("All Projects", isSelected: false) { router.openLibrary() }
                         .accessibilityIdentifier("project.pick.all")
                 }
             }

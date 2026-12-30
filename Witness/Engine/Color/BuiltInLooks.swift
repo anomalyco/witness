@@ -28,7 +28,7 @@ enum BuiltInLook: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .neutral: "Standard conversion to Rec.709"
+        case .neutral: "Natural color and contrast"
         case .filmic: "Soft highlights that fade to white"
         case .punch: "Crisp mid-tone contrast with steady color"
         case .soft: "Lifted shadows and low contrast for checking exposure"

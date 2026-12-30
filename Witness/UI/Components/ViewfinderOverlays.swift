@@ -1236,7 +1236,7 @@ struct ChartGuideOverlay: View {
             }
 
             drawBallGuide(&ctx, center: leftBallCenter, diameter: ballDiameter, title: "Chrome ball")
-            drawBallGuide(&ctx, center: rightBallCenter, diameter: ballDiameter, title: "Grey ball")
+            drawBallGuide(&ctx, center: rightBallCenter, diameter: ballDiameter, title: "Gray ball")
             drawColorCheckerGuide(&ctx, rect: chartRect)
         }
     }

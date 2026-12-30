@@ -455,8 +455,8 @@ private struct ControlsPageView: View {
 private extension Setup.Colour {
     var pickerName: String {
         switch self {
-        case .normal: "Standard"
-        case .hlg: "HLG"
+        case .normal: "Rec.709"
+        case .hlg: "HDR"
         case .log: "Apple Log"
         case .log2: "Apple Log 2"
         }
@@ -465,8 +465,8 @@ private extension Setup.Colour {
     /// When to pick it.
     var pickerLine: String {
         switch self {
-        case .normal: "Ready to share, with no grading"
-        case .hlg: "Brighter highlights on HDR screens"
+        case .normal: "Standard color, ready to share with no grading"
+        case .hlg: "Brighter highlights on HDR screens (HLG)"
         case .log: "A flat picture that keeps more highlight and shadow for grading"
         case .log2: "Apple Log with room for more vivid colors"
         }

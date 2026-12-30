@@ -149,7 +149,7 @@ struct ProjectMoveSheet: View {
         NavigationStack {
             List {
                 Section {
-                    row("New project", symbol: "plus") { moveToNewProject() }
+                    row("New Project", symbol: "plus") { moveToNewProject() }
                         .accessibilityIdentifier("move.new")
                 }
                 Section {
@@ -159,7 +159,7 @@ struct ProjectMoveSheet: View {
                             isCurrent: recording.projectID == summary.id
                         ) { move(to: summary.id, name: summary.project.name) }
                     }
-                    row("No project", isCurrent: recording.projectID == nil) { move(to: nil, name: nil) }
+                    row("No Project", isCurrent: recording.projectID == nil) { move(to: nil, name: nil) }
                         .accessibilityIdentifier("move.none")
                 }
             }

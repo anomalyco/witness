@@ -227,7 +227,7 @@ struct ProjectPill: View {
             HStack(spacing: 7) {
                 Image(systemName: "folder")
                     .font(.footnote.weight(.semibold))
-                Text(name ?? "New project")
+                Text(name ?? "New Project")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
             }
@@ -240,7 +240,7 @@ struct ProjectPill: View {
         .buttonStyle(.plain)
         .glassEffect(WT.interactiveGlass, in: .capsule)
         .accessibilityLabel("Project")
-        .accessibilityValue(name ?? "New project")
+        .accessibilityValue(name ?? "New Project")
         .accessibilityHint("Chooses where your next take goes")
         .accessibilityIdentifier("vf.project")
     }

@@ -138,7 +138,7 @@ struct AddSheet: View {
 
     private var chart: Item {
         Item(
-            id: "tools.chart", title: ToolCapture.chart.title, detail: "Also for chrome and grey balls",
+            id: "tools.chart", title: ToolCapture.chart.title, detail: "Also for chrome and gray balls",
             symbol: "swatchpalette"
         ) { begin(.chart) }
     }

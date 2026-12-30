@@ -39,7 +39,7 @@ private struct ProjectNameField: View {
     @FocusState private var isFocused: Bool
 
     private let targetPadding: CGFloat = 8
-    private var shown: String { name ?? "New project" }
+    private var shown: String { name ?? "New Project" }
 
     var body: some View {
         Group {

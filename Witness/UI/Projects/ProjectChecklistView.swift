@@ -345,7 +345,7 @@ private struct ProjectChecklistRowView: View {
                 .padding(.top, 2)
             if canSkip, !isDone, !isSkipped {
                 Button { onSkip(true) } label: {
-                    Text("Skip for this project")
+                    Text("Skip for This Project")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(WT.inkSecondary)
                         .frame(minHeight: WT.hitMin)

@@ -8,10 +8,10 @@ enum ProjectText {
         switch kind {
         case .footage: "Footage"
         case .lighting: "Lighting"
-        case .scan: "3D scan"
-        case .cleanPlate: "Clean plate"
+        case .scan: "3D Scan"
+        case .cleanPlate: "Clean Plate"
         case .markers: "Markers"
-        case .lensCalibration: "Lens calibration"
+        case .lensCalibration: "Lens Calibration"
         }
     }
 
@@ -60,9 +60,9 @@ enum ProjectText {
 
     static func title(_ extra: ProjectExtra) -> String {
         switch extra {
-        case .objectScan: "Object scan"
-        case .faceScan: "Face scan"
-        case .colorChart: "Color chart"
+        case .objectScan: "Object Scan"
+        case .faceScan: "Face Scan"
+        case .colorChart: "Color Chart"
         }
     }
 
