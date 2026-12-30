@@ -162,6 +162,7 @@ enum GearDiscovery {
         case .builtInUltraWideCamera: return "ultra wide"
         case .builtInTelephotoCamera: return "telephoto"
         case .builtInLiDARDepthCamera: return "lidar"
+        case .builtInDualWideCamera: return "dual wide"
         case .builtInTrueDepthCamera: return "truedepth"
         default: return "wide"
         }
@@ -176,17 +177,24 @@ enum GearDiscovery {
     ) -> Gear {
         let model = deviceModel
         let found = AVCaptureDevice.DiscoverySession(
-            deviceTypes: discoveredDeviceTypes,
+            deviceTypes: discoveredDeviceTypes + [.builtInDualWideCamera],
             mediaType: .video,
             position: .unspecified
         )
+        // Keep the virtual device in MultiCam sets, but never offer it as a second wide lens.
+        let supportsStereoDepth = !found.devices.contains { $0.deviceType == .builtInLiDARDepthCamera }
+            && found.devices.contains { device in
+                device.position == .back && device.deviceType == .builtInDualWideCamera
+                    && device.formats.contains { !$0.supportedDepthDataFormats.isEmpty }
+            }
 
         var hasAppleLog = false
         var hasAppleLog2 = false
         var hasVersatileBayer = false
         var hasSmudgeDetection = false
 
-        let lenses: [Gear.Lens] = found.devices.map { device in
+        let lenses: [Gear.Lens] = found.devices.compactMap { device in
+            guard device.deviceType != .builtInDualWideCamera else { return nil }
             let isFront = device.position == .front
             let name = canonicalLensName(for: device.deviceType)
 
@@ -369,6 +377,7 @@ enum GearDiscovery {
             supportsExternalSync: AVExternalSyncDevice.DiscoverySession.isSupported,
             supportsCameraControl: probe.supportsControls,
             supportsSmudgeDetection: hasSmudgeDetection,
+            supportsStereoDepth: supportsStereoDepth,
             isSimulated: false
         )
         AppLogger.info(
@@ -781,6 +790,7 @@ enum GearDiscovery {
             supportsExternalSync: (caps["external_sync"] as? Bool) ?? false,
             supportsCameraControl: (caps["camera_control"] as? Bool) ?? false,
             supportsSmudgeDetection: (caps["smudge_detection"] as? Bool) ?? sawSmudge,
+            supportsStereoDepth: !isSim && !hasLidar && (caps["stereo_depth"] as? Bool == true),
             isSimulated: isSim
         )
     }
@@ -976,6 +986,7 @@ enum GearDiscovery {
             "external_sync": g.supportsExternalSync,
             "camera_control": g.supportsCameraControl,
             "smudge_detection": g.supportsSmudgeDetection,
+            "stereo_depth": g.supportsStereoDepth,
         ]
     }
 }

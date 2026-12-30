@@ -572,4 +572,156 @@ struct SchemaAndDepthTests {
             #expect(mr.state == .valid, "Manifest mismatch in \(b.name): \(mr.mismatchedFiles) \(mr.missingFiles) \(mr.extraFiles)")
         }
     }
+
+    @Test("Older setups leave stereo depth off and the opt-in round-trips as a boolean")
+    func stereoSetupCompatibility() throws {
+        let enabled = Setup { $0.stereoDepth = true; $0.depth = false }
+        var object = try #require(enabled.dictionary)
+        #expect(object.removeValue(forKey: "stereoDepth") as? Bool == true)
+        let old = try JSONSerialization.data(withJSONObject: object)
+        let restored = try JSONDecoder().decode(Setup.self, from: old)
+        #expect(!restored.stereoDepth && !restored.depth)
+        #expect(Setup(json: old, over: Setup()) == restored)
+        let roundTrip = try JSONDecoder().decode(Setup.self, from: JSONEncoder().encode(enabled))
+        #expect(roundTrip == enabled)
+    }
+
+    @Test("Older gear snapshots and simulator profiles have no stereo capability")
+    func stereoGearCompatibility() throws {
+        #expect(!Gear.simulatorProfile.supportsStereoDepth)
+        var gear = Gear.empty
+        gear.supportsStereoDepth = true
+        let data = try JSONEncoder().encode(gear)
+        var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object.removeValue(forKey: "supportsStereoDepth") as? Bool == true)
+        let old = try JSONSerialization.data(withJSONObject: object)
+        #expect(try JSONDecoder().decode(Gear.self, from: old) == Gear.empty)
+        #expect(try JSONDecoder().decode(Gear.self, from: data) == gear)
+    }
+
+    @Test("Lens facts preserve earlier units and omit unknown values")
+    func cameraLensFacts() throws {
+        let facts = AVCaptureEngine.lensFacts(focal35: 26, fov: 76.5, minFocusMM: 120, aperture: 2, bounds: (1.5, 4))
+        #expect(facts["focal_35mm"] as? Double == 26)
+        #expect(facts["focal_length_35mm"] as? Double == 26)
+        #expect(facts["fov_deg"] as? Double == 76.5)
+        #expect(facts["min_focus_mm"] as? Int == 120)
+        #expect(facts["min_focus_distance_m"] as? Double == 0.12)
+        #expect(facts["aperture_min"] as? Double == 1.5)
+        #expect(facts["aperture_max"] as? Double == 4)
+        let zoomed = AVCaptureEngine.lensFacts(focal35: 0, fov: 90, zoom: 2, minFocusMM: -1, aperture: 0, bounds: nil)
+        let degrees = try #require(zoomed["fov_deg"] as? Double)
+        #expect(abs(degrees - 53.130102354156) < 1e-9)
+        #expect(zoomed["focal_35mm"] == nil)
+        #expect(zoomed["focal_length_35mm"] == nil)
+        let invalidZoom = AVCaptureEngine.lensFacts(focal35: 0, fov: 90, zoom: .nan, minFocusMM: -1, aperture: 0, bounds: nil)
+        #expect(invalidZoom["fov_deg"] == nil)
+        for bounds: (Double, Double)? in [nil, (2, 2)] {
+            let fixed = AVCaptureEngine.lensFacts(focal35: 0, fov: 0, minFocusMM: -1, aperture: 1.8, bounds: bounds)
+            #expect(fixed.count == 2)
+            #expect(fixed["aperture_min"] as? Double == 1.8)
+            #expect(fixed["aperture_max"] as? Double == 1.8)
+        }
+        let missing = AVCaptureEngine.lensFacts(
+            focal35: .nan, fov: .infinity, zoom: 2, minFocusMM: 0, aperture: -.infinity, bounds: (.nan, .infinity)
+        )
+        #expect(missing.isEmpty)
+        let unknownRange = AVCaptureEngine.lensFacts(focal35: 0, fov: 0, minFocusMM: 0, aperture: 2, bounds: (1.5, .nan))
+        #expect(unknownRange.isEmpty)
+    }
+
+    @Test("Depth camera provenance reports the delivered accuracy, quality and filtering")
+    func depthProvenance() {
+        let lidar = DepthBufferFile.CaptureSource.lidar.provenance(accuracy: .absolute, quality: .high, filtered: false)
+        #expect(lidar["source"] as? String == "lidar")
+        #expect(lidar["accuracy"] as? String == "absolute")
+        #expect(lidar["quality"] as? String == "high")
+        #expect(lidar["filtered"] as? Bool == false)
+        #expect(lidar["unit"] == nil)
+        let face = DepthBufferFile.CaptureSource.trueDepth.provenance(accuracy: .relative, quality: .low, filtered: true)
+        #expect(face["source"] as? String == "truedepth")
+        #expect(face["accuracy"] as? String == "relative")
+        #expect(face["quality"] as? String == "low")
+        #expect(face["filtered"] as? Bool == true)
+    }
+
+    @Test("Stereo requires an active rear wide and is shed before changing either picture or face depth")
+    func stereoCandidateOrder() {
+        let phone = Gear(
+            lenses: Gear.simulatorProfile.lenses.filter { $0.name != "lidar" },
+            live: [], together: [["back dual wide", "front truedepth"]], proRes: false, supportsStereoDepth: true
+        )
+        let setup = Setup { $0.stereoDepth = true; $0.back.colour = .hlg; $0.face.fps = 60 }
+        let standard = setup.with { $0.stereoDepth = false }
+        #expect(AVCaptureEngine.initialCameraCandidates(setup, front: false, gear: phone) == [setup, standard])
+        #expect(AVCaptureEngine.initialCameraCandidates(setup, front: false, gear: phone, skipStereo: true) == [standard])
+        #expect(!AVCaptureEngine.isSameRig(setup, frontA: false, standard, frontB: false, gear: phone))
+        #expect(AVCaptureEngine.initialCameraCandidates(standard, front: false, gear: phone) == [standard])
+        #expect(AVCaptureEngine.initialCameraCandidates(setup, front: false, gear: .empty) == [standard])
+        var laser = Gear.simulatorProfile
+        laser.supportsStereoDepth = true
+        #expect(AVCaptureEngine.initialCameraCandidates(setup, front: false, gear: laser) == [standard])
+        #expect(AVCaptureEngine.isSameRig(setup, frontA: false, standard, frontB: false, gear: laser))
+        #expect(AVCaptureEngine.initialCameraCandidates(setup, front: true, gear: phone) == [standard])
+        let room = setup.with { $0.room.lens = "wide" }
+        #expect(AVCaptureEngine.initialCameraCandidates(room, front: true, gear: phone).count == 2)
+        let solo = room.with { $0.room.on = false }
+        #expect(AVCaptureEngine.initialCameraCandidates(solo, front: true, gear: phone).first?.stereoDepth == false)
+    }
+
+    @Test("Stereo only uses the wide switch-over within a depth-capable zoom range")
+    func stereoZoomRange() {
+        #expect(AVCaptureEngine.stereoWideZoom(2, ranges: [2...2, 4...4]) == 2)
+        #expect(AVCaptureEngine.stereoWideZoom(2.1, ranges: [2...3]) == 2.1)
+        #expect(AVCaptureEngine.stereoWideZoom(3, ranges: [2...2, 4...4]) == nil)
+        #expect(AVCaptureEngine.stereoWideZoom(2, ranges: []) == nil)
+        for zoom: Double? in [nil, .nan, .infinity, 0.5] {
+            #expect(AVCaptureEngine.stereoWideZoom(zoom, ranges: [0...4]) == nil)
+        }
+    }
+
+    @Test("Dual-wide disparity preserves half-float bits, its own index tag and first-frame provenance")
+    func stereoDisparityRoundTrip() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = try DepthBufferFile(directory: dir, name: DepthBufferFile.CaptureSource.stereo.rawValue)
+        writer.noteFirstFrame(accuracy: .relative, quality: .high, filtered: false)
+        writer.noteFirstFrame(accuracy: .absolute, quality: .low, filtered: true)
+        let samples: [UInt16] = [0x3800, 0x7e15, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0x0001, 0x0000, 0x4000, 0xfc00]
+        let w = 5, h = 2
+        var buffer: CVPixelBuffer?
+        for format in [kCVPixelFormatType_DepthFloat16, kCVPixelFormatType_DisparityFloat32] {
+            #expect(CVPixelBufferCreate(nil, w, h, format, nil, &buffer) == kCVReturnSuccess)
+            let unsupported = try #require(buffer)
+            #expect(!writer.append(pixelBuffer: unsupported, tHost: 1))
+        }
+        #expect(CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_DisparityFloat16, nil, &buffer) == kCVReturnSuccess)
+        let disparity = try #require(buffer)
+        do {
+            #expect(CVPixelBufferLockBaseAddress(disparity, []) == kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(disparity, []) }
+            let base = try #require(CVPixelBufferGetBaseAddress(disparity))
+            for y in 0..<h {
+                let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(disparity)).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<w { row[x] = samples[y * w + x] }
+            }
+        }
+        #expect(writer.append(pixelBuffer: disparity, tHost: 2.5))
+        await writer.close()
+        let csv = try String(contentsOf: dir.appending(path: "room_disparity.csv"), encoding: .utf8)
+        let bin = dir.appending(path: "room_disparity.bin")
+        let size = try Data(contentsOf: bin).count
+        #expect(csv == "\(WitnessCSV.depth)\n0,2.500000,0,\(size),5,2,disparity_f16\n")
+        #expect(DepthBufferReader.readIndex(csvURL: writer.csvURL).isEmpty)
+        let entry = DepthBufferReader.Entry(frame: 0, tHost: 2.5, offset: 0, bytes: size, width: w, height: h, type: .f16)
+        let raw = try #require(DepthBufferReader.decodeRaw(binURL: bin, entry: entry))
+        #expect(raw == samples.withUnsafeBytes { Data($0) })
+        let card = try #require(SafeJSON.readDictionary(from: dir.appending(path: "room_disparity_camera.json")))
+        #expect(card["source"] as? String == "stereo_dual_wide")
+        #expect(card["accuracy"] as? String == "relative")
+        #expect(card["quality"] as? String == "high")
+        #expect(card["filtered"] as? Bool == false)
+        #expect(card["unit"] as? String == "1/m")
+        #expect(try !FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("room_depth") })
+    }
 }

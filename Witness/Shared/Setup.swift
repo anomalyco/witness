@@ -259,6 +259,7 @@ struct Setup: Codable, Equatable, Sendable {
     var live = true
     var lidar = true
     var depth = true
+    @StereoDepthFlag var stereoDepth = false
     var light = Light()
     /// Secondary room camera shutter denominator (`1/shutter`); 0 = auto fast.
     var shutter = 0.0

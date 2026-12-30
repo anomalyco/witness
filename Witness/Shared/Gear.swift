@@ -1,5 +1,21 @@
 import Foundation
 
+/// Keep the two opt-in stereo flags plain JSON booleans, including in older Codable snapshots.
+@propertyWrapper
+struct StereoDepthFlag: Codable, Equatable, Sendable {
+    var wrappedValue: Bool
+
+    init(wrappedValue: Bool) { self.wrappedValue = wrappedValue }
+    init(from decoder: Decoder) throws { wrappedValue = try Bool(from: decoder) }
+    func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: StereoDepthFlag.Type, forKey key: Key) throws -> StereoDepthFlag {
+        try decodeIfPresent(type, forKey: key) ?? StereoDepthFlag(wrappedValue: false)
+    }
+}
+
 /// Discovered hardware capabilities of the current device (or `simulatorProfile` in Simulator).
 struct Gear: Codable, Equatable, Sendable {
     struct Format: Codable, Hashable, Sendable {
@@ -55,6 +71,7 @@ struct Gear: Codable, Equatable, Sendable {
     var supportsExternalSync: Bool = false
     var supportsCameraControl: Bool = false
     var supportsSmudgeDetection: Bool = false
+    @StereoDepthFlag var supportsStereoDepth: Bool = false
     var isSimulated: Bool = false
 
     static let rates: [Double] = [24.0, 25, 30, 48, 50, 60, 100, 120, 240]
@@ -599,6 +616,7 @@ struct Gear: Codable, Equatable, Sendable {
         supportsFaceTracking: Bool = false, supportsSceneReconstruction: Bool = false,
         supportsConstantColor: Bool = false, supportsProRAW: Bool = false, supportsExternalStorage: Bool = false,
         supportsExternalSync: Bool = false, supportsCameraControl: Bool = false, supportsSmudgeDetection: Bool = false,
+        supportsStereoDepth: Bool = false,
         isSimulated: Bool = false
     ) {
         self.lenses = lenses; self.live = live; self.together = together; self.proRes = proRes
@@ -609,6 +627,7 @@ struct Gear: Codable, Equatable, Sendable {
         self.supportsFaceTracking = supportsFaceTracking; self.supportsSceneReconstruction = supportsSceneReconstruction
         self.supportsConstantColor = supportsConstantColor; self.supportsProRAW = supportsProRAW; self.supportsExternalStorage = supportsExternalStorage
         self.supportsExternalSync = supportsExternalSync; self.supportsCameraControl = supportsCameraControl; self.supportsSmudgeDetection = supportsSmudgeDetection
+        self.supportsStereoDepth = supportsStereoDepth
         self.isSimulated = isSimulated
     }
 

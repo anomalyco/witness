@@ -543,6 +543,9 @@ final class ExposureController: @unchecked Sendable {
                     label: "exposure.manual",
                     completion: nil
                 )
+            } else if light.way == .hand, device.deviceType == .builtInDualWideCamera,
+                      device.isExposureModeSupported(.locked) {
+                softLeaf("exposure.manual.lock") { device.exposureMode = .locked }
             } else {
                 var appliedAperturePriority = false
                 if #available(iOS 27.0, *),
@@ -592,6 +595,9 @@ final class ExposureController: @unchecked Sendable {
                         device.setWhiteBalanceModeLocked(with: clamped, completionHandler: nil)
                     }
                 }
+            } else if light.whiteByHand, device.deviceType == .builtInDualWideCamera,
+                      device.isWhiteBalanceModeSupported(.locked) {
+                softLeaf("exposure.wbLock.current") { device.whiteBalanceMode = .locked }
             } else if !light.whiteByHand,
                       device.whiteBalanceMode != .continuousAutoWhiteBalance,
                       device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -606,6 +612,9 @@ final class ExposureController: @unchecked Sendable {
             softLeaf("exposure.focusLock", onError: { AppLogger.warn("exposure", $0) }) {
                 device.setFocusModeLocked(lensPosition: pos, completionHandler: nil)
             }
+        } else if light.focus == .fixed, device.deviceType == .builtInDualWideCamera,
+                  device.isFocusModeSupported(.locked) {
+            softLeaf("exposure.focusLock.current") { device.focusMode = .locked }
         } else if light.focus == .auto,
                   device.focusMode != .continuousAutoFocus,
                   device.isFocusModeSupported(.continuousAutoFocus) {
@@ -1262,6 +1271,7 @@ final class ExposureController: @unchecked Sendable {
         label: String,
         completion: ((CMTime) -> Void)?
     ) -> Bool {
+        guard device.isExposureModeSupported(.custom) else { return false }
         if #available(iOS 27.0, *),
            format.minLensAperture < format.maxLensAperture {
             if aperture.isFinite, aperture > 0 {
