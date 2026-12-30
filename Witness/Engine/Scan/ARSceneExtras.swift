@@ -2,6 +2,18 @@ import Foundation
 import simd
 
 struct ARSceneExtras: Sendable {
+    /// The oriented view and aspect-fill projection already match the marker viewport.
+    /// Convert clip X/Y to top-left picture coordinates, keeping w = -camera Z in metres.
+    static func roomToPicture(view: simd_float4x4, projection: simd_float4x4) -> simd_float4x4 {
+        let clipToPicture = simd_float4x4(rows: [
+            SIMD4(0.5, 0, 0, 0.5),
+            SIMD4(0, -0.5, 0, 0.5),
+            SIMD4(0, 0, 1, 0),
+            SIMD4(0, 0, 0, 1)
+        ])
+        return clipToPicture * projection * view
+    }
+
     struct Plane: Encodable, Sendable {
         enum Alignment: String, Encodable, Sendable {
             case horizontal, vertical

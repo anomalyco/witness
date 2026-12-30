@@ -856,8 +856,23 @@ final class SimulatorEngine {
 
     // MARK: - Interactive Survey
 
+    /// Matches the simulator's still: 1.48 m high, tilted 6.1° down, with the demo origin marker on the floor.
+    private static let surveyRoomToPicture: simd_float4x4 = {
+        let position = SIMD3<Float>(-0.159, 1.48, 3.948)
+        let tilt: Float = 6.1 * .pi / 180
+        let focal = SIMD2<Float>(1.369, 0.77)
+        let up = SIMD3<Float>(0, cos(tilt), -sin(tilt))
+        let ahead = SIMD3<Float>(0, -sin(tilt), -cos(tilt))
+        func row(_ v: SIMD3<Float>) -> SIMD4<Float> { SIMD4(v, -dot(v, position)) }
+        let depth = row(ahead)
+        let x = focal.x * row(SIMD3(1, 0, 0)) + 0.5 * depth
+        let y = -focal.y * row(up) + 0.5 * depth
+        return simd_float4x4(rows: [x, y, .zero, depth])
+    }()
+
     func setSurveyActive(_ active: Bool) {
         store.survey.active = active
+        store.survey.roomToPicture = active ? Self.surveyRoomToPicture : nil
         guard active else { return }
         if store.survey.points.isEmpty {
             let now = ClockSync.hostTimeNow()

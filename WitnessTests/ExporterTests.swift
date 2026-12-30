@@ -1081,4 +1081,64 @@ struct ExporterTests {
         #expect(plane(height: .nan) == nil)
         #expect(plane(rotation: .infinity) == nil)
     }
+
+    @Test("Survey grid matches upright, aspect-filled marker projections and keeps signed depth")
+    func surveyRoomToPicture() {
+        let poses: [(SIMD3<Float>, Float)] = [(.zero, 0), (SIMD3(-1, 1.5, 4), 0.7), (SIMD3(2, -1, 0), -1.2)]
+        let samples: [SIMD4<Float>] = [
+            SIMD4(0, 0, -1, 1), SIMD4(-0.4, 0.3, -2, 1), SIMD4(0.9, -1, -4, 1),
+            SIMD4(0.1, 0, 0.2, 1), SIMD4(-1, 1, 2, 1)
+        ]
+        // 1600 × 1200 sensor, off-centre principal point, 150 pixels cropped from each short edge.
+        let focal: Float = 1200
+        for portrait in [false, true] {
+            let size = portrait ? SIMD2<Float>(900, 1600) : SIMD2<Float>(1600, 900)
+            let center = portrait ? SIMD2<Float>(438, 784) : SIMD2<Float>(784, 462)
+            let projection = simd_float4x4(rows: [
+                SIMD4(2 * focal / size.x, 0, 1 - 2 * center.x / size.x, 0),
+                SIMD4(0, 2 * focal / size.y, 2 * center.y / size.y - 1, 0),
+                SIMD4(0, 0, -1, -0.02),
+                SIMD4(0, 0, -1, 0)
+            ])
+            let upright = simd_float4x4(simd_quatf(angle: portrait ? -.pi / 2 : 0, axis: SIMD3(0, 0, 1)))
+            for (position, angle) in poses {
+                var pose = simd_float4x4(simd_quatf(angle: angle, axis: simd_normalize(SIMD3(1, 3, -1))))
+                pose.columns.3 = SIMD4(position, 1)
+                let matrix = ARSceneExtras.roomToPicture(view: upright * pose.inverse, projection: projection)
+                for sample in samples {
+                    let point = matrix * (pose * sample)
+                    #expect(abs(point.w + sample.z) < 1e-5)
+                    guard sample.z < 0 else {
+                        #expect(point.w <= 0)
+                        continue
+                    }
+                    // Project into sensor pixels first, then rotate, crop and divide by the viewport size.
+                    let x = 784 + focal * sample.x / -sample.z
+                    let y = 612 - focal * sample.y / -sample.z
+                    let pixel = portrait ? SIMD2(1200 - y - 150, x) : SIMD2(x, y - 150)
+                    #expect(point.w > 0)
+                    #expect(abs(point.x / point.w - pixel.x / size.x) < 1e-5)
+                    #expect(abs(point.y / point.w - pixel.y / size.y) < 1e-5)
+                }
+            }
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("The simulator publishes a grid that crosses the demo origin")
+    @MainActor
+    func simulatorSurveyOrigin() throws {
+        let store = WitnessStore()
+        let simulator = SimulatorEngine(store: store, clockSync: ClockSync())
+        simulator.setSurveyActive(true)
+        let matrix = try #require(store.survey.roomToPicture)
+        let origin = try #require(store.survey.points.first { $0.kind == .origin })
+        let marker = try #require(origin.screenPoint)
+        let point = matrix * SIMD4(origin.position, 1)
+        #expect(point.w > 0)
+        // The demo pose and focal lengths are rounded; 0.0001 is less than 0.4 pixels at 4K.
+        #expect(abs(point.x / point.w - Float(marker.x)) < 0.0001)
+        #expect(abs(point.y / point.w - Float(marker.y)) < 0.0001)
+    }
+    #endif
 }

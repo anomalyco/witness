@@ -7,13 +7,12 @@ import simd
 /// The frame must be the picture itself, so markers line up with it.
 struct PrevizOverlay: View {
     let survey: SurveySnapshot
-    let camera: SurveyCamera?
     /// Off while recording, when nobody is placing markers.
     let showsReticle: Bool
 
     var body: some View {
         ZStack {
-            if let floorY = survey.floorY, let camera {
+            if let floorY = survey.floorY, let camera = survey.roomToPicture {
                 PrevizFloorGrid(floorY: floorY, start: gridStart, camera: camera)
                     .transition(.opacity)
             }
@@ -35,43 +34,11 @@ struct PrevizOverlay: View {
     }
 }
 
-/// Where a point in the room lands in the picture.
-struct SurveyCamera: Equatable {
-    /// Room metres (Y up) to the upright picture, 0...1 from its top left, before dividing by w.
-    let roomToPicture: simd_float4x4
-
-    /// The tracked camera. On a phone this stays nil until the engine publishes it with the survey:
-    /// a floor drawn from a guess would slide against the markers.
-    static var current: SurveyCamera? {
-        #if targetEnvironment(simulator)
-        demo
-        #else
-        nil
-        #endif
-    }
-
-    #if targetEnvironment(simulator)
-    /// Matches the simulator's still: 1.48 m high, tilted 6.1° down, with the demo origin marker on the floor.
-    private static let demo: SurveyCamera = {
-        let position = SIMD3<Float>(-0.159, 1.48, 3.948)
-        let tilt: Float = 6.1 * .pi / 180
-        let focal = SIMD2<Float>(1.369, 0.77)
-        let up = SIMD3<Float>(0, cos(tilt), -sin(tilt))
-        let ahead = SIMD3<Float>(0, -sin(tilt), -cos(tilt))
-        func row(_ v: SIMD3<Float>) -> SIMD4<Float> { SIMD4(v, -dot(v, position)) }
-        let depth = row(ahead)
-        let x = focal.x * row(SIMD3(1, 0, 0)) + 0.5 * depth
-        let y = -focal.y * row(up) + 0.5 * depth
-        return SurveyCamera(roomToPicture: simd_float4x4(rows: [x, y, .zero, depth]))
-    }()
-    #endif
-}
-
 /// One-metre squares on the floor, fading out with distance from where they start.
 private struct PrevizFloorGrid: View {
     let floorY: Float
     let start: SIMD2<Float>
-    let camera: SurveyCamera
+    let camera: simd_float4x4
 
     private static let reach = 6
 
@@ -109,7 +76,7 @@ private struct PrevizFloorGrid: View {
     }
 
     private func project(_ offset: SIMD2<Float>) -> SIMD4<Float> {
-        camera.roomToPicture * SIMD4(start.x + offset.x, floorY, start.y + offset.y, 1)
+        camera * SIMD4(start.x + offset.x, floorY, start.y + offset.y, 1)
     }
 
     private func point(_ p: SIMD4<Float>, _ size: CGSize) -> CGPoint {
@@ -122,10 +89,12 @@ private struct PrevizFloorGrid: View {
 /// Glass when off, solid when on. The word goes first when there is no room.
 struct PrevizToggle: View {
     let isOn: Bool
+    let isStarting: Bool
     let action: () -> Void
 
     var body: some View {
         Button {
+            guard !isStarting else { return }
             WT.hapticSelect()
             action()
         } label: {
@@ -149,14 +118,25 @@ struct PrevizToggle: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Previz")
-        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityValue(isStarting ? "Starting" : (isOn ? "On" : "Off"))
         .accessibilityHint("Pins markers in the room, over the picture")
         .accessibilityAddTraits(.isToggle)
         .accessibilityShowsLargeContentViewer { Label("Previz", systemImage: "mappin") }
         .accessibilityIdentifier("vf.previz")
     }
 
-    private var symbol: some View { Image(systemName: "mappin") }
+    private var symbol: some View {
+        Image(systemName: "mappin")
+            .opacity(isStarting ? 0 : 1)
+            .overlay {
+                if isStarting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.primary)
+                        .accessibilityHidden(true)
+                }
+            }
+    }
 }
 
 /// Pick a kind and it lands under the crosshair.

@@ -860,4 +860,17 @@ struct ContractSmokeTests {
         backend.setPreviz(false)
     }
     #endif
+
+    @Test("Previz stops showing progress on cancellation, failure and successful survey activation")
+    func previzStarting() {
+        var state = PrevizState()
+        #expect(!state.isStarting)
+        // The opening is cleared once the film survey is live.
+        for outcome: PrevizState.Opening? in [.cancelled, .failed, nil] {
+            state.opening = .starting
+            #expect(state.isStarting)
+            state.opening = outcome
+            #expect(!state.isStarting)
+        }
+    }
 }

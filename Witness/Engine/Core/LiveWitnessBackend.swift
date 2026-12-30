@@ -137,7 +137,11 @@ final class LiveWitnessBackend: WitnessBackend {
     private var scriptRefreshGeneration: UInt64 = 0
     private let avCapture: AVCaptureEngine
     let arScan: ARScanEngine
-    var previz = PrevizState()
+    var previz = PrevizState() {
+        didSet {
+            if previz.isStarting != oldValue.isStarting { store.previzStarting = previz.isStarting }
+        }
+    }
     private let faceScan: FaceScanEngine
     private let objectCapture = ObjectCaptureEngine()
     private let roomPlan = RoomPlanEngine()

@@ -344,6 +344,7 @@ final class WitnessStore {
     var survey = SurveySnapshot()
     /// Previz is on: the viewfinder is the tracked back camera and `survey` holds its markers.
     var previzActive = false
+    var previzStarting = false
     var flicker = FlickerReading()
     var calibrations: [LensCalibrationSummary] = []
     var isCalibrating: Bool = false

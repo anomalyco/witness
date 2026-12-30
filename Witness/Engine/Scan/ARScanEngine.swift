@@ -2453,6 +2453,30 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
     }
 
+    /// Confirm activation on the AR queue, after any previous film survey's stop and clear.
+    func startFilmSurvey(clearPoints: Bool) async -> SurveySnapshot {
+        await withCheckedContinuation { cont in
+            queue.async { [self] in
+                guard currentPurpose == .film, sessionRunningUnpaused else {
+                    cont.resume(returning: SurveySnapshot(useImperial: latestSurvey.useImperial))
+                    return
+                }
+                if clearPoints {
+                    // clearSurveyPoints() would enqueue the clear after this snapshot.
+                    surveyPoints.removeAll()
+                    surveyFloorY = nil
+                    explicitSurveyFloorY = nil
+                }
+                if !filmSurveyActive || clearPoints {
+                    filmSurveyActive = true
+                    hasFilmSurveyState = true
+                    invalidateFilmReticleOnQueue()
+                }
+                cont.resume(returning: latestSurvey)
+            }
+        }
+    }
+
     func setSurveyViewportSize(_ size: CGSize?) {
         stateLock.withLockUnchecked { s in
             if let size, size.width > 1, size.height > 1 {
@@ -3752,6 +3776,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
 
         var projected = surveyPoints
+        var roomToPicture: simd_float4x4?
         if let camera {
             let rotDeg = TurnMath.backRotation(interfaceOrientation: orientation)
             let imgRes = camera.imageResolution
@@ -3760,6 +3785,17 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 : CGSize(width: max(1, imgRes.width), height: max(1, imgRes.height))
             let vp = customViewport ?? defaultVP
             let w2c = simd_inverse(camera.transform)
+            if filmSurveyLiveOnQueue && surveyFloorY != nil {
+                let view, projection: simd_float4x4
+                if #available(iOS 27.0, *) {
+                    view = camera.viewMatrix(viewRotationAngle: CGFloat(rotDeg))
+                    projection = camera.projectionMatrix(viewRotationAngle: CGFloat(rotDeg), viewportSize: vp, zNear: 0.02, zFar: 0)
+                } else {
+                    view = camera.viewMatrix(for: orientation)
+                    projection = camera.projectionMatrix(for: orientation, viewportSize: vp, zNear: 0.02, zFar: 0)
+                }
+                roomToPicture = ARSceneExtras.roomToPicture(view: view, projection: projection)
+            }
 
             for i in projected.indices {
                 let p = projected[i].position
@@ -3806,6 +3842,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         return SurveySnapshot(
             active: currentPurpose == .survey || filmSurveyLiveOnQueue,
             points: projected,
+            roomToPicture: roomToPicture,
             floorY: surveyFloorY,
             cameraHeightM: camHeight,
             reticleDistanceM: latestReticleHit?.distanceM,

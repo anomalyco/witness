@@ -3,6 +3,7 @@ import Foundation
 struct PrevizState {
     enum Opening { case starting, cancelled, failed }
     var opening: Opening?
+    var isStarting: Bool { opening == .starting }
     var wasFront = false
     var saved: SurveySnapshot?
     var manualSave: (token: UInt64, survey: SurveySnapshot)?
@@ -52,7 +53,7 @@ struct PrevizState {
 }
 
 extension LiveWitnessBackend {
-    var wantsPrevizFilm: Bool { store.previzActive || previz.opening == .starting }
+    var wantsPrevizFilm: Bool { store.previzActive || previz.isStarting }
 
     func openPreviz() {
         #if targetEnvironment(simulator)
@@ -80,40 +81,41 @@ extension LiveWitnessBackend {
             let target = SessionOwner.arWorld(purpose: "film")
             let film = PrevizState.trackedSetup(self.store.setup, gear: self.store.gear)
             let rebuild = self.store.sessionOwner == target && self.arScan.needsRebuild(for: film)
-            let settled: SessionOwner = self.previz.opening == .starting
+            let settled: SessionOwner = self.previz.isStarting
                 ? await self.ensureSessionOwner(target, forceRestart: rebuild, keepARSpace: !rebuild) : .none
             // ARSession.run returns before the first frame, including on some configuration failures.
             let deadline = ContinuousClock.now + .seconds(3)
-            while settled == target, self.previz.opening == .starting, !self.arScan.isLive, .now < deadline {
+            while settled == target, self.previz.isStarting, !self.arScan.isLive, .now < deadline {
                 try? await Task.sleep(for: .milliseconds(40))
             }
-            let cancelled = self.previz.opening == .cancelled
             let latest = PrevizState.trackedSetup(self.store.setup, gear: self.store.gear)
-            let ready = self.previz.opening == .starting && settled == target && self.store.sessionOwner == target
-                && self.arScan.purpose == .film && self.arScan.isLive && self.store.sessionError == nil
-                && !self.arScan.needsRebuild(for: latest)
-            self.previz.opening = nil
-            guard ready else {
+            var filmReady: Bool {
+                self.previz.isStarting && settled == target && self.store.sessionOwner == target
+                    && self.arScan.purpose == .film && self.arScan.isLive && self.store.sessionError == nil
+            }
+            var survey: SurveySnapshot?
+            if filmReady, !self.arScan.needsRebuild(for: latest) {
+                // A same-owner request can settle without opening the engine again.
+                self.arScan.updateSetup(latest)
+                self.arScan.setSurveyUseImperial(self.store.survey.useImperial)
+                survey = await self.arScan.startFilmSurvey(clearPoints: !self.arScan.didKeepSpace)
+            }
+            guard let survey, filmReady, survey.active else {
+                if let survey {
+                    self.arScan.setFilmSurveyActive(false)
+                    if survey.active { self.arScan.clearSurveyPoints() }
+                    self.store.survey = SurveySnapshot(useImperial: self.store.survey.useImperial)
+                    self.store.telemetry.cameraHeightM = nil
+                }
+                let cancelled = self.previz.opening == .cancelled
                 self.previz.useAVFallback = !cancelled
                 self.restorePrevizCamera(resume: true)
                 if !cancelled { self.store.showToast("Could not start tracking") }
                 return
             }
-
-            // A same-owner request can settle without opening the engine again.
-            self.arScan.updateSetup(latest)
-            let imperial = self.store.survey.useImperial
-            if self.arScan.didKeepSpace {
-                self.store.survey = self.arScan.latestSurvey
-            } else {
-                self.arScan.clearSurveyPoints()
-                self.store.survey = SurveySnapshot()
-            }
-            self.store.survey.useImperial = imperial
-            self.arScan.setSurveyUseImperial(imperial)
-            self.arScan.setFilmSurveyActive(true)
-            self.store.survey.active = true
+            self.store.survey = survey
             self.store.previzActive = true
+            self.previz.opening = nil
         }
         #endif
     }

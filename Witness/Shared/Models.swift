@@ -728,6 +728,9 @@ struct SurveyPoint: Codable, Equatable, Identifiable, Sendable {
 struct SurveySnapshot: Equatable, Sendable {
     var active = false
     var points: [SurveyPoint] = []
+    /// Room metres (Y up) to the upright picture, 0...1 from its top left, before dividing by w.
+    /// Nil when unknown.
+    var roomToPicture: simd_float4x4?
     var floorY: Float?
     var cameraHeightM: Double?
     var reticleDistanceM: Double?

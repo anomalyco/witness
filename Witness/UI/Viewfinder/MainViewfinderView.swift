@@ -862,8 +862,10 @@ struct MainViewfinderView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 10) {
                     if showsPrevizToggle {
-                        PrevizToggle(isOn: store.previzActive) { store.backend?.setPreviz(!store.previzActive) }
-                            .layoutPriority(1)
+                        PrevizToggle(isOn: store.previzActive, isStarting: store.previzStarting) {
+                            store.backend?.setPreviz(!store.previzActive)
+                        }
+                        .layoutPriority(1)
                     }
                     if router.isLandscape, let previzLine { QuietLine(text: previzLine) }
                 }
@@ -1029,7 +1031,7 @@ struct MainViewfinderView: View {
                     }
 
                     if isPrevizOn && !transitioning {
-                        PrevizOverlay(survey: store.survey, camera: .current, showsReticle: isIdleChrome)
+                        PrevizOverlay(survey: store.survey, showsReticle: isIdleChrome)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
                             .transition(.opacity)
