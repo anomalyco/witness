@@ -2622,14 +2622,24 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             cont?.resume(returning: owner)
         }
+        // Cancelling the waiter leaves the coordinator operation running.
+        let onSettled: @Sendable (SessionOwner) -> Void = { [weak self] settled in
+            Task { @MainActor [weak self] in
+                if let self {
+                    self.lastCompletedRequestSeq = max(self.lastCompletedRequestSeq, seq)
+                    if seq == self.sessionRequestSeq, settled == target, target != .none, self.store.sessionError == nil {
+                        self.store.isSessionReady = true
+                    }
+                }
+                finishOnce(settled)
+            }
+        }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<SessionOwner, Never>) in
-                if Task.isCancelled || cancelledBox.withLock({ $0 }) {
-                    cont.resume(returning: fallbackOwner)
-                    return
-                }
                 resumeBox.withLock { $0 = cont }
-                if Task.isCancelled || cancelledBox.withLock({ $0 }) {
+                let cancelled = Task.isCancelled || cancelledBox.withLock({ $0 })
+                if cancelled && target != .none {
+                    lastCompletedRequestSeq = max(lastCompletedRequestSeq, seq)
                     finishOnce(fallbackOwner)
                     return
                 }
@@ -2641,8 +2651,9 @@ final class LiveWitnessBackend: WitnessBackend {
                     allowInPlace: allowInPlace,
                     start: start,
                     onComplete: nil,
-                    onSettled: finishOnce
+                    onSettled: onSettled
                 ))
+                if cancelled { finishOnce(fallbackOwner) }
             }
         } onCancel: {
             cancelledBox.withLock { $0 = true }
@@ -2692,6 +2703,10 @@ final class LiveWitnessBackend: WitnessBackend {
         keepARSpace: Bool = false,
         start: @escaping @Sendable (UInt64) async throws -> (@Sendable () async -> Void)
     ) async -> SessionOwner {
+        if Task.isCancelled {
+            if target == .none { enqueueSessionStop() }
+            return store.sessionOwner
+        }
         let pendingForce = cancelPendingModeReconcile()
         let seq = nextSessionRequestSeq()
         if case .avCapture = target {} else { lastRequestedAVConfig = nil }
@@ -2700,18 +2715,13 @@ final class LiveWitnessBackend: WitnessBackend {
         if effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none {
             store.isSessionReady = false
         }
-        let settled = await enqueueAndAwaitSessionOp(
+        return await enqueueAndAwaitSessionOp(
             seq: seq,
             target: target,
             forceRestart: effectiveForce,
             keepARSpace: keepARSpace,
             start: { try await start(seq) }
         )
-        lastCompletedRequestSeq = max(lastCompletedRequestSeq, seq)
-        if seq == sessionRequestSeq, settled == target, target != .none, store.sessionError == nil {
-            store.isSessionReady = true
-        }
-        return settled
     }
 
     #if !targetEnvironment(simulator)
@@ -2733,11 +2743,21 @@ final class LiveWitnessBackend: WitnessBackend {
         forceRestart: Bool = false,
         keepARSpace: Bool = false
     ) async -> SessionOwner {
+        if Task.isCancelled {
+            if target == .none { enqueueSessionStop() }
+            return store.sessionOwner
+        }
         let pendingForce = cancelPendingModeReconcile()
         if target != .none {
-            guard await awaitGearReadyForCapture() else {
-                return .none
+            let seqBeforeDiscovery = sessionRequestSeq
+            let gearReady = await awaitGearReadyForCapture()
+            if Task.isCancelled {
+                if pendingForce && gearReady && sessionRequestSeq == seqBeforeDiscovery {
+                    scheduleModeReconcile(forceRestart: true)
+                }
+                return store.sessionOwner
             }
+            guard gearReady else { return .none }
         }
         let forceDuringDiscovery = cancelPendingModeReconcile()
         let seq = nextSessionRequestSeq()
@@ -2757,7 +2777,7 @@ final class LiveWitnessBackend: WitnessBackend {
             activeBundle?.arSessionResetSinceScan = true
         }
         let startClosure = makeSessionStart(for: target, seq: seq, keepARSpace: keepARSpace, allowInPlace: keepARSpace)
-        let settled = await enqueueAndAwaitSessionOp(
+        return await enqueueAndAwaitSessionOp(
             seq: seq,
             target: target,
             forceRestart: effectiveForce,
@@ -2765,11 +2785,6 @@ final class LiveWitnessBackend: WitnessBackend {
             allowInPlace: keepARSpace,
             start: startClosure
         )
-        lastCompletedRequestSeq = max(lastCompletedRequestSeq, seq)
-        if seq == sessionRequestSeq, settled == target, target != .none, store.sessionError == nil {
-            store.isSessionReady = true
-        }
-        return settled
     }
 
     private struct SessionOpenSnapshot: Sendable {
@@ -5856,8 +5871,10 @@ final class LiveWitnessBackend: WitnessBackend {
                 if !wasProbeCapableAR {
                     let arScan = self.arScan
                     let startSeqBox = self.activeStartSeq
+                    let latestSeqBox = self.latestRequestSeq
                     let settled = await self.awaitSessionTransition(to: probeOwner, forceRestart: true) { [weak self] seq in
                         startSeqBox.withLock { $0 = max($0, seq) }
+                        let isSuperseded: @Sendable () -> Bool = { latestSeqBox.withLock { $0 } != seq }
                         guard let snap: (Setup, UIInterfaceOrientation) = await MainActor.run(body: { [weak self] in
                             guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return nil }
                             var eff = self.effectiveSetup()
@@ -5870,24 +5887,20 @@ final class LiveWitnessBackend: WitnessBackend {
                             throw SessionSupersededError()
                         }
                         try await ARKitHandoffGate.waitIfNeeded()
+                        let canOpen = await MainActor.run { [weak self] () -> Bool in
+                            guard let self else { return false }
+                            return self.sessionRequestSeq == seq && !self.isBackgrounded && !self.isModalPaused
+                        }
+                        guard canOpen, !Task.isCancelled else { throw SessionSupersededError() }
                         _ = try await arScan.open(
                             purpose: .scan,
                             setup: snap.0,
                             keepSpace: false,
                             orientation: snap.1,
-                            attachPreviewView: false
+                            attachPreviewView: false,
+                            isCancelled: isSuperseded
                         )
-                        await MainActor.run { [weak self] in
-                            guard let self else { return }
-                            let latestOri = self.store.interfaceOrientation
-                            if latestOri != .unknown && latestOri != snap.1 {
-                                arScan.setInterfaceOrientation(latestOri)
-                            }
-                            self.lastARSessionActive = true
-                            self.arSessionStartTrueHeadingDeg = self.currentValidTrueHeadingDeg()
-                            self.lastAppliedThermalShedLevel = 0
-                        }
-                        return { [weak self] in
+                        let teardown: @Sendable () async -> Void = { [weak self] in
                             await MainActor.run { [weak self] in
                                 self?.store.arPreviewView = nil
                                 self?.lastARSessionActive = false
@@ -5896,6 +5909,23 @@ final class LiveWitnessBackend: WitnessBackend {
                             await arScan.close()
                             await MainActor.run { [weak self] in self?.clearAudioMeters() }
                         }
+                        let stillCurrent = await MainActor.run { [weak self] () -> Bool in
+                            guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded,
+                                  !self.isModalPaused, !Task.isCancelled else { return false }
+                            let latestOri = self.store.interfaceOrientation
+                            if latestOri != .unknown && latestOri != snap.1 {
+                                arScan.setInterfaceOrientation(latestOri)
+                            }
+                            self.lastARSessionActive = true
+                            self.arSessionStartTrueHeadingDeg = self.currentValidTrueHeadingDeg()
+                            self.lastAppliedThermalShedLevel = 0
+                            return true
+                        }
+                        guard stillCurrent, !Task.isCancelled else {
+                            await teardown()
+                            throw SessionSupersededError()
+                        }
+                        return teardown
                     }
                     guard settled == probeOwner, !Task.isCancelled, !self.isBackgrounded, !self.isModalPaused else {
                         await self.cleanupEmptyHDRIBundleIfNeeded(bURL, isNew: target.isNew)
@@ -6971,13 +7001,15 @@ final class LiveWitnessBackend: WitnessBackend {
         typealias CalResult = (summaries: [LensCalibrationSummary], note: String)
         let taskBox = OSAllocatedUnfairLock<Task<CalResult, Never>?>(uncheckedState: nil)
         let skippedSilentBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let abandonedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
         // Spawn `runCalibration` inside `start` (after prior owner teardown) and bind its `Task`
         // directly to the returned teardown closure to eliminate the TOCTOU gap before
         // `LensCalibrationEngine.acquireRunToken()`.
         let settled = await awaitSessionTransition(to: .lensCalibration, forceRestart: true) { [weak self] seq in
             startSeqBox.withLock { $0 = max($0, seq) }
             let allowed = await MainActor.run { [weak self] () -> Bool in
-                guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded else { return false }
+                guard let self, self.sessionRequestSeq == seq, !self.isBackgrounded,
+                      !abandonedBox.withLock({ $0 }) else { return false }
                 if requireModalPaused {
                     return self.isModalPaused && (modalGen == nil || self.modalGeneration == modalGen)
                 }
@@ -6989,10 +7021,14 @@ final class LiveWitnessBackend: WitnessBackend {
                 AppLogger.info("calibration", "skipping passive calibration: shutter-sound suppression unsupported")
                 throw SessionSupersededError()
             }
-            let runTask = Task<CalResult, Never> {
-                await LensCalibrationEngine.runCalibration(documentsURL: docs)
+            let runTask = try taskBox.withLockUnchecked { slot -> Task<CalResult, Never> in
+                guard !Task.isCancelled, !abandonedBox.withLock({ $0 }) else { throw SessionSupersededError() }
+                let task = Task<CalResult, Never> {
+                    await LensCalibrationEngine.runCalibration(documentsURL: docs)
+                }
+                slot = task
+                return task
             }
-            taskBox.withLockUnchecked { $0 = runTask }
             return {
                 runTask.cancel()
                 await LensCalibrationEngine.cancelAndWait()
@@ -7000,11 +7036,15 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         let runTask = taskBox.withLockUnchecked { $0 }
-        guard settled == .lensCalibration, let runTask, !isBackgrounded, modalMatches() else {
-            runTask?.cancel()
+        guard settled == .lensCalibration, let runTask, !Task.isCancelled, !isBackgrounded, modalMatches() else {
+            abandonedBox.withLock { $0 = true }
+            // The start may have published its task after the first read.
+            let abandonedTask = taskBox.withLockUnchecked { $0 }
+            abandonedTask?.cancel()
             store.isCalibrating = false
             store.calibrationNote = nil
-            if settled == .lensCalibration {
+            if inFlightSessionTarget == .lensCalibration,
+               settled == .lensCalibration || Task.isCancelled || abandonedTask != nil {
                 if !isModalPaused && !isBackgrounded && canTransitionSession() && canAutoReconcile {
                     reconcileSession(forceRestart: true)
                 } else {

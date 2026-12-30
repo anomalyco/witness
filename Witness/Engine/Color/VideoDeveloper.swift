@@ -1602,6 +1602,16 @@ enum VideoExporter {
         let partURL = dir.appending(path: "\(stem).\(UUID().uuidString.prefix(8)).part.mp4")
         try? fm.removeItem(at: partURL)
 
+        struct FinishState: Sendable {
+            enum Phase: Sendable { case idle, finishing, done }
+            var phase: Phase = .idle
+            var cancelRequested = false
+            var cancelDispatched = false
+            var timedOut = false
+            var shouldRemovePart = false
+        }
+        let finishState = OSAllocatedUnfairLock(initialState: FinishState())
+
         do {
             let reader = try AVAssetReader(asset: asset)
             reader.timeRange = readRange
@@ -1742,47 +1752,87 @@ enum VideoExporter {
             }
 
             let writerBox = OSAllocatedUnfairLock<AVAssetWriter>(uncheckedState: writer)
-            let finishTimedOut: Bool = await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                    let done = OSAllocatedUnfairLock(initialState: false)
-                    let resolve: @Sendable (Bool) -> Void = { timedOut in
-                        if done.withLock({ f in if f { return false }; f = true; return true }) {
-                            cont.resume(returning: timedOut)
+            let cancelQueue = DispatchQueue(label: "anomaly.witness.export.cancel", qos: .utility)
+            let scheduleCancelAndCleanup: @Sendable () -> Void = {
+                let shouldDispatch = finishState.withLock { s -> Bool in
+                    guard !s.cancelDispatched else { return false }
+                    s.cancelDispatched = true
+                    s.shouldRemovePart = true
+                    return true
+                }
+                guard shouldDispatch else { return }
+                cancelQueue.async {
+                    let w = writerBox.withLockUnchecked { $0 }
+                    if w.status == .writing {
+                        softLeaf("AVAssetWriter.cancelWriting", onError: { AppLogger.warn("color", $0) }) {
+                            w.cancelWriting()
                         }
                     }
-                    let timer = DispatchWorkItem {
-                        AppLogger.warn("color", "SDR export finishWriting timed out after 15s")
-                        resolve(true)
+                    try? FileManager.default.removeItem(at: partURL)
+                }
+            }
+            let finishTimedOut: Bool = await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    let resolve: @Sendable (Bool) -> Void = { timedOut in
+                        let shouldResume = finishState.withLock { s -> Bool in
+                            guard s.phase != .done else { return false }
+                            s.phase = .done
+                            s.timedOut = timedOut
+                            return true
+                        }
+                        guard shouldResume else { return }
+                        if timedOut {
+                            AppLogger.warn("color", "SDR export finishWriting timed out after 15s")
+                        }
+                        cont.resume(returning: timedOut)
                     }
+                    let shouldFinish = finishState.withLock { s -> Bool in
+                        guard !s.cancelRequested, !Task.isCancelled else {
+                            s.cancelRequested = true
+                            return false
+                        }
+                        s.phase = .finishing
+                        return true
+                    }
+                    guard shouldFinish else {
+                        scheduleCancelAndCleanup()
+                        resolve(false)
+                        return
+                    }
+                    let timer = DispatchWorkItem { resolve(true) }
                     let timerBox = OSAllocatedUnfairLock<DispatchWorkItem?>(uncheckedState: timer)
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 15.0, execute: timer)
-                    writer.finishWriting {
+                    let finishDone: @Sendable () -> Void = {
                         timerBox.withLockUnchecked { $0 }?.cancel()
                         resolve(false)
                     }
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 15.0, execute: timer)
+                    guard !finishState.withLock({ $0.cancelRequested || $0.timedOut }), writer.status == .writing else {
+                        finishDone()
+                        return
+                    }
+                    let started = softLeaf("AVAssetWriter.finishWriting", onError: { AppLogger.warn("color", $0) }) {
+                        writer.finishWriting { finishDone() }
+                    }
+                    if !started { finishDone() }
                 }
             } onCancel: {
-                DispatchQueue.global(qos: .utility).async {
-                    let w = writerBox.withLockUnchecked { $0 }
-                    if w.status == .writing { w.cancelWriting() }
+                let shouldCancel = finishState.withLock { s -> Bool in
+                    guard s.phase != .done else { return false }
+                    s.cancelRequested = true
+                    return s.phase == .finishing
                 }
+                if shouldCancel { scheduleCancelAndCleanup() }
             }
             if finishTimedOut {
-                DispatchQueue.global(qos: .utility).async {
-                    let w = writerBox.withLockUnchecked { $0 }
-                    if w.status == .writing { w.cancelWriting() }
-                }
-                try? fm.removeItem(at: partURL)
+                scheduleCancelAndCleanup()
                 throw VideoDeveloperError.unwritten("Export timed out while finalizing.")
             }
-            if Task.isCancelled {
-                try? fm.removeItem(at: partURL)
+            if Task.isCancelled || finishState.withLock({ $0.cancelRequested }) {
+                scheduleCancelAndCleanup()
                 throw CancellationError()
             }
             guard writer.status == .completed else {
-                let underlying = writer.error
-                try? fm.removeItem(at: partURL)
-                throw underlying ?? VideoDeveloperError.unwritten(nil)
+                throw writer.error ?? VideoDeveloperError.unwritten(nil)
             }
 
             try promotePartFile(partURL, to: outURL, fileManager: fm)
@@ -1791,7 +1841,10 @@ enum VideoExporter {
             AppLogger.info("color", "Exported SDR video \(outURL.lastPathComponent)")
             return outURL
         } catch {
-            try? fm.removeItem(at: partURL)
+            // The cancel queue owns cleanup until cancelWriting() returns.
+            if !finishState.withLock({ $0.shouldRemovePart }) {
+                try? fm.removeItem(at: partURL)
+            }
             throw error
         }
     }

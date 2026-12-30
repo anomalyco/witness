@@ -906,7 +906,7 @@ enum LensCalibrationEngine {
             if let cal = await captureDepthCalibration(device: trueDepth, queue: queue, timeoutSeconds: 5.0, token: token) {
                 newlyCaptured[trueDepthKey] = cal
             } else if !isCancelled(),
-                      let cal = await captureDepthPhotoCalibration(device: trueDepth, queue: queue, timeoutSeconds: 6.0, token: token) {
+                      let cal = await captureDepthPhotoCalibration(device: trueDepth, queue: queue, timeoutSeconds: 8.0, token: token) {
                 newlyCaptured[trueDepthKey] = cal
             }
         }
@@ -917,7 +917,7 @@ enum LensCalibrationEngine {
             if let cal = await captureDepthCalibration(device: lidar, queue: queue, timeoutSeconds: 5.0, token: token) {
                 newlyCaptured[lidarKey] = cal
             } else if !isCancelled(),
-                      let cal = await captureDepthPhotoCalibration(device: lidar, queue: queue, timeoutSeconds: 6.0, token: token) {
+                      let cal = await captureDepthPhotoCalibration(device: lidar, queue: queue, timeoutSeconds: 8.0, token: token) {
                 newlyCaptured[lidarKey] = cal
             }
         }
@@ -1170,15 +1170,15 @@ enum LensCalibrationEngine {
                 runner.completeNow()
                 return
             }
+            runner.armTimeout()
             queue.async {
-                guard !token.isCancelled, output.isCameraCalibrationDataDeliverySupported else {
+                guard !token.isCancelled, !runner.isFinished, output.isCameraCalibrationDataDeliverySupported else {
                     runner.completeNow()
                     return
                 }
                 let settings = makePhotoSettings(for: output)
                 settings.virtualDeviceConstituentPhotoDeliveryEnabledDevices = devices
                 settings.isCameraCalibrationDataDeliveryEnabled = true
-                runner.armTimeout()
                 let ok = softLeaf("cal.capturePhoto", onError: { AppLogger.warn("calibration", $0) }) {
                     output.capturePhoto(with: settings, delegate: runner)
                 }
@@ -1216,8 +1216,9 @@ enum LensCalibrationEngine {
                 runner.completeNow(nil)
                 return
             }
+            runner.armTimeout()
             queue.async {
-                guard !token.isCancelled, let input = try? AVCaptureDeviceInput(device: device) else {
+                guard !token.isCancelled, !runner.isFinished, let input = try? AVCaptureDeviceInput(device: device) else {
                     runner.completeNow(nil)
                     return
                 }
@@ -1245,13 +1246,12 @@ enum LensCalibrationEngine {
                 selectDepthFormatIfNeeded(on: device)
                 disableGDCAndResetLogColor(on: [device] + device.constituentDevices)
 
-                guard token.setActiveSession(session, on: queue) else {
+                guard !token.isCancelled, !runner.isFinished, token.setActiveSession(session, on: queue) else {
                     runner.completeNow(nil)
                     return
                 }
-                runner.armTimeout()
                 session.startRunning()
-                if !session.isRunning || token.isCancelled {
+                if !session.isRunning || token.isCancelled || runner.isFinished {
                     if session.isRunning { session.stopRunning() }
                     runner.completeNow(nil)
                 }
@@ -1294,8 +1294,9 @@ enum LensCalibrationEngine {
                 runner.completeNow()
                 return
             }
+            runner.armTimeout()
             queue.async {
-                guard !token.isCancelled, let input = try? AVCaptureDeviceInput(device: device) else {
+                guard !token.isCancelled, !runner.isFinished, let input = try? AVCaptureDeviceInput(device: device) else {
                     runner.completeNow()
                     return
                 }
@@ -1323,26 +1324,25 @@ enum LensCalibrationEngine {
                 output.maxPhotoQualityPrioritization = .speed
                 session.commitConfiguration()
                 disableGDCAndResetLogColor(on: [device] + device.constituentDevices)
-                guard token.setActiveSession(session, on: queue) else {
+                guard !token.isCancelled, !runner.isFinished, token.setActiveSession(session, on: queue) else {
                     runner.completeNow()
                     return
                 }
                 session.startRunning()
-                if token.isCancelled {
+                if token.isCancelled || runner.isFinished {
                     if session.isRunning { session.stopRunning() }
                     runner.completeNow()
                     return
                 }
 
                 queue.asyncAfter(deadline: .now() + 0.5) {
-                    guard !token.isCancelled, session.isRunning, output.isDepthDataDeliveryEnabled else {
+                    guard !token.isCancelled, !runner.isFinished, session.isRunning, output.isDepthDataDeliveryEnabled else {
                         runner.completeNow()
                         return
                     }
                     let settings = makePhotoSettings(for: output)
                     settings.isDepthDataDeliveryEnabled = true
                     settings.isDepthDataFiltered = false
-                    runner.armTimeout()
                     let ok = softLeaf("cal.depthPhoto", onError: { AppLogger.warn("calibration", $0) }) {
                         output.capturePhoto(with: settings, delegate: runner)
                     }
@@ -1458,12 +1458,14 @@ enum LensCalibrationEngine {
             self.lock.withLockUnchecked { $0.selfRetain = self }
         }
 
+        var isFinished: Bool { lock.withLockUnchecked { $0.finished } }
+
         func armTimeout() {
             let work = DispatchWorkItem { [weak self] in
                 self?.completeNow(timedOut: true)
             }
             let shouldSchedule = lock.withLockUnchecked { s -> Bool in
-                guard !s.finished else { return false }
+                guard !s.finished, s.timeoutWork == nil else { return false }
                 s.timeoutWork = work
                 return true
             }
@@ -1554,12 +1556,14 @@ enum LensCalibrationEngine {
             self.lock.withLockUnchecked { $0.selfRetain = self }
         }
 
+        var isFinished: Bool { lock.withLockUnchecked { $0.finished } }
+
         func armTimeout() {
             let work = DispatchWorkItem { [weak self] in
                 self?.completeNow(nil, timedOut: true)
             }
             let shouldSchedule = lock.withLockUnchecked { s -> Bool in
-                guard !s.finished else { return false }
+                guard !s.finished, s.timeoutWork == nil else { return false }
                 s.timeoutWork = work
                 return true
             }
