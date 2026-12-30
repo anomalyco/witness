@@ -21,6 +21,8 @@ struct MainViewfinderView: View {
     @State private var ridePresentedViaCover: Bool = false
     /// Shot count at the last automatic light shot. A failed shot leaves the count alone, which stops retries.
     @State private var lastAutoShotCount: Int = -1
+    /// The Pro strip grows when a control opens, and the scope and the scrim make room for it.
+    @State private var proStripHeight: CGFloat = WT.hitMin
     @Namespace private var glass
 
     private enum PiPCorner: CaseIterable {
@@ -52,6 +54,14 @@ struct MainViewfinderView: View {
         store.mode == .audio
     }
 
+    /// The camera itself, with no job borrowing the viewfinder.
+    private var isCamera: Bool { store.toolCapture == nil && !isAudioStage }
+
+    /// The Ruler takes over the whole screen. Previz draws the same markers, but it stays the camera.
+    private var isRulerOpen: Bool { !store.previzActive && store.survey.active }
+
+    private var isPrevizOn: Bool { store.previzActive && isCamera && !store.isFront }
+
     private var isGuidedStep: (scan: Bool, light: Bool, plate: Bool) {
         guard store.mode == .doItAll, store.doItAll.active else { return (false, false, false) }
         return (store.doItAll.current == .scan, store.doItAll.current == .hdri, store.doItAll.current == .cleanPlate)
@@ -60,7 +70,7 @@ struct MainViewfinderView: View {
     private var isCleanPlate: Bool { store.toolCapture == .cleanPlate || isGuidedStep.plate }
 
     private var isFullBleedMode: Bool {
-        if store.survey.active { return true }
+        if isRulerOpen { return true }
         guard !isAudioStage else { return false }
         return store.setup.beside || store.mode == .scan || store.mode == .hdri
             || isGuidedStep.scan || isGuidedStep.light
@@ -73,25 +83,31 @@ struct MainViewfinderView: View {
 
     private var isIdleChrome: Bool { !isCapturing && !isChromeHidden }
 
-    private var showsModeStrip: Bool { isIdleChrome && store.toolCapture == nil }
-
-    private var showsScanTypes: Bool {
-        showsModeStrip && store.mode == .scan && store.scanChoices.count > 1
-    }
-
     /// Stays through the short preparing phase, so its glass can turn into the timer.
     private var showsFormatPill: Bool {
-        !isChromeHidden && (!isCapturing || store.phase == .preparing) && store.toolCapture == nil && store.viewfinderMode == .capture && !isAudioStage
+        !isChromeHidden && (!isCapturing || store.phase == .preparing) && isCamera
     }
 
+    private var showsProStrip: Bool {
+        router.isProStripOn && isCamera && !isChromeHidden && !router.isControlsOpen
+    }
+
+    /// Only the back camera can be tracked. Once on, the switch stays so it can always be turned off.
+    private var showsPrevizToggle: Bool {
+        isIdleChrome && isCamera && (store.previzActive || (!store.setup.beside && !store.isFront))
+    }
+
+    /// Hidden with Previz on, because only the 1× lens can be tracked.
     private var showsLensZoom: Bool {
-        isIdleChrome && store.toolCapture == nil && (store.mode == .take || store.mode == .dual)
+        isIdleChrome && isCamera && !isPrevizOn
             && !store.setup.beside && !store.isFront
             && store.gear.names(front: false).count > 1
     }
 
+    private var showsBottomPills: Bool { showsPrevizToggle || showsLensZoom }
+
     private var showsCinemaOverlays: Bool {
-        !isAudioStage && !ViewfinderRenderConfig.suppressesCinemaOverlays(store: store)
+        !isAudioStage && (isPrevizOn || !ViewfinderRenderConfig.suppressesCinemaOverlays(store: store))
     }
 
     private var showsFalseColorLegend: Bool {
@@ -99,7 +115,7 @@ struct MainViewfinderView: View {
     }
 
     private var showsPrompter: Bool {
-        store.setup.script.on && !isAudioStage && !store.survey.active && store.vfIsFilmMode
+        store.setup.script.on && !isAudioStage && !isRulerOpen && store.vfIsFilmMode
     }
 
     /// The teleprompter sits by the lens. With another camera it joins the bottom stack instead.
@@ -141,7 +157,7 @@ struct MainViewfinderView: View {
     }
 
     private var showPiP: Bool {
-        guard !isAudioStage, !store.survey.active, store.vfIsFilmMode, store.setup.screen.pip else { return false }
+        guard !isAudioStage, !isRulerOpen, !isPrevizOn, store.vfIsFilmMode, store.setup.screen.pip else { return false }
         guard store.hasSecondaryFeed || store.isSimulated else { return false }
         return store.hasSecondaryFeed || store.captureCameras == .both
     }
@@ -175,7 +191,7 @@ struct MainViewfinderView: View {
 
                 // One persistent stage, so rotation, mode changes and Controls move the Metal view
                 // instead of recreating it. The overlay keeps a full-screen picture from growing the ZStack.
-                if !isAudioStage || store.survey.active {
+                if !isAudioStage || isRulerOpen {
                     let spec = cameraStageSpec(
                         size: size,
                         safe: safe,
@@ -193,7 +209,7 @@ struct MainViewfinderView: View {
                 }
 
                 Group {
-                    if store.survey.active {
+                    if isRulerOpen {
                         SurveyOverlayView(store: store) {
                             store.backend?.setSurveyActive(false)
                         }
@@ -254,6 +270,8 @@ struct MainViewfinderView: View {
             .animation(WT.motion(WT.medium, reduce: reduceMotion), value: router.isControlsOpen)
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.mode)
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isCapturing)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: showsProStrip)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isPrevizOn)
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: message)
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.postTakeBanner)
         }
@@ -280,7 +298,7 @@ struct MainViewfinderView: View {
     }
 
     /// Height of the controls stacked at the bottom of the picture.
-    private func bottomStackHeight(isLandscape: Bool) -> CGFloat {
+    private var bottomStackHeight: CGFloat {
         var rows: [CGFloat] = []
         if showsFalseColorLegend { rows.append(28) }
         if isCapturing {
@@ -288,10 +306,9 @@ struct MainViewfinderView: View {
             if store.vfIsLightSessionOpen { rows.append(WT.hitMin) }
         } else if !isChromeHidden {
             if quietLine != nil { rows.append(20) }
-            if showsLensZoom { rows.append(WT.hitMin) }
-            if showsScanTypes { rows.append(WT.hitMin) }
-            if showsModeStrip && !isLandscape { rows.append(WT.hitMin) }
+            if showsBottomPills { rows.append(WT.hitMin) }
         }
+        if showsProStrip { rows.append(proStripHeight) }
         return rows.reduce(0, +) + CGFloat(max(0, rows.count - 1)) * Self.stackSpacing
     }
 
@@ -307,8 +324,8 @@ struct MainViewfinderView: View {
         )
         // Keep the live viewfinder full-bleed so the Liquid Glass Controls sheet refracts it.
         let fullBleed = isFullBleedMode
-        let canFocus = !store.survey.active && store.mode != .scan && !isGuidedStep.scan
-        let bottomStack = bottomStackHeight(isLandscape: isLandscape)
+        let canFocus = !isRulerOpen && store.mode != .scan && !isGuidedStep.scan
+        let bottomStack = bottomStackHeight
 
         if isLandscape {
             let column = Self.columnWidth + Self.columnGap
@@ -559,7 +576,6 @@ struct MainViewfinderView: View {
                     store: store,
                     router: router,
                     isVertical: true,
-                    showsModeStrip: showsModeStrip,
                     onToggleRide: toggleRide
                 )
             }
@@ -586,20 +602,11 @@ struct MainViewfinderView: View {
 
     @ViewBuilder
     private var topBarLeading: some View {
-        if showsFormatPill, !(router.isLandscape && router.isControlsOpen) {
-            FormatPill(store: store) { router.toggleControls() }
-                .glassEffectID("status", in: glass)
-                .allowsHitTesting(store.phase == .idle)
-        } else if let tool = store.toolCapture, isIdleChrome {
-            Text(tool.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .padding(.horizontal, 16)
-                .frame(minHeight: WT.hitMin)
-                .glassEffect(WT.chromeGlass, in: .capsule)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("vf.tool_title")
+        if let job = store.toolCapture {
+            if isIdleChrome { JobTitle(title: job.title) }
+        } else if isIdleChrome, isCamera {
+            ProjectPill(name: store.activeProject?.project.name) { router.openSheet(.projects) }
+                .glassEffectID("project", in: glass)
         }
     }
 
@@ -623,28 +630,28 @@ struct MainViewfinderView: View {
             if isIdleChrome {
                 GlassTextButton(title: "Done", id: "vf.tool_done") { store.backend?.endToolCapture() }
             }
-        } else if isIdleChrome {
-            if store.permissions.microphone == .denied, showsFormatPill, !router.isControlsOpen { meter }
-            if router.isLandscape || !router.isControlsOpen {
-                if store.setupMode == .companion, showsFormatPill {
-                    GlassCircleButton(symbol: "movieclapper", label: "Slate", id: "vf.slate") {
-                        router.openCover(.slate)
-                    }
-                    .glassEffectID("slate", in: glass)
+        } else if showsFormatPill {
+            if store.permissions.microphone == .denied, isIdleChrome, !router.isControlsOpen {
+                // Only the symbol, so the project keeps its name.
+                GlassCircleButton(symbol: "mic.slash.fill", label: "Microphone off", id: "vf.mic_off", badge: WT.warn) {
+                    WT.hapticLight()
+                    router.openSheet(.audio)
                 }
-                GlassCircleButton(symbol: "slider.horizontal.3", label: "Controls", id: "vf.pro") {
-                    router.toggleControls()
+            }
+            if !(router.isLandscape && router.isControlsOpen) {
+                FormatPill(store: store, isOn: showsProStrip) {
+                    if router.isControlsOpen { router.closeControls() } else { router.isProStripOn.toggle() }
                 }
-                .glassEffectID("controls", in: glass)
-                GlassCircleButton(
-                    symbol: "ellipsis",
-                    label: "Tools and Settings",
-                    id: "vf.tools",
-                    badge: store.offload.isRunning ? WT.ok : nil
-                ) {
+                .glassEffectID("status", in: glass)
+                .allowsHitTesting(store.phase == .idle)
+            }
+            if isIdleChrome, router.isLandscape || !router.isControlsOpen {
+                GlassCircleButton(symbol: "plus", label: "Add", id: "vf.add") {
+                    WT.hapticLight()
                     router.openSheet(.tools)
                 }
-                .glassEffectID("tools", in: glass)
+                .accessibilityHint("Scans, light, measuring and on-set tools")
+                .glassEffectID("add", in: glass)
             }
         }
     }
@@ -767,8 +774,14 @@ struct MainViewfinderView: View {
     // MARK: - Bottom Stack
 
     /// The plain sentence for the current mode, when nothing is running.
+    /// Only news to someone who set up both cameras. Landscape is short, so there it sits beside the switch.
+    private var previzLine: String? {
+        isPrevizOn && store.recordsBothCameras ? "Previz films the back camera only" : nil
+    }
+
     private var quietLine: String? {
         guard isIdleChrome else { return nil }
+        if isPrevizOn { return router.isLandscape ? nil : previzLine }
         if store.mode == .scan { return store.scanSubmode.viewfinderLine }
         guard store.mode == .hdri else { return nil }
         let progress = store.hdriProgress
@@ -832,35 +845,47 @@ struct MainViewfinderView: View {
                 QuietLine(text: quietLine)
             }
 
-            if showsLensZoom || showsScanTypes || (showsModeStrip && !isLandscape) {
-                bottomPills(isLandscape: isLandscape)
+            if showsProStrip {
+                ProStripView(store: store, router: router)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { proStripHeight = $0 }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 10)))
             }
+
+            if showsBottomPills { bottomPills }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    private func bottomPills(isLandscape: Bool) -> some View {
+    /// Previz on the left and the lens in the centre. With Previz on, adding a marker takes the lens's place.
+    private var bottomPills: some View {
         GlassEffectContainer(spacing: 8) {
-            VStack(spacing: Self.stackSpacing) {
-                if showsLensZoom {
+            HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    if showsPrevizToggle {
+                        PrevizToggle(isOn: store.previzActive) { store.backend?.setPreviz(!store.previzActive) }
+                            .layoutPriority(1)
+                    }
+                    if router.isLandscape, let previzLine { QuietLine(text: previzLine) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isPrevizOn {
+                    AddMarkerButton(store: store)
+                } else if showsLensZoom {
                     LensSwitcherPill(gear: store.gear, activeLens: store.setup.back.lens) {
                         store.backend?.selectBackLens($0)
                     }
                 }
-                if showsScanTypes {
-                    GlassSegmentedPill(
-                        items: store.scanChoices,
-                        selected: store.scanSubmode,
-                        label: \.viewfinderLabel,
-                        idPrefix: "vf.scan_sub",
-                        accessibilityName: "Scan type"
-                    ) { store.backend?.selectScanSubmode($0) }
-                }
-                if showsModeStrip && !isLandscape {
-                    ModeStripView(selected: store.viewfinderMode) {
-                        store.backend?.selectViewfinderMode($0)
+
+                HStack(spacing: 0) {
+                    if isPrevizOn, !store.survey.points.isEmpty {
+                        GlassCircleButton(symbol: "arrow.uturn.backward", label: "Remove last marker", id: "previz.undo") {
+                            WT.hapticLight()
+                            store.backend?.removeLastSurveyPoint()
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
     }
@@ -917,7 +942,7 @@ struct MainViewfinderView: View {
         let isOpen = store.vfIsLightProbe && count > 0 && count < progress.sectors.count
         return AutoShot(
             isReady: isOpen && progress.alignedToTarget && !progress.isStitching && store.phase == .idle
-                && !isOverlayPaused && !router.isControlsOpen && !store.survey.active,
+                && !isOverlayPaused && !router.isControlsOpen && !isRulerOpen,
             target: isOpen ? progress.nearestSectorID : nil,
             count: store.vfIsLightProbe ? count : 0
         )
@@ -945,10 +970,6 @@ struct MainViewfinderView: View {
         let imageRect = spec.fill
             ? ViewfinderGeometry.fittedRect(in: container, aspect: aspect, fill: true)
             : CGRect(origin: .zero, size: fitted.size)
-        let isNativeScanHost = !store.survey.active && store.mode == .scan
-            && ((store.scanSubmode == .object && store.objectCaptureSession != nil)
-                || (store.scanSubmode == .room && store.roomCaptureView != nil))
-        let canSwipeModes = showsModeStrip && !store.survey.active && !router.isControlsOpen && !isNativeScanHost
         let swapPhonePiP = isPhonePiPFeedSwapped
         var cfg = ViewfinderRenderConfig.from(
             store: store,
@@ -957,7 +978,7 @@ struct MainViewfinderView: View {
             reduceMotion: reduceMotion,
             isPaused: isPreviewPaused
         )
-        if swapPhonePiP && showsCinemaOverlays {
+        if (swapPhonePiP || isPrevizOn) && showsCinemaOverlays {
             let sc = store.setup.screen
             cfg.falseColor = sc.falseColor
             cfg.zebras = sc.burnt
@@ -975,12 +996,11 @@ struct MainViewfinderView: View {
         return ZStack {
             // Sized to the picture itself, so overlays and tap to focus line up with it exactly.
             ZStack {
-                // The mode swipe lives here only, so it never steals drags from the inset, the scope or the toast.
                 ZStack {
                     activePreviewSurface(config: cfg, enableScope: scopeActive)
                         .overlay { Color.black.opacity(transitioning ? 0.24 : 0) }
 
-                    if isCleanPlate && !store.survey.active && !transitioning {
+                    if isCleanPlate && !isRulerOpen && !transitioning {
                         LastTakeOnionSkin(store: store)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
@@ -1008,7 +1028,15 @@ struct MainViewfinderView: View {
                         }
                     }
 
-                    if store.setup.screen.level && !spec.isShrunk && !store.survey.active {
+                    if isPrevizOn && !transitioning {
+                        PrevizOverlay(survey: store.survey, camera: .current, showsReticle: isIdleChrome)
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .position(x: imageRect.midX, y: imageRect.midY)
+                            .transition(.opacity)
+                    }
+
+                    // The Previz crosshair uses the same spot.
+                    if store.setup.screen.level && !spec.isShrunk && !isRulerOpen && !(isPrevizOn && isIdleChrome) {
                         HorizonLevelOverlay(
                             meterHub: store.meterHub,
                             fallbackPitch: store.telemetry.pitchDeg,
@@ -1023,15 +1051,13 @@ struct MainViewfinderView: View {
                     }
                 }
                 .frame(width: fitted.width, height: fitted.height)
-                .contentShape(Rectangle())
                 .animation(WT.motion(.easeOut(duration: 0.14), reduce: reduceMotion), value: transitioning)
                 .animation(WT.motion(.easeOut(duration: 0.16), reduce: reduceMotion), value: showTransitionSpinner)
                 .task(id: "\(transitioning)-\(transitionRetryNonce)") {
                     await watchTransition(transitioning)
                 }
-                .simultaneousGesture(modeSwipeGesture, isEnabled: canSwipeModes)
 
-                if !spec.isShrunk && !store.survey.active {
+                if !spec.isShrunk && !isRulerOpen {
                     if store.vfIsLightProbe {
                         // Centred on the picture itself; the insets only mark where dots would hide under a bar.
                         HDRIGuideOverlay(progress: store.hdriProgress, insets: insets)
@@ -1217,7 +1243,7 @@ struct MainViewfinderView: View {
     private var isARScanContext: Bool {
         store.mode == .scan ||
         isGuidedStep.scan ||
-        store.survey.active ||
+        isRulerOpen ||
         store.phase == .scanning ||
         (store.mode == .take && store.setup.what == .scan)
     }
@@ -1225,7 +1251,7 @@ struct MainViewfinderView: View {
     private var shouldHostNativeARPreview: Bool {
         guard !store.isSimulated, store.arPreviewView != nil, isARScanContext else { return false }
         let isFaceScan = store.mode == .scan && store.scanSubmode == .face
-        if !store.survey.active && !isFaceScan && store.setup.scan.showConfidence {
+        if !isRulerOpen && !isFaceScan && store.setup.scan.showConfidence {
             // Confidence overlay is rendered by MetalViewfinderView; skip ARView host when enabled.
             return false
         }
@@ -1233,14 +1259,14 @@ struct MainViewfinderView: View {
     }
 
     private var isUsingNativeARHost: Bool {
-        if !store.survey.active && store.mode == .scan && store.scanSubmode == .object && store.objectCaptureSession != nil { return true }
-        if !store.survey.active && store.mode == .scan && store.scanSubmode == .room && store.roomCaptureView != nil { return true }
+        if !isRulerOpen && store.mode == .scan && store.scanSubmode == .object && store.objectCaptureSession != nil { return true }
+        if !isRulerOpen && store.mode == .scan && store.scanSubmode == .room && store.roomCaptureView != nil { return true }
         if shouldHostNativeARPreview { return true }
         return false
     }
 
     private var expectsMetalLiveFrame: Bool {
-        if store.survey.active { return true }
+        if isRulerOpen { return true }
         if isAudioStage || isUsingNativeARHost { return false }
         if store.mode == .scan {
             switch store.scanSubmode {
@@ -1261,11 +1287,11 @@ struct MainViewfinderView: View {
 
     @ViewBuilder
     private func activePreviewSurface(config: ViewfinderRenderConfig, enableScope: Bool) -> some View {
-        if !store.survey.active && store.mode == .scan && store.scanSubmode == .object, let session = store.objectCaptureSession {
+        if !isRulerOpen && store.mode == .scan && store.scanSubmode == .object, let session = store.objectCaptureSession {
             ObjectCaptureView(session: session)
                 .id(session.id)
                 .transition(.identity)
-        } else if !store.survey.active && store.mode == .scan && store.scanSubmode == .room, let rcv = store.roomCaptureView {
+        } else if !isRulerOpen && store.mode == .scan && store.scanSubmode == .room, let rcv = store.roomCaptureView {
             HostedUIView(view: rcv)
                 .transition(.identity)
         } else if shouldHostNativeARPreview, let arv = store.arPreviewView {
@@ -1375,24 +1401,7 @@ struct MainViewfinderView: View {
         }
     }
 
-    // MARK: - Gestures & Actions
-
-    private var modeSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 36)
-            .onEnded { value in
-                guard showsModeStrip, !router.isControlsOpen, !store.survey.active else { return }
-                guard abs(value.translation.width) > abs(value.translation.height) * 2.2,
-                      abs(value.predictedEndTranslation.width) > 100 else { return }
-                let all = ViewfinderMode.allCases
-                guard let index = all.firstIndex(of: store.viewfinderMode) else { return }
-                let next = index + (value.translation.width < 0 ? 1 : -1)
-                guard all.indices.contains(next) else { return }
-                WT.hapticSelect()
-                withAnimation(WT.motion(WT.spring, reduce: reduceMotion)) {
-                    store.backend?.selectViewfinderMode(all[next])
-                }
-            }
-    }
+    // MARK: - Actions
 
     private func cycleScope() {
         let order: [Setup.Screen.Scope] = [.histogram, .waveform, .parade]

@@ -809,6 +809,14 @@ struct WitnessApp: App {
             }
         }
 
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-previz") { backend.setPreviz(true) }
+        if arguments.contains("-prostrip") {
+            router.isProStripOn = true
+            // Only for this launch.
+            UserDefaults.standard.removeObject(forKey: WitnessRouter.proStripKey)
+        }
+
         if launch.startRecording && !store.phase.isActivelyRecording && !router.showOnboarding {
             try? await Task.sleep(for: .milliseconds(250))
             backend.triggerPrimaryAction()

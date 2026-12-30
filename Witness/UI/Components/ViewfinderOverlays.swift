@@ -1396,11 +1396,16 @@ struct SurveyOverlayView: View {
         let survey = store.survey
 
         ZStack {
-            surveyCanvas(survey: survey)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            SurveyMarkersView(
+                survey: survey,
+                imperial: useImperial,
+                filledAspect: store.isSimulated ? nil : store.activePreviewAspect,
+                previewsNextPoint: true
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
-            centerReticle(survey: survey)
+            SurveyReticle(survey: survey, imperial: useImperial)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -1420,251 +1425,6 @@ struct SurveyOverlayView: View {
             useImperial = store.survey.useImperial
         }
         .accessibilityIdentifier("survey.overlay")
-    }
-
-    /// Maps ARKit's normalized imageResolution-space screenPoint into the full-bleed aspect-fill rect.
-    private static func aspectFillRect(for rawAspect: CGFloat, in size: CGSize) -> CGRect {
-        let baseAspect = (rawAspect.isFinite && rawAspect > 0.1) ? rawAspect : (4.0 / 3.0)
-        let isPortrait = size.height > size.width
-        let sourceAspect = isPortrait
-            ? (baseAspect > 1.0 ? 1.0 / baseAspect : baseAspect)
-            : (baseAspect < 1.0 ? 1.0 / baseAspect : baseAspect)
-        let viewAspect = size.width / size.height
-        if viewAspect < sourceAspect {
-            let fillW = size.height * sourceAspect
-            return CGRect(x: (size.width - fillW) * 0.5, y: 0, width: fillW, height: size.height)
-        } else {
-            let fillH = size.width / sourceAspect
-            return CGRect(x: 0, y: (size.height - fillH) * 0.5, width: size.width, height: fillH)
-        }
-    }
-
-    private func surveyCanvas(survey: SurveySnapshot) -> some View {
-        let isSimulated = store.isSimulated
-        let previewAspect = store.activePreviewAspect
-        let imperial = useImperial
-        return Canvas { ctx, size in
-            guard size.width > 1, size.height > 1 else { return }
-            let points = survey.points
-            let viewport = CGRect(origin: .zero, size: size)
-            let projectionRect = isSimulated ? viewport : Self.aspectFillRect(for: previewAspect, in: size)
-            let project: (CGPoint) -> CGPoint = { sp in
-                CGPoint(
-                    x: projectionRect.minX + sp.x * projectionRect.width,
-                    y: projectionRect.minY + sp.y * projectionRect.height
-                )
-            }
-            let labelBounds = viewport.insetBy(dx: 10, dy: 10)
-            let pinBounds = viewport.insetBy(dx: -24, dy: -24)
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-
-            // Rubber-band preview from last point to active reticle
-            if survey.reticleHitValid,
-               let last = points.last,
-               let sp = last.screenPoint,
-               sp.x.isFinite, sp.y.isFinite,
-               abs(sp.x) <= 2.0, abs(sp.y) <= 2.0 {
-                let p = project(sp)
-                var preview = Path()
-                preview.move(to: p)
-                preview.addLine(to: center)
-                ctx.stroke(
-                    preview,
-                    with: .color(Color.black.opacity(0.32)),
-                    style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [4, 4])
-                )
-                ctx.stroke(
-                    preview,
-                    with: .color(WT.ink.opacity(0.45)),
-                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [4, 4])
-                )
-            }
-
-            // Connecting segments & midpoint 3D distance labels
-            if points.count >= 2 {
-                for i in 0..<(points.count - 1) {
-                    let a = points[i]
-                    let b = points[i + 1]
-                    guard let sa = a.screenPoint, let sb = b.screenPoint,
-                          sa.x.isFinite, sa.y.isFinite, sb.x.isFinite, sb.y.isFinite,
-                          max(abs(sa.x), abs(sa.y)) <= 3.0 || max(abs(sb.x), abs(sb.y)) <= 3.0 else {
-                        continue
-                    }
-                    let pa = project(sa)
-                    let pb = project(sb)
-
-                    var seg = Path()
-                    seg.move(to: pa)
-                    seg.addLine(to: pb)
-                    OverlayDraw.strokeOutlined(
-                        &ctx,
-                        seg,
-                        color: WT.ink.opacity(0.92),
-                        width: 1.5,
-                        outlineOpacity: 0.48
-                    )
-
-                    let mid = CGPoint(x: (pa.x + pb.x) * 0.5, y: (pa.y + pb.y) * 0.5)
-                    let screenLen = hypot(pb.x - pa.x, pb.y - pa.y)
-                    if screenLen > 30, labelBounds.contains(mid) {
-                        let distM = Double(simd_distance(a.position, b.position))
-                        let text = Formatters.distance(distM, imperial: imperial)
-                        OverlayDraw.drawBadge(
-                            &ctx,
-                            text: text,
-                            font: WT.label(10.5, weight: .semibold),
-                            color: WT.ink,
-                            at: mid,
-                            anchor: .center,
-                            background: Color.black.opacity(0.70),
-                            border: WT.hairlineStrong,
-                            padX: 6,
-                            padY: 2.5,
-                            cornerRadius: 99,
-                            clampIn: labelBounds
-                        )
-                    }
-                }
-            }
-
-            // Projected named 3D survey pins
-            for (index, pt) in points.enumerated() {
-                guard let sp = pt.screenPoint,
-                      sp.x.isFinite, sp.y.isFinite,
-                      sp.x >= -0.05, sp.x <= 1.05,
-                      sp.y >= -0.05, sp.y <= 1.05 else {
-                    continue
-                }
-                let p = project(sp)
-                guard pinBounds.contains(p) else { continue }
-                drawSurveyPin(&ctx, point: pt, index: index, at: p, clampIn: labelBounds)
-            }
-        }
-    }
-
-    private func drawSurveyPin(
-        _ ctx: inout GraphicsContext,
-        point: SurveyPoint,
-        index: Int,
-        at p: CGPoint,
-        clampIn bounds: CGRect
-    ) {
-        let pinColor: Color
-        switch point.kind {
-        case .origin: pinColor = WT.warn
-        case .floor: pinColor = WT.ok
-        case .point, .aCam, .actor, .prop: pinColor = WT.ink
-        }
-
-        // Crisp dot with dark halo & low-confidence caution ring
-        let outerR: CGFloat = 5.5
-        let outerRect = CGRect(x: p.x - outerR, y: p.y - outerR, width: outerR * 2, height: outerR * 2)
-        ctx.fill(Path(ellipseIn: outerRect.insetBy(dx: -1.5, dy: -1.5)), with: .color(Color.black.opacity(0.55)))
-        ctx.fill(Path(ellipseIn: outerRect), with: .color(pinColor))
-        if point.confidence == 0 {
-            ctx.stroke(Path(ellipseIn: outerRect.insetBy(dx: -2.0, dy: -2.0)), with: .color(WT.caution), lineWidth: 1.2)
-        } else {
-            let coreR: CGFloat = 1.8
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2)),
-                with: .color(WT.base)
-            )
-        }
-
-        // Label + kind micro-tag
-        let trimmed = point.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = trimmed.isEmpty ? "P\(index + 1)" : trimmed
-        let kindText = point.kind.label
-        let showTag = title.caseInsensitiveCompare(point.kind.label) != .orderedSame
-
-        let resolvedTitle = ctx.resolve(Text(title).font(WT.label(10.5, weight: .semibold)).foregroundStyle(WT.ink))
-        let titleSize = resolvedTitle.measure(in: CGSize(width: 180, height: 24))
-        let resolvedTag = showTag
-            ? ctx.resolve(Text(kindText).font(WT.label(8.5, weight: .medium)).foregroundStyle(WT.inkSecondary))
-            : nil
-        let tagSize = resolvedTag?.measure(in: CGSize(width: 100, height: 20)) ?? .zero
-
-        let gap: CGFloat = showTag ? 5 : 0
-        let padX: CGFloat = 6.5
-        let padY: CGFloat = 2.5
-        let boxW = titleSize.width + gap + tagSize.width + padX * 2
-        let boxH = max(titleSize.height, tagSize.height) + padY * 2
-
-        let placeBelow = p.y - outerR - 6 - boxH < bounds.minY
-        var boxX = p.x - boxW * 0.5
-        var boxY = placeBelow ? (p.y + outerR + 6) : (p.y - outerR - 6 - boxH)
-        if bounds.width >= boxW {
-            boxX = min(max(boxX, bounds.minX), bounds.maxX - boxW)
-        }
-        if bounds.height >= boxH {
-            boxY = min(max(boxY, bounds.minY), bounds.maxY - boxH)
-        }
-
-        let boxRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
-        let capsule = Path(roundedRect: boxRect, cornerRadius: boxH * 0.5, style: .continuous)
-        ctx.fill(capsule, with: .color(Color.black.opacity(0.72)))
-        ctx.stroke(capsule, with: .color(WT.hairlineStrong), lineWidth: 0.5)
-
-        ctx.draw(
-            resolvedTitle,
-            at: CGPoint(x: boxRect.minX + padX, y: boxRect.midY),
-            anchor: .leading
-        )
-        if let resolvedTag {
-            ctx.draw(
-                resolvedTag,
-                at: CGPoint(x: boxRect.minX + padX + titleSize.width + gap, y: boxRect.midY + 0.5),
-                anchor: .leading
-            )
-        }
-    }
-
-    private func centerReticle(survey: SurveySnapshot) -> some View {
-        let valid = survey.reticleHitValid
-        let hasDistance = valid && (survey.reticleDistanceM?.isFinite == true)
-        let distanceText: String
-        if valid, let d = survey.reticleDistanceM, d.isFinite {
-            distanceText = Formatters.distance(d, imperial: useImperial)
-        } else {
-            distanceText = "No surface"
-        }
-
-        return ZStack {
-            Canvas { ctx, size in
-                let c = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-                let color = valid ? WT.ink : WT.ink.opacity(0.35)
-                let gap: CGFloat = 4.5
-                let outer: CGFloat = 14 // 28 pt total precision crosshair
-
-                var cross = Path()
-                cross.move(to: CGPoint(x: c.x - outer, y: c.y))
-                cross.addLine(to: CGPoint(x: c.x - gap, y: c.y))
-                cross.move(to: CGPoint(x: c.x + gap, y: c.y))
-                cross.addLine(to: CGPoint(x: c.x + outer, y: c.y))
-                cross.move(to: CGPoint(x: c.x, y: c.y - outer))
-                cross.addLine(to: CGPoint(x: c.x, y: c.y - gap))
-                cross.move(to: CGPoint(x: c.x, y: c.y + gap))
-                cross.addLine(to: CGPoint(x: c.x, y: c.y + outer))
-                OverlayDraw.strokeOutlined(&ctx, cross, color: color, width: 1.5, outlineOpacity: valid ? 0.48 : 0.25)
-
-                let dotR: CGFloat = 1.75
-                let dot = CGRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2)
-                ctx.fill(Path(ellipseIn: dot.insetBy(dx: -0.75, dy: -0.75)), with: .color(Color.black.opacity(valid ? 0.45 : 0.22)))
-                ctx.fill(Path(ellipseIn: dot), with: .color(color))
-            }
-            .frame(width: 34, height: 34)
-
-            Text(distanceText)
-                .font(WT.label(12, weight: .semibold))
-                .foregroundStyle(hasDistance ? WT.ink : WT.inkSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.60), in: Capsule())
-                .offset(y: 30)
-                .accessibilityLabel("Reticle distance")
-                .accessibilityValue(distanceText)
-                .accessibilityIdentifier("survey.reticle_distance")
-        }
     }
 
     private func topBar(survey: SurveySnapshot) -> some View {
@@ -1867,6 +1627,267 @@ struct SurveyOverlayView: View {
         .glassEffect(WT.interactiveGlass, in: .capsule)
         .accessibilityAddTraits(attachToLast ? .isSelected : [])
         .accessibilityIdentifier("survey.attach_last")
+    }
+}
+
+// MARK: - Survey Markers & Reticle (Ruler and Previz)
+
+/// Pins with their names, and the distance between each one and the next.
+struct SurveyMarkersView: View {
+    let survey: SurveySnapshot
+    let imperial: Bool
+    /// Shape of the tracked picture when it fills this view and is cropped. nil: this view is the picture.
+    var filledAspect: CGFloat?
+    /// A dashed line from the last point to the crosshair, for measuring the next one.
+    var previewsNextPoint = false
+
+    /// Maps ARKit's normalized imageResolution-space screenPoint into the full-bleed aspect-fill rect.
+    private static func aspectFillRect(for rawAspect: CGFloat, in size: CGSize) -> CGRect {
+        let baseAspect = (rawAspect.isFinite && rawAspect > 0.1) ? rawAspect : (4.0 / 3.0)
+        let isPortrait = size.height > size.width
+        let sourceAspect = isPortrait
+            ? (baseAspect > 1.0 ? 1.0 / baseAspect : baseAspect)
+            : (baseAspect < 1.0 ? 1.0 / baseAspect : baseAspect)
+        let viewAspect = size.width / size.height
+        if viewAspect < sourceAspect {
+            let fillW = size.height * sourceAspect
+            return CGRect(x: (size.width - fillW) * 0.5, y: 0, width: fillW, height: size.height)
+        } else {
+            let fillH = size.width / sourceAspect
+            return CGRect(x: 0, y: (size.height - fillH) * 0.5, width: size.width, height: fillH)
+        }
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard size.width > 1, size.height > 1 else { return }
+            let points = survey.points
+            let viewport = CGRect(origin: .zero, size: size)
+            let projectionRect = filledAspect.map { Self.aspectFillRect(for: $0, in: size) } ?? viewport
+            let project: (CGPoint) -> CGPoint = { sp in
+                CGPoint(
+                    x: projectionRect.minX + sp.x * projectionRect.width,
+                    y: projectionRect.minY + sp.y * projectionRect.height
+                )
+            }
+            let labelBounds = viewport.insetBy(dx: 10, dy: 10)
+            let pinBounds = viewport.insetBy(dx: -24, dy: -24)
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+            // Rubber-band preview from last point to active reticle
+            if previewsNextPoint,
+               survey.reticleHitValid,
+               let last = points.last,
+               let sp = last.screenPoint,
+               sp.x.isFinite, sp.y.isFinite,
+               abs(sp.x) <= 2.0, abs(sp.y) <= 2.0 {
+                let p = project(sp)
+                var preview = Path()
+                preview.move(to: p)
+                preview.addLine(to: center)
+                ctx.stroke(
+                    preview,
+                    with: .color(Color.black.opacity(0.32)),
+                    style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [4, 4])
+                )
+                ctx.stroke(
+                    preview,
+                    with: .color(WT.ink.opacity(0.45)),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [4, 4])
+                )
+            }
+
+            // Connecting segments & midpoint 3D distance labels
+            if points.count >= 2 {
+                for i in 0..<(points.count - 1) {
+                    let a = points[i]
+                    let b = points[i + 1]
+                    guard let sa = a.screenPoint, let sb = b.screenPoint,
+                          sa.x.isFinite, sa.y.isFinite, sb.x.isFinite, sb.y.isFinite,
+                          max(abs(sa.x), abs(sa.y)) <= 3.0 || max(abs(sb.x), abs(sb.y)) <= 3.0 else {
+                        continue
+                    }
+                    let pa = project(sa)
+                    let pb = project(sb)
+
+                    var seg = Path()
+                    seg.move(to: pa)
+                    seg.addLine(to: pb)
+                    OverlayDraw.strokeOutlined(
+                        &ctx,
+                        seg,
+                        color: WT.ink.opacity(0.92),
+                        width: 1.5,
+                        outlineOpacity: 0.48
+                    )
+
+                    let mid = CGPoint(x: (pa.x + pb.x) * 0.5, y: (pa.y + pb.y) * 0.5)
+                    let screenLen = hypot(pb.x - pa.x, pb.y - pa.y)
+                    if screenLen > 30, labelBounds.contains(mid) {
+                        let distM = Double(simd_distance(a.position, b.position))
+                        let text = Formatters.distance(distM, imperial: imperial)
+                        OverlayDraw.drawBadge(
+                            &ctx,
+                            text: text,
+                            font: WT.label(10.5, weight: .semibold),
+                            color: WT.ink,
+                            at: mid,
+                            anchor: .center,
+                            background: Color.black.opacity(0.70),
+                            border: WT.hairlineStrong,
+                            padX: 6,
+                            padY: 2.5,
+                            cornerRadius: 99,
+                            clampIn: labelBounds
+                        )
+                    }
+                }
+            }
+
+            // Projected named 3D survey pins
+            for (index, pt) in points.enumerated() {
+                guard let sp = pt.screenPoint,
+                      sp.x.isFinite, sp.y.isFinite,
+                      sp.x >= -0.05, sp.x <= 1.05,
+                      sp.y >= -0.05, sp.y <= 1.05 else {
+                    continue
+                }
+                let p = project(sp)
+                guard pinBounds.contains(p) else { continue }
+                drawSurveyPin(&ctx, point: pt, index: index, at: p, clampIn: labelBounds)
+            }
+        }
+    }
+
+    private func drawSurveyPin(
+        _ ctx: inout GraphicsContext,
+        point: SurveyPoint,
+        index: Int,
+        at p: CGPoint,
+        clampIn bounds: CGRect
+    ) {
+        let pinColor: Color
+        switch point.kind {
+        case .origin: pinColor = WT.warn
+        case .floor: pinColor = WT.ok
+        case .point, .aCam, .actor, .prop: pinColor = WT.ink
+        }
+
+        // Crisp dot with dark halo & low-confidence caution ring
+        let outerR: CGFloat = 5.5
+        let outerRect = CGRect(x: p.x - outerR, y: p.y - outerR, width: outerR * 2, height: outerR * 2)
+        ctx.fill(Path(ellipseIn: outerRect.insetBy(dx: -1.5, dy: -1.5)), with: .color(Color.black.opacity(0.55)))
+        ctx.fill(Path(ellipseIn: outerRect), with: .color(pinColor))
+        if point.confidence == 0 {
+            ctx.stroke(Path(ellipseIn: outerRect.insetBy(dx: -2.0, dy: -2.0)), with: .color(WT.caution), lineWidth: 1.2)
+        } else {
+            let coreR: CGFloat = 1.8
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2)),
+                with: .color(WT.base)
+            )
+        }
+
+        // Label + kind micro-tag
+        let trimmed = point.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.isEmpty ? "P\(index + 1)" : trimmed
+        let kindText = point.kind.label
+        let showTag = title.caseInsensitiveCompare(point.kind.label) != .orderedSame
+
+        let resolvedTitle = ctx.resolve(Text(title).font(WT.label(10.5, weight: .semibold)).foregroundStyle(WT.ink))
+        let titleSize = resolvedTitle.measure(in: CGSize(width: 180, height: 24))
+        let resolvedTag = showTag
+            ? ctx.resolve(Text(kindText).font(WT.label(8.5, weight: .medium)).foregroundStyle(WT.inkSecondary))
+            : nil
+        let tagSize = resolvedTag?.measure(in: CGSize(width: 100, height: 20)) ?? .zero
+
+        let gap: CGFloat = showTag ? 5 : 0
+        let padX: CGFloat = 6.5
+        let padY: CGFloat = 2.5
+        let boxW = titleSize.width + gap + tagSize.width + padX * 2
+        let boxH = max(titleSize.height, tagSize.height) + padY * 2
+
+        let placeBelow = p.y - outerR - 6 - boxH < bounds.minY
+        var boxX = p.x - boxW * 0.5
+        var boxY = placeBelow ? (p.y + outerR + 6) : (p.y - outerR - 6 - boxH)
+        if bounds.width >= boxW {
+            boxX = min(max(boxX, bounds.minX), bounds.maxX - boxW)
+        }
+        if bounds.height >= boxH {
+            boxY = min(max(boxY, bounds.minY), bounds.maxY - boxH)
+        }
+
+        let boxRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
+        let capsule = Path(roundedRect: boxRect, cornerRadius: boxH * 0.5, style: .continuous)
+        ctx.fill(capsule, with: .color(Color.black.opacity(0.72)))
+        ctx.stroke(capsule, with: .color(WT.hairlineStrong), lineWidth: 0.5)
+
+        ctx.draw(
+            resolvedTitle,
+            at: CGPoint(x: boxRect.minX + padX, y: boxRect.midY),
+            anchor: .leading
+        )
+        if let resolvedTag {
+            ctx.draw(
+                resolvedTag,
+                at: CGPoint(x: boxRect.minX + padX + titleSize.width + gap, y: boxRect.midY + 0.5),
+                anchor: .leading
+            )
+        }
+    }
+}
+
+/// Crosshair with the live distance to whatever is under it.
+struct SurveyReticle: View {
+    let survey: SurveySnapshot
+    let imperial: Bool
+
+    var body: some View {
+        let valid = survey.reticleHitValid
+        let hasDistance = valid && (survey.reticleDistanceM?.isFinite == true)
+        let distanceText: String
+        if valid, let d = survey.reticleDistanceM, d.isFinite {
+            distanceText = Formatters.distance(d, imperial: imperial)
+        } else {
+            distanceText = "No surface"
+        }
+
+        return ZStack {
+            Canvas { ctx, size in
+                let c = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+                let color = valid ? WT.ink : WT.ink.opacity(0.35)
+                let gap: CGFloat = 4.5
+                let outer: CGFloat = 14 // 28 pt total precision crosshair
+
+                var cross = Path()
+                cross.move(to: CGPoint(x: c.x - outer, y: c.y))
+                cross.addLine(to: CGPoint(x: c.x - gap, y: c.y))
+                cross.move(to: CGPoint(x: c.x + gap, y: c.y))
+                cross.addLine(to: CGPoint(x: c.x + outer, y: c.y))
+                cross.move(to: CGPoint(x: c.x, y: c.y - outer))
+                cross.addLine(to: CGPoint(x: c.x, y: c.y - gap))
+                cross.move(to: CGPoint(x: c.x, y: c.y + gap))
+                cross.addLine(to: CGPoint(x: c.x, y: c.y + outer))
+                OverlayDraw.strokeOutlined(&ctx, cross, color: color, width: 1.5, outlineOpacity: valid ? 0.48 : 0.25)
+
+                let dotR: CGFloat = 1.75
+                let dot = CGRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2)
+                ctx.fill(Path(ellipseIn: dot.insetBy(dx: -0.75, dy: -0.75)), with: .color(Color.black.opacity(valid ? 0.45 : 0.22)))
+                ctx.fill(Path(ellipseIn: dot), with: .color(color))
+            }
+            .frame(width: 34, height: 34)
+
+            Text(distanceText)
+                .font(WT.label(12, weight: .semibold))
+                .foregroundStyle(hasDistance ? WT.ink : WT.inkSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.60), in: Capsule())
+                .offset(y: 30)
+                .accessibilityLabel("Reticle distance")
+                .accessibilityValue(distanceText)
+                .accessibilityIdentifier("survey.reticle_distance")
+        }
     }
 }
 

@@ -33,7 +33,7 @@ extension WitnessStore {
         return mode == .doItAll && doItAll.active && doItAll.current == .hdri
     }
 
-    /// From the first shot until Done or Cancel, so modes and Tools stay out of the way between shots.
+    /// From the first shot until Done or Cancel, so other controls stay out of the way between shots.
     var vfIsLightSessionOpen: Bool { vfIsLightProbe && hdriProgress.capturedCount > 0 }
 
     /// Something is being captured or saved: every control that could interrupt it is hidden.
@@ -53,19 +53,10 @@ extension WitnessStore {
 }
 
 extension ScanSubmode {
-    var viewfinderLabel: String {
-        switch self {
-        case .room: "Room"
-        case .lidar: "Mesh"
-        case .object: "Object"
-        case .face: "Face"
-        }
-    }
-
     var viewfinderLine: String {
         switch self {
-        case .room: "Walls, doors, and a floor plan"
-        case .lidar: "Detailed 3D surface"
+        case .room: "Floor plan with walls and doors"
+        case .lidar: "Detailed surface of a space"
         case .object: "3D model of one object"
         case .face: "Expressions and head movement"
         }
@@ -129,7 +120,7 @@ struct GlassTextButton: View {
     }
 }
 
-// MARK: - Segmented Glass Pill (modes and scan types)
+// MARK: - Segmented Glass Pill
 
 struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == String {
     let items: [Item]
@@ -137,15 +128,13 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
     let label: (Item) -> String
     let idPrefix: String
     let accessibilityName: String
-    var isVertical: Bool = false
     let onSelect: (Item) -> Void
 
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let layout = isVertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-        layout {
+        HStack(spacing: 0) {
             ForEach(items) { item in
                 segment(item)
             }
@@ -168,8 +157,8 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white.opacity(0.85)))
                 .lineLimit(1)
-                .padding(.horizontal, isVertical ? 13 : 16)
-                .frame(minWidth: WT.hitMin, maxWidth: isVertical ? .infinity : nil, minHeight: WT.hitMin)
+                .padding(.horizontal, 16)
+                .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
                 .background {
                     if isOn {
                         Capsule()
@@ -184,24 +173,6 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
         .buttonStyle(.plain)
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier("\(idPrefix).\(item.id.replacingOccurrences(of: " ", with: "_"))")
-    }
-}
-
-struct ModeStripView: View {
-    let selected: ViewfinderMode
-    var isVertical: Bool = false
-    let onSelect: (ViewfinderMode) -> Void
-
-    var body: some View {
-        GlassSegmentedPill(
-            items: ViewfinderMode.allCases,
-            selected: selected,
-            label: \.label,
-            idPrefix: "vf.mode",
-            accessibilityName: "Mode",
-            isVertical: isVertical,
-            onSelect: onSelect
-        )
     }
 }
 
@@ -240,58 +211,121 @@ struct LensSwitcherPill: View {
     }
 }
 
-// MARK: - Format Pill
+// MARK: - Top Bar
 
-/// "4K 30 · 42m". Opens Controls. A yellow dot flags a settings clash or missing depth.
+/// The project the next take goes into. Opens the Project sheet.
+struct ProjectPill: View {
+    /// nil until the first take starts one.
+    let name: String?
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            WT.hapticLight()
+            action()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                    .font(.footnote.weight(.semibold))
+                Text(name ?? "New project")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.primary)
+            .padding(.leading, 14)
+            .padding(.trailing, 16)
+            .frame(minHeight: WT.hitMin)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(WT.interactiveGlass, in: .capsule)
+        .accessibilityLabel("Project")
+        .accessibilityValue(name ?? "New project")
+        .accessibilityHint("Chooses where your next take goes")
+        .accessibilityIdentifier("vf.project")
+    }
+}
+
+/// The job that borrowed the viewfinder.
+struct JobTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 16)
+            .frame(minHeight: WT.hitMin)
+            .glassEffect(WT.chromeGlass, in: .capsule)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("vf.tool_title")
+    }
+}
+
+/// "4K 30 · Log" over the time left. Shows and hides the Pro strip. A yellow dot flags a settings clash or
+/// missing depth.
 struct FormatPill: View {
     let store: WitnessStore
+    let isOn: Bool
     let action: () -> Void
 
     private var remaining: (short: String, spoken: String)? {
         let seconds = store.telemetry.remainingSeconds
         guard seconds.isFinite, seconds > 0, seconds < 36_000 else { return nil }
-        if seconds < 60 { return ("<1m", "less than a minute left") }
+        if seconds < 60 { return ("Under 1m left", "less than a minute left") }
         if seconds < 5_400 {
             let minutes = Int(seconds / 60)
-            return ("\(minutes)m", "\(minutes) minutes left")
+            return ("\(minutes)m left", "\(minutes) minutes left")
         }
         let hours = Int(seconds / 3_600)
         return ("\(hours)h left", "\(hours) hours left")
     }
 
     var body: some View {
-        let picture = store.vfLeadCamera.picture
+        let camera = store.vfLeadCamera
         let needsAttention = store.currentClash != nil || store.hasActiveDepthStepDown
-        Button(action: action) {
-            HStack(spacing: 7) {
-                if needsAttention {
-                    Circle()
-                        .fill(WT.warn)
-                        .frame(width: 7, height: 7)
-                }
+        Button {
+            WT.hapticSelect()
+            action()
+        } label: {
+            VStack(spacing: 0) {
                 HStack(spacing: 5) {
-                    Text(picture)
-                    if let remaining {
-                        Text("· \(remaining.short)")
-                            .fontWeight(.regular)
-                            .foregroundStyle(Color.white.opacity(0.8))
+                    if needsAttention {
+                        Circle()
+                            .fill(WT.warn)
+                            .frame(width: 6, height: 6)
                     }
+                    Text("\(camera.picture) · \(camera.colour.name)")
+                        .font(.footnote.weight(.semibold))
                 }
-                .lineLimit(1)
-                .fixedSize()
+                if let remaining {
+                    Text(remaining.short)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.white.opacity(0.8))
+                }
             }
-            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
             .monospacedDigit()
             .foregroundStyle(.primary)
             .padding(.horizontal, 15)
             .frame(minHeight: WT.hitMin)
+            .background {
+                if isOn {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .padding(4)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .glassEffect(WT.interactiveGlass, in: .capsule)
-        .accessibilityLabel("Video format \(picture)")
+        .accessibilityLabel("Video format \(camera.picture), \(camera.colour.name)")
         .accessibilityValue([remaining?.spoken, needsAttention ? "Settings need attention" : nil].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint("Opens Controls")
+        .accessibilityHint(isOn ? "Hides the pro controls" : "Shows the pro controls")
+        .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier("vf.status_pill")
     }
 }
@@ -1095,6 +1129,8 @@ struct LibraryThumbButton: View {
     let count: Int
     let autoSaveProgress: Double?
     let hasRecovery: Bool
+    /// Another device is copying takes off this one.
+    let isSharing: Bool
     let action: () -> Void
 
     var body: some View {
@@ -1127,9 +1163,9 @@ struct LibraryThumbButton: View {
             .clipShape(shape)
             .overlay { shape.strokeBorder(.white.opacity(0.15), lineWidth: 1) }
             .overlay(alignment: .topTrailing) {
-                if hasRecovery {
+                if hasRecovery || isSharing {
                     Circle()
-                        .fill(WT.warn)
+                        .fill(hasRecovery ? WT.warn : WT.ok)
                         .frame(width: 10, height: 10)
                         .offset(x: 3, y: -3)
                 }
@@ -1138,7 +1174,10 @@ struct LibraryThumbButton: View {
         }
         .buttonStyle(WitnessPressStyle())
         .accessibilityLabel("Library")
-        .accessibilityValue(count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")")
+        .accessibilityValue(
+            (count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")")
+                + (isSharing ? ", sharing takes" : "")
+        )
         .accessibilityIdentifier("vf.library")
     }
 }
@@ -1170,13 +1209,11 @@ struct CameraControl: View {
 
 // MARK: - Shutter Dock
 
-/// Library, shutter and camera control. In landscape the same controls stack beside the picture,
-/// with the mode strip above the shutter.
+/// Library, shutter and camera control. In landscape the same controls stack beside the picture.
 struct ShutterDockView: View {
     let store: WitnessStore
     let router: WitnessRouter
     let isVertical: Bool
-    var showsModeStrip: Bool = false
     let onToggleRide: () -> Void
 
     @State private var showPreparingSpinner = false
@@ -1283,11 +1320,6 @@ struct ShutterDockView: View {
             if isVertical {
                 VStack(spacing: 8) {
                     VStack(spacing: 8) {
-                        if showsModeStrip {
-                            ModeStripView(selected: store.viewfinderMode, isVertical: true) {
-                                store.backend?.selectViewfinderMode($0)
-                            }
-                        }
                         trailingActions
                     }
                     .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
@@ -1357,7 +1389,8 @@ struct ShutterDockView: View {
                     thumbnail: store.latestThumbnail,
                     count: store.recordings.count,
                     autoSaveProgress: store.autoSaveProgress,
-                    hasRecovery: !store.recoveries.isEmpty
+                    hasRecovery: !store.recoveries.isEmpty,
+                    isSharing: store.offload.isRunning
                 ) { router.openLibrary() }
             }
         }

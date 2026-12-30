@@ -70,7 +70,7 @@ struct RootView: View {
         router.pendingPresentation == nil &&
         router.activeSheet == nil &&
         router.activeCover == nil &&
-        !store.survey.active &&
+        (!store.survey.active || store.previzActive) &&
         !isAudioStage
     }
 
@@ -224,8 +224,8 @@ struct RootView: View {
     private func sheetContent(_ sheet: ActiveSheet) -> some View {
         switch sheet {
         case .tools:
-            ToolsMenuSheet(store: store, router: router)
-                .presentationDetents(halfSheetDetents)
+            AddSheet(store: store, router: router)
+                .presentationDetents(addSheetDetents)
                 .presentationDragIndicator(.visible)
         case .audio:
             AudioSheetView(store: store, router: router, attachTarget: store.appendTarget) {
@@ -445,6 +445,14 @@ struct RootView: View {
         if store.launch.tallSheet { return [.large] }
         #endif
         return [.medium, .large]
+    }
+
+    /// Tall enough to show every scan and light capture at once.
+    private var addSheetDetents: Set<PresentationDetent> {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.launch.tallSheet { return [.large] }
+        #endif
+        return [.fraction(0.72), .large]
     }
 
     // MARK: - Onboarding

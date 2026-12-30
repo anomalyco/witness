@@ -198,7 +198,12 @@ enum PendingPresentation: Equatable {
 final class WitnessRouter {
     /// `@AppStorage` key: true shows the Library as a list instead of posters.
     nonisolated static let libraryListKey = "witness.library.list"
+    nonisolated static let proStripKey = "witness.proStrip.v1"
 
+    /// The strip of pro controls over the picture. Stays on once turned on.
+    var isProStripOn: Bool = UserDefaults.standard.bool(forKey: WitnessRouter.proStripKey) {
+        didSet { UserDefaults.standard.set(isProStripOn, forKey: Self.proStripKey) }
+    }
     var isControlsOpen: Bool = false
     var controlsPath: [ControlsPage] = []
     var controlsDetent: PresentationDetent = .medium
@@ -314,10 +319,6 @@ final class WitnessRouter {
         if isPortraitControlsPresented {
             beginDismissing()
         }
-    }
-
-    func toggleControls() {
-        if isControlsOpen { closeControls() } else { openControls() }
     }
 
     func openSheet(_ sheet: ActiveSheet) {
