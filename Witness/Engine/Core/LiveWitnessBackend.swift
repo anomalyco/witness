@@ -8982,7 +8982,13 @@ final class LiveWitnessBackend: WitnessBackend {
             Task { @MainActor [weak self] in self?.store.sun = sun }
         }
         sensors.onAuthorizationChange = { [weak self] in
-            Task { @MainActor [weak self] in self?.refreshPermissions() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshPermissions()
+                if self.store.permissions.location != .granted {
+                    self.store.sun = nil
+                }
+            }
         }
 
         avCapture.onReading = { [weak self] r in
