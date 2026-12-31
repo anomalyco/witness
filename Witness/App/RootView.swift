@@ -315,12 +315,6 @@ struct RootView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
-        case .feedback:
-            FeedbackSheetView {
-                router.activeSheet = nil
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
         }
     }
 
@@ -506,7 +500,7 @@ struct RootView: View {
         case .library, .export:
             true
         case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .projects, .offload,
-             .settings, .feedback:
+             .settings:
             false
         }
     }

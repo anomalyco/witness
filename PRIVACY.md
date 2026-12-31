@@ -1,8 +1,8 @@
 # Privacy policy
 
-Witness: VFX & CGI Camera, published by Anomaly Innovations, Inc. Effective December 29, 2026.
+Witness: VFX & CGI Camera, published by Anomaly Innovations, Inc. Effective December 30, 2026.
 
-Witness collects no data automatically. It has no accounts, analytics, advertising or third-party SDKs. What you record stays on your iPhone, or on a drive you choose, until you share, back up or delete it. We receive data from the app only if you choose to [send feedback](#feedback).
+Anomaly collects no data through Witness. The app has no accounts, analytics, advertising or third-party SDKs, and it sends us nothing. What you record stays on your iPhone, or on a drive you choose, until you share, back up or delete it.
 
 “Anomaly”, “we” and “us” mean Anomaly Innovations, Inc. This policy covers the Witness iOS app.
 
@@ -83,11 +83,9 @@ The server uses HTTP, which is not encrypted. A 6-digit PIN is required by defau
 
 When you start a recording, Witness asks Apple’s time server, `time.apple.com`, for the current time so that timecode is accurate. The request contains a timestamp and no recordings or identifiers. As with any connection, the server sees your IP address. To stop these requests, open Settings, choose Advanced and switch off Use Internet Time.
 
-### Feedback
+### Feedback and support
 
-Sending feedback is optional. When you fill in Send Feedback and tap Send, Witness sends the category, your message and, if you add it, your email or handle. If Include app & device info is on, it also sends the app version, build number, iOS version and device model. The sheet shows those four values before you send, and you can turn them off.
-
-Feedback goes over HTTPS to `witness.vogel.dev`, where we store it in a database and use it to fix bugs and improve Witness. It never includes recordings, face or sensor data, location, your iPhone’s name or a device identifier. As with any connection, the server sees your IP address. To have feedback you sent deleted, email [ryan@anoma.ly](mailto:ryan@anoma.ly).
+Send Feedback, in Settings, opens the Witness page on GitHub in your browser, where you can read and post issues. Witness itself sends nothing. What you post on GitHub is public and is covered by GitHub’s privacy statement.
 
 Witness makes no other internet connections (aside from iOS downloading an on-device speech language from Apple if you tap Download in the teleprompter).
 
@@ -99,11 +97,11 @@ Witness makes no other internet connections (aside from iOS downloading an on-de
 
 ## Children
 
-Witness is not directed at children under 13, and we do not knowingly collect personal data from them. The only data we receive through the app is [feedback](#feedback) someone chooses to send. If you film a child, get permission from their parent or guardian.
+Witness is not directed at children under 13, and we do not knowingly collect personal data from them. We receive no data through the app. If you film a child, get permission from their parent or guardian.
 
 ## Changes
 
-If this policy changes, we will post the new version here and update the effective date. If Witness ever starts to collect anything else, we will update this policy first and say so in the app.
+If this policy changes, we will post the new version here and update the effective date. If Witness ever starts to collect data, we will update this policy first and say so in the app.
 
 ## Contact
 

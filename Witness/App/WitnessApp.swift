@@ -816,8 +816,6 @@ struct WitnessApp: App {
                 router.openOffload(targetBundle)
             case "settings":
                 router.openSettings(launch.tab == "advanced" ? .advanced : nil)
-            case "feedback":
-                router.openFeedback()
             #if DEBUG || targetEnvironment(simulator)
             case "gallery":
                 router.debugGallery = launch.tab ?? "explainers"
