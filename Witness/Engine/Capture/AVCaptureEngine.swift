@@ -5351,8 +5351,21 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 return nil
             }
         }()
-        if faceDepth != nil { dropTracker.register(stream: "face_depth", nominalFPS: 30, isCFR: false) }
-        if roomDepth != nil { dropTracker.register(stream: "room_depth", nominalFPS: 30, isCFR: false) }
+        // Standalone rear depth syncs to its own device's video clock.
+        func depthFPS(_ connection: AVCaptureConnection?) -> Double {
+            guard let input = connection?.inputPorts.first?.input as? AVCaptureDeviceInput else { return 0 }
+            return HealthEvaluator.configuredDepthFPS(
+                videoDuration: input.device.activeVideoMinFrameDuration.seconds,
+                depthDuration: input.device.activeDepthDataMinFrameDuration.seconds
+            )
+        }
+        if faceDepth != nil {
+            let connection = snap.faceDepthOut?.connection(with: .depthData)
+            dropTracker.register(stream: "face_depth", nominalFPS: depthFPS(connection), isCFR: false)
+        }
+        if roomDepth != nil {
+            dropTracker.register(stream: "room_depth", nominalFPS: depthFPS(roomDepthConnection), isCFR: false)
+        }
 
         // Open uncompressed 24-bit WAV/CAF audio stems in `audio/`.
         var foaWriter: StreamingWAVWriter?
