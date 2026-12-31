@@ -13,7 +13,7 @@ Witness can use the TrueDepth camera and Apple’s ARKit face tracking. This sec
 ### What is captured
 
 - **Face scan.** When you record a Face scan, Witness saves the 3D face mesh for each frame, a neutral face model, the position and rotation of the head, the look-at point and ARKit’s 52 blendshape coefficients, which describe facial expression.
-- **LiDAR scan.** On supported iPhones, the front camera can track the face of the person holding the phone during a LiDAR mesh scan and save the same mesh, pose, look-at point and blendshapes. This is off by default. To turn it on or off, open Settings, choose Advanced and change Capture My Expressions While Scanning.
+- **3D Scan.** On supported iPhones, the front camera can track the face of the person holding the phone during a 3D Scan (a LiDAR mesh scan) and save the same mesh, pose, look-at point and blendshapes. This is off by default. To turn it on or off, open Settings, choose Advanced and change Capture My Expressions While Scanning.
 - **Front camera recording.** When you record with the front camera, including when Record Both Cameras is on (the default on supported iPhones), Witness saves video and, when supported by the camera, a series of TrueDepth depth maps. Both can show a face.
 - **Focus and stillness.** While the front camera is in use, Witness finds where a face is in the picture and whether it is still. The position is processed in memory and is not saved.
 
@@ -35,7 +35,7 @@ Face data is never used to identify or authenticate anyone, to build a profile, 
 
 ### How long it is kept
 
-Face data is kept until you delete it. Delete the recording in the Witness Library or in the Files app, or delete Witness to remove every recording stored in the app. Delete recordings on an external drive, and any copies you made, separately. Anomaly has no copies.
+Face data is kept until you delete it. Delete the recording in the Witness Library or in the Files app, or delete Witness to remove every recording stored in the app. Delete recordings on an external drive, and any copies you made, separately. When you export, Witness can keep a temporary copy of the export on your iPhone; Witness or iOS clears these later, and deleting Witness removes them. Anomaly has no copies.
 
 ## Other data in your recordings
 
