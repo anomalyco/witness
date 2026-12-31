@@ -5769,8 +5769,33 @@ final class LiveWitnessBackend: WitnessBackend {
                 let (u, isNew) = try self.resolveStandaloneOrAttachedBundle(attachTo: nil, modeName: "RoomPlan", part: "scan")
                 self.activeRoomPlanBundleURL = u
                 self.activeRoomPlanBundleIsNew = isNew
-                self.roomPlan.start(roomPlanDir: u.appending(path: "scan/roomplan"))
+                let view = self.roomPlan.prepare(roomPlanDir: u.appending(path: "scan/roomplan"))
                 self.store.roomCaptureView = self.roomPlan.view
+                guard let view else { return }
+
+                // RoomPlan draws no camera picture if its session starts before the view is on screen.
+                let clock = ContinuousClock()
+                let deadline = clock.now + .seconds(1)
+                while !Task.isCancelled, view.window == nil || view.bounds.isEmpty {
+                    let now = clock.now
+                    guard now < deadline else { break }
+                    try? await clock.sleep(until: min(deadline, now + .milliseconds(16)))
+                }
+                guard self.roomPlanStartGeneration == gen,
+                      !Task.isCancelled,
+                      !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
+                      self.inFlightSessionTarget == .roomPlan,
+                      self.store.mode == .scan, self.store.scanSubmode == .room,
+                      self.store.roomPlan.stage != .scanning, self.store.roomPlan.stage != .processing,
+                      self.roomPlan.view === view else {
+                    // Whoever took over normally cleans up; an unchanged folder URL means nobody did.
+                    if self.activeRoomPlanBundleURL == u { self.roomPlanCancel() }
+                    return
+                }
+                if view.window == nil || view.bounds.isEmpty {
+                    AppLogger.warn("roomplan", "Timed out waiting 1 s for RoomCaptureView to attach and lay out; starting capture")
+                }
+                self.roomPlan.run()
             } catch {
                 self.store.showToast(error.localizedDescription)
             }
