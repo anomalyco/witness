@@ -803,7 +803,13 @@ struct MainViewfinderView: View {
     private var quietLine: String? {
         guard isIdleChrome else { return nil }
         if isPrevizOn { return showsPrevizNote && previzLine == nil ? Self.previzNote : nil }
-        if store.mode == .scan { return store.scanSubmode.viewfinderLine }
+        if store.mode == .scan {
+            if store.scanSubmode == .room {
+                if store.isRoomScanStarting { return nil }
+                if store.roomCaptureView == nil, store.gear.supports(.room) { return "Press record to scan the room" }
+            }
+            return store.scanSubmode.viewfinderLine
+        }
         guard store.mode == .hdri else { return nil }
         let progress = store.hdriProgress
         switch store.hdriSubmode {

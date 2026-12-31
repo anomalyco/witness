@@ -368,6 +368,8 @@ final class WitnessStore {
     // Native framework preview hosts (populated by the capture engine on real hardware when active)
     var objectCaptureSession: ObjectCaptureSession?
     var roomCaptureView: RoomCaptureView?
+    /// True while Room prepares its view and starts the capture session.
+    var isRoomScanStarting = false
     var arPreviewView: UIView?
 
     // Library, storage, export, offload, recovery

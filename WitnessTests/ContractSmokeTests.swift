@@ -500,6 +500,32 @@ struct ContractSmokeTests {
     }
     #endif
 
+    #if targetEnvironment(simulator)
+    @Test("Room starts scanning when opened and stays open after cancellation")
+    @MainActor
+    func roomScanStartAndCancel() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.mode = store.captureMode
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+
+        backend.beginToolCapture(.roomScan)
+        #expect(store.roomPlan.stage == .scanning)
+        backend.roomPlanCancel()
+        #expect(store.roomPlan.stage == .idle)
+        #expect(store.toolCapture == .roomScan)
+    }
+    #endif
+
     @Test("Previz only starts from an idle camera with no other session or job")
     func previzEntry() {
         for mode in CaptureMode.allCases {

@@ -329,7 +329,11 @@ final class LiveWitnessBackend: WitnessBackend {
         didSet { if oldValue != nil && activeRoomPlanBundleURL == nil { updateStorageTelemetry(force: true) } }
     }
     private var activeRoomPlanBundleIsNew = false
-    private var isStartingRoomPlan = false
+    private var isStartingRoomPlan = false {
+        didSet {
+            if store.isRoomScanStarting != isStartingRoomPlan { store.isRoomScanStarting = isStartingRoomPlan }
+        }
+    }
     private var roomPlanStartGeneration: UInt64 = 0
     private var roomPlanStartTask: Task<Void, Never>?
     private var lastARSessionActive = false
@@ -1946,6 +1950,8 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         if store.toolCapture == tool { toolOrigin = origin }
+        // RoomPlan has no picture until it scans, so Room opens scanning.
+        if tool == .roomScan && store.toolCapture == .roomScan { roomPlanStart() }
     }
 
     func endToolCapture() {

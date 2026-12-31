@@ -1260,6 +1260,9 @@ struct ShutterDockView: View {
     private var idleLook: RecordButton.Look {
         if isAudioStep { return audioLook }
         if isPhotoMode && store.hdriProgress.isStitching { return .wait(label: "Working") }
+        if store.mode == .scan, store.scanSubmode == .room, store.isRoomScanStarting {
+            return .wait(label: "Starting the room scan")
+        }
         if isSessionPreparing && showPreparingSpinner { return .wait(label: "Getting ready") }
         if isPhotoMode {
             if isLightComplete { return .finish }
