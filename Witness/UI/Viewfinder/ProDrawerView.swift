@@ -382,7 +382,7 @@ private struct ControlsPageView: View {
             ExplainedRow(
                 title: "Rear Depth from Two Cameras",
                 detail: isPreviz ? "Always off in Previz"
-                    : "Experimental. Shows what is nearer and farther, not exact distances. May turn off manual exposure."
+                    : "Shows what is nearer and farther, not exact distances. May turn off manual exposure."
             ) {
                 Toggle("Rear Depth from Two Cameras", isOn: Binding(
                     get: { store.setup.stereoDepth && !isPreviz },
