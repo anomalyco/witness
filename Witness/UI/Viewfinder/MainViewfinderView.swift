@@ -994,11 +994,21 @@ struct MainViewfinderView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if isPrevizOn {
-                    AddMarkerButton(store: store)
+                    AddMarkerButton(
+                        markerCount: store.survey.points.count,
+                        onAdd: addMarker,
+                        onClear: {
+                            WT.hapticMedium()
+                            store.backend?.clearSurveyPoints()
+                        }
+                    )
+                    .equatable()
+                    .transition(.opacity)
                 } else if showsLensZoom {
                     LensSwitcherPill(isKnown: store.vfKnowsLenses, gear: store.gear, activeLens: store.setup.back.lens) {
                         store.backend?.selectBackLens($0)
                     }
+                    .transition(.opacity)
                 }
 
                 HStack(spacing: 0) {
@@ -1007,11 +1017,22 @@ struct MainViewfinderView: View {
                             WT.hapticLight()
                             store.backend?.removeLastSurveyPoint()
                         }
+                        .glassEffectTransition(.identity)
+                        .transition(.opacity)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
+    }
+
+    private func addMarker(_ kind: SurveyPoint.Kind) {
+        guard store.survey.reticleHitValid else {
+            store.showToast("Aim at a surface to place a marker")
+            return
+        }
+        WT.hapticMedium()
+        store.backend?.addSurveyPoint(kind: kind, label: nil)
     }
 
     private func prompter(isLandscape: Bool, isLandscapeLeft: Bool) -> some View {

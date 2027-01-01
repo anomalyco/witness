@@ -121,10 +121,14 @@ struct PrevizToggle: View {
             .font(.footnote.weight(.semibold))
             // Not the primary style, which would skip the fade on glass.
             .foregroundStyle(isOn ? WT.base : .white)
+            .frame(minHeight: 36)
+            .background { Capsule().fill(WT.ink).opacity(isOn ? 1 : 0) }
+            // Fill and ink switch in the same frame, so neither is ever lost on the other.
+            .animation(nil, value: isOn)
             // On the label, because a glass container draws its glass at full strength whatever the button's opacity.
             .animation(.easeOut(duration: 0.15)) { $0.opacity(isAvailable ? 1 : 0.4) }
-            .frame(minHeight: 36)
-            .glassEffect(isOn ? .regular.tint(WT.ink).interactive() : WT.interactiveGlass, in: .capsule)
+            // Always the same glass. Swapping it for a tinted one leaves the pill blank for a moment.
+            .glassEffect(WT.interactiveGlass, in: .capsule)
             .frame(minWidth: WT.hitMin, minHeight: WT.hitMin, alignment: .leading)
             .contentShape(Rectangle())
         }
@@ -145,32 +149,35 @@ struct PrevizToggle: View {
                 if isStarting {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(.primary)
+                        .tint(isOn ? WT.base : .white)
                         .accessibilityHidden(true)
                 }
             }
     }
 }
 
-/// Pick a kind and it lands under the crosshair.
-struct AddMarkerButton: View {
-    let store: WitnessStore
+/// Pick a kind and it lands under the crosshair. Equatable, so the menu is rebuilt only when the count changes
+/// and not with every update of the crosshair.
+struct AddMarkerButton: View, Equatable {
+    let markerCount: Int
+    let onAdd: (SurveyPoint.Kind) -> Void
+    let onClear: () -> Void
+
+    nonisolated static func == (lhs: AddMarkerButton, rhs: AddMarkerButton) -> Bool {
+        lhs.markerCount == rhs.markerCount
+    }
 
     private static let kinds: [SurveyPoint.Kind] = [.floor, .origin, .prop, .actor, .aCam, .point]
 
     var body: some View {
-        let count = store.survey.points.count
         Menu {
             Section {
                 ForEach(Self.kinds, id: \.self) { kind in
-                    Button(kind.label, systemImage: Self.symbol(for: kind)) { add(kind) }
+                    Button(kind.label, systemImage: Self.symbol(for: kind)) { onAdd(kind) }
                 }
             }
-            if count > 0 {
-                Button("Remove All Markers", systemImage: "trash", role: .destructive) {
-                    WT.hapticMedium()
-                    store.backend?.clearSurveyPoints()
-                }
+            if markerCount > 0 {
+                Button("Remove All Markers", systemImage: "trash", role: .destructive) { onClear() }
             }
         } label: {
             HStack(spacing: 6) {
@@ -184,22 +191,15 @@ struct AddMarkerButton: View {
             .padding(.horizontal, 16)
             .frame(minHeight: WT.hitMin)
             .contentShape(Capsule())
-            .glassEffect(WT.interactiveGlass, in: .capsule)
         }
         .buttonStyle(.plain)
+        // Outside the label, so the glass stays put while the menu opens and closes.
+        .glassEffect(WT.interactiveGlass, in: .capsule)
+        .glassEffectTransition(.identity)
         .accessibilityLabel("Add Marker")
-        .accessibilityValue(count == 0 ? "None yet" : "\(count) placed")
+        .accessibilityValue(markerCount == 0 ? "None yet" : "\(markerCount) placed")
         .accessibilityHint("Places it under the crosshair")
         .accessibilityIdentifier("previz.add")
-    }
-
-    private func add(_ kind: SurveyPoint.Kind) {
-        guard store.survey.reticleHitValid else {
-            store.showToast("Aim at a surface to place a marker")
-            return
-        }
-        WT.hapticMedium()
-        store.backend?.addSurveyPoint(kind: kind, label: nil)
     }
 
     private static func symbol(for kind: SurveyPoint.Kind) -> String {
