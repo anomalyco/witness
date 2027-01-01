@@ -156,6 +156,17 @@ final class StorageManager: NSObject, @unchecked Sendable {
         static let jumpBytes: Int64 = 250_000_000
         let bytesPerSecond: Double
         let stopBytes: Double
+        var keepReference = false
+
+        func acceptsAge(_ age: Double) -> Bool {
+            keepReference || age < Self.refreshInterval
+        }
+
+        func maxStep(standard: Int64) -> Int64 {
+            // Above about 41 GB, plain free space is reported in 409.6 MB steps. This limit applies
+            // per sample; estimatedFree still caps cumulative gains at jumpBytes.
+            keepReference && standard > 40_000_000_000 ? max(Self.jumpBytes, standard / 50) : Self.jumpBytes
+        }
 
         func allowsEstimate(free: Int64, standard: Int64) -> Bool {
             // Library warns at 5 GB. Allow one jump or a full refresh interval of writes.
@@ -187,7 +198,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
             return total > 0
         }
 
-        /// Over the 10 s window, the display error tracks changes in what the system
+        /// Between exact reads, the display error tracks changes in what the system
         /// considers purgeable. Capping cumulative gains can only lower the estimate.
         /// The next exact read corrects it; storage protection uses exact readings only.
         static func estimatedFree(important: Int64, standard: Int64, current: Int64) -> Int64 {
@@ -201,9 +212,9 @@ final class StorageManager: NSObject, @unchecked Sendable {
             standard: Int64, total: Int64, volume: String?, now: Double, policy: CapacityPolicy
         ) -> Self? {
             guard let reference, volume == reference.volume, total == self.total, standard > 0,
-                  now >= sampledAt, now >= reference.time, now - reference.time < CapacityPolicy.refreshInterval else { return nil }
+                  now >= sampledAt, now >= reference.time, policy.acceptsAge(now - reference.time) else { return nil }
             let change = abs(standard - (estimatedStandard ?? reference.standard))
-            guard change <= CapacityPolicy.jumpBytes else { return nil }
+            guard change <= policy.maxStep(standard: standard) else { return nil }
             let estimate = Self.estimatedFree(
                 important: reference.important, standard: reference.standard, current: standard
             )
@@ -222,7 +233,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
         #endif
         if let previous, let ref = previous.reference,
            policy.allowsEstimate(free: ref.important, standard: ref.standard),
-           ClockSync.hostTimeNow() - ref.time < CapacityPolicy.refreshInterval {
+           policy.acceptsAge(ClockSync.hostTimeNow() - ref.time) {
             var fresh = url
             fresh.removeAllCachedResourceValues()
             if let values = try? fresh.resourceValues(forKeys: [

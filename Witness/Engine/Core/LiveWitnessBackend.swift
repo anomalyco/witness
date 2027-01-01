@@ -9122,7 +9122,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private var storageCapacityPolicy: StorageManager.CapacityPolicy {
         let rate = storageBytesPerSecond
-        return .init(bytesPerSecond: rate, stopBytes: Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate)
+        // While recording internally, keep the last exact reading as long as plain free space is safe.
+        // Exact reads trigger a multi-second CPU burst to recompute purgeable space about once per GB written.
+        return .init(bytesPerSecond: rate, stopBytes: Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate,
+                     keepReference: store.phase == .recording && !isStopping && activeBundle?.isExternal == false)
     }
 
     private func updateRemainingSeconds(from sample: StorageManager.CapacitySample) {
