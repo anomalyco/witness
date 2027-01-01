@@ -712,7 +712,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     // Accessed exclusively on `sessionQueue` (and `deinit`).
     private var session: AVCaptureSession?
     private var audioInput: AVCaptureDeviceInput?
-    private var built: (want: Rig, real: Setup)?
+    private var built: (want: Rig, real: Setup, steppedDownForPressure: Bool)?
     private var builtAudioInputUID: String?
     private var builtAudioIsExternal = false
     private var isLastResortSession = false
@@ -729,7 +729,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     private var foaDisabledInputExternal = false
     private var lastRequestedStrategy: Setup.Sound.Strategy = .auto
     private var runtimeErrorRetryCount = 0
-    private var runtimeErrorRetryScheduled = false
+    private var runtimeRecovery: (id: UUID, detail: String?)?
     private static let maxRuntimeErrorRetries = 3
 
     private static let cleanFaceISO: Double = 400.0
@@ -1932,7 +1932,16 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 : [.directional]
 
             var standaloneLiDARTouchedSession = false
-            audioLoop: for strategy in audioCandidates.prefix(rig.stereoRole == nil ? audioCandidates.count : 1) {
+            var strategies = audioCandidates.prefix(rig.stereoRole == nil ? audioCandidates.count : 1)
+            var canRetryStart = triedRigs.count == 1 && rig == want
+            audioLoop: while let strategy = strategies.popFirst() {
+                defer { canRetryStart = false }
+                func retryStartIfNeeded(_ transient: Bool) {
+                    guard canRetryStart, transient, !isCancelled() else { return }
+                    AppLogger.warn("capture", "retrying requested rig after transient start failure")
+                    Thread.sleep(forTimeInterval: 0.15)
+                    strategies.insert(strategy, at: strategies.startIndex)
+                }
                 if isCancelled() {
                     AppLogger.debug("capture", "open cancelled before building candidate (\(strategy.rawValue))")
                     throw CancellationError()
@@ -2039,6 +2048,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         break
                     }
                     if !startResult.retryOtherAudio { break }
+                    retryStartIfNeeded(startResult.retryStart)
                     continue
                 }
                 AppLogger.debug("capture", "startRunning done in \(startMs) ms (running=\(builtSession.isRunning))")
@@ -2110,12 +2120,14 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     micAuthorized: micAuthorized,
                     orientation: orientation,
                     startedAt: startedAt,
-                    preserveLocks: preserveLocks
+                    preserveLocks: preserveLocks,
+                    steppedDownForPressure: multiCamPressureBlocked && want.several,
+                    isCancelled: isCancelled
                 )
                 switch commitOutcome {
                 case .opened(let result):
                     return result
-                case .rejected(let reason, let retryOtherAudio, let systemPressureBlocked):
+                case .rejected(let reason, let retryOtherAudio, let systemPressureBlocked, let retryStart):
                     lastFailure = reason
                     AppLogger.warn("capture", "candidate failed after start (\(rig.summary), audio=\(strategy.rawValue)): \(reason)")
                     if systemPressureBlocked {
@@ -2123,6 +2135,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         break audioLoop
                     }
                     if !retryOtherAudio { break audioLoop }
+                    retryStartIfNeeded(retryStart)
                     continue audioLoop
                 }
             }
@@ -2150,6 +2163,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             startedAt: startedAt,
             previousFailure: lastFailure,
             preserveLocks: preserveLocks,
+            steppedDownForPressure: multiCamPressureBlocked && want.several,
             isCancelled: isCancelled
         ) {
             return fallbackResult
@@ -2169,6 +2183,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var runtimeErrorCode: Int?
         var interrupted = false
         var interruptionReason: AVCaptureSession.InterruptionReason?
+        var sawSystemPressure = false
+
+        var allowsStartRetry: Bool {
+            !sawSystemPressure
+                && !AVCaptureEngine.isNonRetryableRuntimeError(domain: runtimeErrorDomain, code: runtimeErrorCode)
+        }
     }
 
     private struct StartCandidateResult {
@@ -2176,11 +2196,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let failure: String?
         let retryOtherAudio: Bool
         let systemPressureBlocked: Bool
+        var retryStart = false
     }
 
     private enum CommitOutcome {
         case opened(OpenResult)
-        case rejected(reason: String, retryOtherAudio: Bool, systemPressureBlocked: Bool)
+        case rejected(reason: String, retryOtherAudio: Bool, systemPressureBlocked: Bool, retryStart: Bool = false)
     }
 
     private struct StartProbeHandle {
@@ -2271,6 +2292,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             probe.withLockUnchecked {
                 $0.interrupted = true
                 $0.interruptionReason = raw.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+                if $0.interruptionReason == .videoDeviceNotAvailableDueToSystemPressure { $0.sawSystemPressure = true }
             }
         }
         let intEndTok = nc.addObserver(
@@ -2317,7 +2339,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 handle: nil,
                 failure: reason,
                 retryOtherAudio: retryOtherAudio,
-                systemPressureBlocked: systemPressureBlocked
+                systemPressureBlocked: systemPressureBlocked,
+                retryStart: (!started || !runningNow) && snap.allowsStartRetry
             )
         }
         return StartCandidateResult(handle: handle, failure: nil, retryOtherAudio: true, systemPressureBlocked: false)
@@ -2358,6 +2381,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         orientation: UIInterfaceOrientation,
         startedAt: Double,
         preserveLocks: (aeaf: Bool, awb: Bool)?,
+        steppedDownForPressure: Bool,
+        isCancelled: @Sendable () -> Bool,
         isLastResort: Bool = false
     ) -> CommitOutcome {
         // Post-start audio route preferences (speaker for A-cam sync chirp, directional polar, gain).
@@ -2379,9 +2404,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         let initialProbe = probeHandle.state.withLockUnchecked { $0 }
         if let rej = Self.probeRejection(initialProbe, session: builtSession, rejectSystemPressureMultiCam: rig.several) {
+            let retryStart = !builtSession.isRunning && initialProbe.allowsStartRetry
             probeHandle.remove()
             rejectCandidateSession(builtSession, outcome: outcome)
-            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked)
+            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked, retryStart: retryStart)
         }
 
         if let role = rig.stereoRole, !Self.stereoReady(role: role, rig: rig, outcome: outcome) {
@@ -2392,7 +2418,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         self.session = builtSession
         self.audioInput = outcome.audioInput
-        self.built = (want, effectiveSetup)
+        self.built = (want, effectiveSetup, steppedDownForPressure)
         self.isLastResortSession = isLastResort
         let activeSig = micAuthorized ? Self.currentAudioInputSignature() : (uid: nil, isExternal: false)
         self.builtAudioInputUID = activeSig.uid
@@ -2400,7 +2426,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         self.focusSlider = outcome.focusSlider
         self.isoSlider = outcome.isoSlider
         self.runtimeErrorRetryCount = 0
-        self.runtimeErrorRetryScheduled = false
+        self.runtimeRecovery = nil
 
         let hwCost = Double(builtSession.hardwareCost)
         let spCost = Double((builtSession as? AVCaptureMultiCamSession)?.systemPressureCost ?? 0)
@@ -2408,7 +2434,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let keepAEAF = preserveLocks?.aeaf ?? false
         let keepAWB = preserveLocks?.awb ?? false
         let initialRunning = builtSession.isRunning
-        let initialInterrupted = builtSession.isInterrupted || initialProbe.interrupted
 
         stateLock.withLockUnchecked { s in
             s.effectiveSetup = effectiveSetup
@@ -2420,7 +2445,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             s.micSecondary = outcome.micSecondary
             s.audio = outcome.audio
             s.isRunning = initialRunning
-            s.isInterrupted = initialInterrupted
+            // An interruption still on after the observers attach is latched below; one that ended before must not stick.
+            s.isInterrupted = false
             s.sessionStartedHost = nowHost
             s.fallbackNote = fallbackNote
             s.latestFaceDepth = nil
@@ -2460,9 +2486,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         probeHandle.remove()
 
         if let rej = Self.probeRejection(postProbe, session: builtSession, rejectSystemPressureMultiCam: rig.several) {
+            let retryStart = !builtSession.isRunning && postProbe.allowsStartRetry
             teardownSessionOnQueue(clearPreview: false)
             stripSessionGraph(builtSession, alreadyConfiguring: false)
-            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked)
+            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked, retryStart: retryStart)
         }
 
         let finalRunning = builtSession.isRunning
@@ -2470,11 +2497,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if !finalRunning && !finalInterrupted {
             teardownSessionOnQueue(clearPreview: false)
             stripSessionGraph(builtSession, alreadyConfiguring: false)
-            return .rejected(reason: "session stopped after startRunning", retryOtherAudio: true, systemPressureBlocked: false)
+            return .rejected(reason: "session stopped after startRunning", retryOtherAudio: true, systemPressureBlocked: false, retryStart: postProbe.allowsStartRetry)
         }
         stateLock.withLockUnchecked {
             $0.isRunning = finalRunning
-            $0.isInterrupted = finalInterrupted
+            $0.isInterrupted = $0.isInterrupted || finalInterrupted
         }
 
         clockSync.setSynchronizationClock(builtSession.synchronizationClock)
@@ -2503,7 +2530,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if let fallbackNote {
             AppLogger.warn("capture", "stepped down: \(fallbackNote)")
         }
-        if finalInterrupted {
+        if finalInterrupted, session === builtSession, !isCancelled() {
             onTrouble?(.interrupted(Self.interruption(for: postProbe.interruptionReason)))
         }
 
@@ -2524,6 +2551,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         startedAt: Double,
         previousFailure: String,
         preserveLocks: (aeaf: Bool, awb: Bool)?,
+        steppedDownForPressure: Bool = false,
         isCancelled: @Sendable () -> Bool = { false }
     ) -> OpenResult? {
         if isCancelled() { return nil }
@@ -2641,11 +2669,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         orientation: orientation,
                         startedAt: startedAt,
                         preserveLocks: preserveLocks,
+                        steppedDownForPressure: steppedDownForPressure,
+                        isCancelled: isCancelled,
                         isLastResort: true
                     ) {
                     case .opened(let result):
                         return result
-                    case .rejected(let reason, _, _):
+                    case .rejected(let reason, _, _, _):
                         AppLogger.warn("capture", "last-resort failed after start (\(device.deviceType.rawValue), presetOnly=\(presetOnly), audio=\(withAudio)): \(reason)")
                         continue
                     }
@@ -4279,6 +4309,23 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     // MARK: - Observers & Teardown
 
+    private func isCurrentSession(_ s: AVCaptureSession, generation: UInt64) -> Bool {
+        session === s && stateLock.withLockUnchecked { $0.openGeneration == generation }
+    }
+
+    // An internal rebuild changes the session and its generation, but keeps the open request.
+    private func rebuildCancellation() -> @Sendable () -> Bool {
+        let request = openRequestToken.withLock { $0 }
+        let cancelled = OSAllocatedUnfairLock(initialState: AppForegroundGate.isBackgrounded)
+        return { [openRequestToken] in
+            let cancelNow = openRequestToken.withLock { $0 } != request || AppForegroundGate.isBackgrounded
+            return cancelled.withLock {
+                $0 = $0 || cancelNow
+                return $0
+            }
+        }
+    }
+
     private func attachObservers(
         session s: AVCaptureSession,
         eyes: [Role: Eye],
@@ -4299,20 +4346,34 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.error("capture", "runtime error: \(err?.localizedDescription ?? "unknown") (\(err?.code ?? 0))")
-                self.onTrouble?(.stopped(detail: nil))
+                let isCancelled = self.rebuildCancellation()
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     let runningNow = s.isRunning
                     let interruptedNow = s.isInterrupted
-                    self.stateLock.withLockUnchecked {
+                    let detail = err?.localizedDescription ?? self.runtimeRecovery?.detail
+                    guard self.isCurrentSession(s, generation: attachedGen) else { return }
+                    guard !isCancelled() else {
+                        if Self.isNonRetryableRuntimeError(err) { self.built = nil }
+                        return
+                    }
+                    let wasInterrupted = self.stateLock.withLockUnchecked {
+                        let previous = $0.isInterrupted
                         $0.isRunning = runningNow
-                        $0.isInterrupted = interruptedNow
+                        $0.isInterrupted = previous || interruptedNow
+                        return previous
+                    }
+                    let effectiveInterrupted = wasInterrupted || interruptedNow
+                    if effectiveInterrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: wasInterrupted)
                     }
                     if Self.isNonRetryableRuntimeError(err) {
                         if !self.isRecording,
-                           !AppForegroundGate.isBackgrounded,
                            !self.isLastResortSession,
                            Self.isConfigOrCostRuntimeError(domain: err?.domain, code: err?.code) {
+                            if self.runtimeRecovery == nil, !effectiveInterrupted, !isCancelled(), !s.isInterrupted, !self.isInterrupted {
+                                self.onTrouble?(.recovering)
+                            }
                             let (setup, front, gear, orientation, aeaf, awb) = self.stateLock.withLockUnchecked {
                                 ($0.setup, $0.front, $0.gear, $0.orientation, $0.aeafLocked, $0.awbLocked)
                             }
@@ -4324,15 +4385,18 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                                 self.teardownSessionOnQueue(clearPreview: false)
                                 if let recovered = try? self.openOnQueue(
                                     setup: setup, front: front, gear: gear, orientation: orientation,
-                                    preserveLocks: (aeaf: aeaf, awb: awb), skipStereo: true
+                                    preserveLocks: (aeaf: aeaf, awb: awb), skipStereo: true,
+                                    isCancelled: isCancelled
                                 ) {
+                                    guard !isCancelled() else { return }
                                     self.onSessionReopened?(recovered)
                                     return
                                 }
                                 // openOnQueue already tried the last-resort single camera.
+                                guard !isCancelled() else { return }
                                 AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
                                 self.built = nil
-                                self.onTrouble?(.stopped(detail: nil))
+                                self.onTrouble?(.stopped(detail: detail))
                                 return
                             }
                             AppLogger.warn("capture", "attempting last-resort single-camera recovery after \(failureDesc)")
@@ -4354,21 +4418,36 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                                 orientation: orientation,
                                 startedAt: startedAt,
                                 previousFailure: failureDesc,
-                                preserveLocks: (aeaf: aeaf, awb: awb)
+                                preserveLocks: (aeaf: aeaf, awb: awb),
+                                isCancelled: isCancelled
                             ) {
+                                guard !isCancelled() else { return }
                                 self.onSessionReopened?(recovered)
                                 return
                             }
+                            guard !isCancelled() else { return }
                             AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
                             self.built = nil
-                            self.onTrouble?(.stopped(detail: nil))
+                            self.onTrouble?(.stopped(detail: detail))
                             return
                         }
                         AppLogger.error("capture", "skipping blind restart for non-retryable runtime error (\(err?.code ?? 0))")
                         self.built = nil
+                        self.reportSessionStopped(s, generation: attachedGen, detail: detail)
                         return
                     }
-                    self.scheduleRuntimeErrorRestart(for: s, deferralCount: 0)
+                    if runningNow, !effectiveInterrupted {
+                        self.reportSessionRunning(s, generation: attachedGen)
+                        return
+                    }
+                    self.runtimeRecovery?.detail = detail
+                    guard !effectiveInterrupted, self.runtimeRecovery == nil,
+                          self.runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else { return }
+                    let recoveryID = UUID()
+                    guard !isCancelled(), !s.isInterrupted, !self.isInterrupted else { return }
+                    self.runtimeRecovery = (recoveryID, detail)
+                    self.onTrouble?(.recovering)
+                    self.scheduleRuntimeErrorRestart(for: s, generation: attachedGen, recoveryID: recoveryID, deferralCount: 0)
                 }
             }
         )
@@ -4387,6 +4466,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.warn("capture", "interrupted: reason=\(raw ?? -1)")
+                guard self.stateLock.withLockUnchecked({ $0.openGeneration == attachedGen }) else { return }
                 self.onTrouble?(.interrupted(Self.interruption(for: reason)))
             }
         )
@@ -4396,7 +4476,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 guard let self else { return }
                 AppLogger.info("capture", "interruption ended")
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
+                    if self.isInterrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: true)
+                    }
                     if !s.isRunning {
                         AppLogger.info("capture", "restarting stopped session after interruption ended")
                         let started = softLeaf("session.restartAfterInterruption", onError: { AppLogger.warn("capture", $0) }) {
@@ -4408,24 +4491,30 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     }
                     let running = s.isRunning
                     let interrupted = s.isInterrupted
+                    guard self.isCurrentSession(s, generation: attachedGen) else { return }
                     self.stateLock.withLockUnchecked {
                         $0.isRunning = running
                         $0.isInterrupted = interrupted
                     }
                     guard running, !interrupted else {
-                        if !running {
-                            self.onTrouble?(.stopped(detail: nil))
+                        if !running, !interrupted {
+                            // A runtime error from startRunning may already be queued with a cause or a new retry.
+                            let recoveryID = self.runtimeRecovery?.id
+                            self.sessionQueue.async { [weak self, weak s] in
+                                guard let self, let s, self.isCurrentSession(s, generation: attachedGen),
+                                      self.built != nil, self.runtimeRecovery?.id == recoveryID,
+                                      !s.isRunning, !s.isInterrupted else { return }
+                                self.reportSessionStopped(s, generation: attachedGen)
+                            }
                         }
                         return
                     }
-                    self.runtimeErrorRetryCount = 0
-                    self.runtimeErrorRetryScheduled = false
                     self.clockSync.setSynchronizationClock(s.synchronizationClock)
                     self.reapplyAudioSessionOnQueue()
                     for eye in self.stateLock.withLockUnchecked({ Array($0.eyes.values) }) {
                         self.keepColorSpace(eye)
                     }
-                    self.onInterruptionEnded?()
+                    self.reportSessionRunning(s, generation: attachedGen)
                 }
             }
         )
@@ -4434,18 +4523,19 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             nc.addObserver(forName: AVCaptureSession.didStartRunningNotification, object: s, queue: nil) { [weak self, weak s] _ in
                 guard let self, let s else { return }
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     let running = s.isRunning
                     let interrupted = s.isInterrupted
-                    let (wasRunning, startedHost) = self.stateLock.withLockUnchecked { st -> (Bool, Double) in
-                        let prev = st.isRunning
+                    let (wasRunning, wasInterrupted, startedHost) = self.stateLock.withLockUnchecked { st in
+                        let prev = (st.isRunning, st.isInterrupted, st.sessionStartedHost)
                         st.isRunning = running
                         st.isInterrupted = interrupted
-                        return (prev, st.sessionStartedHost)
+                        return prev
+                    }
+                    if interrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: wasInterrupted)
                     }
                     guard running else { return }
-                    self.runtimeErrorRetryCount = 0
-                    self.runtimeErrorRetryScheduled = false
                     self.clockSync.setSynchronizationClock(s.synchronizationClock)
                     let justOpened = wasRunning && (ClockSync.hostTimeNow() - startedHost) < 0.5
                     if !justOpened {
@@ -4455,7 +4545,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         }
                     }
                     if !interrupted {
-                        self.onInterruptionEnded?()
+                        self.reportSessionRunning(s, generation: attachedGen)
                     }
                 }
             }
@@ -4475,7 +4565,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(), queue: nil) { [weak self, weak s] _ in
                 guard let self else { return }
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     AppLogger.info("capture", "audio route changed: \(AudioToolsEngine.listeningDescription())")
                     self.scheduleAudioRouteRebuildOnQueue(delay: 0.25)
                 }
@@ -4542,51 +4632,82 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    private func scheduleRuntimeErrorRestart(for s: AVCaptureSession, deferralCount: Int) {
-        guard self.session === s, !s.isRunning else { return }
+    private func reportSessionRunning(_ s: AVCaptureSession, generation: UInt64) {
+        guard isCurrentSession(s, generation: generation), s.isRunning, !s.isInterrupted else { return }
+        runtimeErrorRetryCount = 0
+        runtimeRecovery = nil
+        if !AppForegroundGate.isBackgrounded { onInterruptionEnded?() }
+    }
+
+    private func endRecoveryForInterruption(_ s: AVCaptureSession, generation: UInt64, wasInterrupted: Bool) {
+        guard runtimeRecovery != nil, isCurrentSession(s, generation: generation) else { return }
+        runtimeRecovery = nil
+        if !wasInterrupted, !AppForegroundGate.isBackgrounded { onTrouble?(.interrupted(.unknown)) }
+    }
+
+    private func reportSessionStopped(_ s: AVCaptureSession, generation: UInt64, detail: String? = nil) {
+        guard isCurrentSession(s, generation: generation) else { return }
+        let failure = detail ?? runtimeRecovery?.detail
+        runtimeRecovery = nil
+        if !AppForegroundGate.isBackgrounded { onTrouble?(.stopped(detail: failure)) }
+    }
+
+    private func scheduleRuntimeErrorRestart(for s: AVCaptureSession, generation: UInt64, recoveryID: UUID, deferralCount: Int) {
+        guard isCurrentSession(s, generation: generation), runtimeRecovery?.id == recoveryID else { return }
         if AppForegroundGate.isBackgrounded {
             AppLogger.info("capture", "deferring runtime error restart while backgrounded")
+            runtimeRecovery = nil
             return
         }
-        if isRecording {
-            guard deferralCount < 20 else {
-                AppLogger.warn("capture", "runtime error restart deferred too long waiting for recording to stop")
-                return
-            }
-            sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self, weak s] in
-                guard let self, let s else { return }
-                self.scheduleRuntimeErrorRestart(for: s, deferralCount: deferralCount + 1)
-            }
+        let running = s.isRunning
+        let interrupted = s.isInterrupted
+        let wasInterrupted = stateLock.withLockUnchecked {
+            let previous = $0.isInterrupted
+            $0.isRunning = running
+            $0.isInterrupted = previous || interrupted
+            return previous
+        }
+        // During an interruption, interruptionEnded owns the restart and its outcome.
+        if interrupted || wasInterrupted {
+            endRecoveryForInterruption(s, generation: generation, wasInterrupted: wasInterrupted)
             return
         }
-        guard !runtimeErrorRetryScheduled else { return }
+        if running {
+            reportSessionRunning(s, generation: generation)
+            return
+        }
         guard runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else {
             AppLogger.error("capture", "runtime error restart limit (\(Self.maxRuntimeErrorRetries)) reached")
+            reportSessionStopped(s, generation: generation)
             return
         }
-        let delay = pow(2.0, Double(runtimeErrorRetryCount))
-        runtimeErrorRetryScheduled = true
+        let waitingForTake = isRecording
+        if waitingForTake, deferralCount >= 20 {
+            AppLogger.warn("capture", "runtime error restart deferred too long waiting for recording to stop")
+            reportSessionStopped(s, generation: generation)
+            return
+        }
+        let delay = waitingForTake ? 0.35 : pow(2.0, Double(runtimeErrorRetryCount))
         sessionQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak s] in
-            guard let self, let s, self.session === s else { return }
-            self.runtimeErrorRetryScheduled = false
-            guard !s.isRunning else { return }
-            if AppForegroundGate.isBackgrounded { return }
-            if self.isRecording {
-                self.scheduleRuntimeErrorRestart(for: s, deferralCount: 0)
+            guard let self, let s, self.isCurrentSession(s, generation: generation),
+                  self.runtimeRecovery?.id == recoveryID else { return }
+            if waitingForTake || self.isRecording || s.isRunning || s.isInterrupted || self.isInterrupted || AppForegroundGate.isBackgrounded {
+                self.scheduleRuntimeErrorRestart(
+                    for: s, generation: generation, recoveryID: recoveryID,
+                    deferralCount: deferralCount + (waitingForTake ? 1 : 0)
+                )
                 return
             }
-            guard self.runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else { return }
             self.runtimeErrorRetryCount += 1
             let attempt = self.runtimeErrorRetryCount
             AppLogger.info("capture", "restarting session after runtime error (attempt \(attempt)/\(Self.maxRuntimeErrorRetries))")
             softLeaf("session.restart", onError: { AppLogger.warn("capture", $0) }) {
                 s.startRunning()
             }
-            let running = s.isRunning
-            let interrupted = s.isInterrupted
-            self.stateLock.withLockUnchecked {
-                $0.isRunning = running
-                $0.isInterrupted = interrupted
+            // Let notifications queued by startRunning resolve the attempt first, then check for a silent failure.
+            self.sessionQueue.async { [weak self, weak s] in
+                guard let self, let s else { return }
+                self.scheduleRuntimeErrorRestart(for: s, generation: generation, recoveryID: recoveryID, deferralCount: 0)
             }
         }
     }
@@ -4659,11 +4780,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private func scheduleAudioRouteRebuildOnQueue(delay: TimeInterval) {
         pendingRouteRebuild?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        guard let s = session else { return }
+        let generation = stateLock.withLockUnchecked { $0.openGeneration }
+        let isCancelled = rebuildCancellation()
+        let work = DispatchWorkItem { [weak self, weak s] in
+            guard let self, let s, self.isCurrentSession(s, generation: generation) else { return }
             self.pendingRouteRebuild = nil
-            guard self.session != nil,
-                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
             let sig = Self.currentAudioInputSignature()
             // Ignore transient empty input routes mid-audiomxd transition; a follow-up notification
             // arrives once the replacement port (e.g. built-in mic) attaches.
@@ -4688,6 +4811,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 self.built = nil
                 return
             }
+            guard !isCancelled() else { return }
             let (setup, front, gear, orientation) = self.stateLock.withLockUnchecked {
                 ($0.setup, $0.front, $0.gear, $0.orientation)
             }
@@ -4697,9 +4821,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             )
             self.built = nil
             do {
-                let result = try self.openOnQueue(setup: setup, front: front, gear: gear, orientation: orientation)
+                let result = try self.openOnQueue(
+                    setup: setup, front: front, gear: gear, orientation: orientation, isCancelled: isCancelled
+                )
+                guard !isCancelled() else { return }
                 self.onSessionReopened?(result)
             } catch {
+                guard !(error is CancellationError), !isCancelled() else { return }
                 AppLogger.error("capture", "audio route rebuild failed: \(error.localizedDescription)")
                 self.onTrouble?(.stopped(detail: error.localizedDescription))
             }
@@ -4829,7 +4957,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             $0.lastTHost = 0
         }
         runtimeErrorRetryCount = 0
-        runtimeErrorRetryScheduled = false
+        runtimeRecovery = nil
 
         for eye in old.eyes {
             eye.follow.stopFollow()
@@ -4987,6 +5115,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private func verifyFOAOrFallbackForSession() async throws {
+        let isCancelled = rebuildCancellation()
         let initial = stateLock.withLockUnchecked {
             (
                 strategy: $0.audio.strategy,
@@ -5018,10 +5147,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         guard lastHeard == 0 || (ClockSync.hostTimeNow() - lastHeard) > 0.5 else { return }
 
         let expectedGen = initial.gen
-        let reopened = try await runOnSessionQueue { () -> OpenResult? in
+        try await runOnSessionQueue {
             guard let activeSession = self.session else {
                 AppLogger.info("capture", "skipping FOA fallback reopen; session closed")
-                return nil
+                return
             }
             let snap = self.stateLock.withLockUnchecked {
                 (
@@ -5039,7 +5168,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     awb: $0.awbLocked
                 )
             }
-            guard snap.gen == expectedGen,
+            guard snap.gen == expectedGen, !isCancelled(), self.runtimeRecovery == nil,
                   !snap.interrupted,
                   !activeSession.isInterrupted,
                   !snap.hasActiveTake,
@@ -5047,7 +5176,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                   snap.hasPrimary,
                   snap.lastHeard == 0 || (ClockSync.hostTimeNow() - snap.lastHeard) > 0.5 else {
                 AppLogger.info("capture", "skipping FOA fallback reopen; session changed, interrupted, recording, or FOA recovered")
-                return nil
+                return
             }
             AppLogger.warn("capture", "FOA delivered no audio; falling back to non-FOA audio for this rig/route")
             let sig = Self.currentAudioInputSignature()
@@ -5056,16 +5185,16 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             self.foaDisabledInputUID = sig.uid
             self.foaDisabledInputExternal = sig.isExternal
             self.built = nil
-            return try self.openOnQueue(
+            let reopened = try self.openOnQueue(
                 setup: snap.setup,
                 front: snap.front,
                 gear: snap.gear,
                 orientation: snap.orientation,
-                preserveLocks: (aeaf: snap.aeaf, awb: snap.awb)
+                preserveLocks: (aeaf: snap.aeaf, awb: snap.awb),
+                isCancelled: isCancelled
             )
-        }
-        if let reopened {
-            onSessionReopened?(reopened)
+            guard !isCancelled() else { throw CancellationError() }
+            self.onSessionReopened?(reopened)
         }
     }
 
@@ -6847,7 +6976,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             isRunning: snap.isRunning,
             isInterrupted: snap.isInterrupted,
             aeafLocked: snap.aeafLocked,
-            awbLocked: snap.awbLocked
+            awbLocked: snap.awbLocked,
+            steppedDownForPressure: built?.steppedDownForPressure ?? false
         )
     }
 
