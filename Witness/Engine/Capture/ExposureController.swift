@@ -312,7 +312,7 @@ final class ExposureController: @unchecked Sendable {
                 // Compensate initialLevel when applyFollowExposureLocked will move the iOS 27
                 // variable aperture (either to a manual f-stop or back to defaultLensAperture on Auto).
                 var apFactor = 1.0
-                if #available(iOS 27.0, *), f.minLensAperture < f.maxLensAperture {
+                if #available(iOS 27.0, *), ShippedAPI.lensAperture, f.minLensAperture < f.maxLensAperture {
                     let curAp = Double(device.lensAperture)
                     let desiredAp: Float? = {
                         if requestedAperture.isFinite, requestedAperture > 0 {
@@ -548,7 +548,7 @@ final class ExposureController: @unchecked Sendable {
                 softLeaf("exposure.manual.lock") { device.exposureMode = .locked }
             } else {
                 var appliedAperturePriority = false
-                if #available(iOS 27.0, *),
+                if #available(iOS 27.0, *), ShippedAPI.lensAperture,
                    light.way == .held,
                    light.aperture.isFinite, light.aperture > 0,
                    f.minLensAperture < f.maxLensAperture,
@@ -696,7 +696,7 @@ final class ExposureController: @unchecked Sendable {
             // Only scale exposure by (targetAp / curAp)^2 when custom-aperture exposure is actually supported.
             var (dur, isoVal) = solveExposure(apFactor: 1.0)
             var effectiveAperture = 0.0
-            if #available(iOS 27.0, *), aperture.isFinite, aperture > 0, f.minLensAperture < f.maxLensAperture {
+            if #available(iOS 27.0, *), ShippedAPI.lensAperture, aperture.isFinite, aperture > 0, f.minLensAperture < f.maxLensAperture {
                 let clampedAp = min(f.maxLensAperture, max(f.minLensAperture, Float(aperture)))
                 let targetAp = Double(clampedAp)
                 if curAp.isFinite, curAp > 0, targetAp > 0 {
@@ -946,7 +946,7 @@ final class ExposureController: @unchecked Sendable {
         if device.exposureTargetBias.isFinite {
             out.evBias = (Double(device.exposureTargetBias) * 10.0).rounded() / 10.0
         }
-        if #available(iOS 27.0, *), f.minLensAperture < f.maxLensAperture, device.lensAperture.isFinite, device.lensAperture > 0 {
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture, f.minLensAperture < f.maxLensAperture, device.lensAperture.isFinite, device.lensAperture > 0 {
             out.aperture = (Double(device.lensAperture) * 100.0).rounded() / 100.0
         }
         let wb = Self.temperatureAndTint(for: device)
@@ -1246,7 +1246,7 @@ final class ExposureController: @unchecked Sendable {
 
     private static func isExposureAutoAdjusting(_ device: AVCaptureDevice) -> Bool {
         if device.exposureMode != .custom { return true }
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture {
             return device.automaticallyAdjustsExposureDuration
                 || device.automaticallyAdjustsISO
                 || device.automaticallyAdjustsLensAperture
@@ -1272,7 +1272,7 @@ final class ExposureController: @unchecked Sendable {
         completion: ((CMTime) -> Void)?
     ) -> Bool {
         guard device.isExposureModeSupported(.custom) else { return false }
-        if #available(iOS 27.0, *),
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture,
            format.minLensAperture < format.maxLensAperture {
             if aperture.isFinite, aperture > 0 {
                 let clampedAp = min(format.maxLensAperture, max(format.minLensAperture, Float(aperture)))

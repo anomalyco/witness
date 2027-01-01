@@ -2778,7 +2778,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     private func applyFlickerSignalOnQueue(_ active: Bool) {
-        guard #available(iOS 27.0, *) else { return }
+        guard #available(iOS 27.0, *), ShippedAPI.exposureSignals else { return }
         guard let device = primaryLens ?? primaryCamera,
               device.supportedExposureSignals.contains(.flicker),
               (try? device.lockForConfiguration()) != nil else { return }
@@ -3192,7 +3192,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     let lensRole = lens.map { GearDiscovery.canonicalLensName(for: $0.deviceType) } ?? "wide"
                     let ro = LensCalibrationEngine.readoutProfile(role: lensRole, width: w, fps: configuredFPS).seconds
                     var sysFlicker = false
-                    if #available(iOS 27.0, *), let lens {
+                    if #available(iOS 27.0, *), ShippedAPI.exposureSignals, let lens {
                         sysFlicker = lens.activeExposureSignals.contains(.flicker)
                     }
                     let cb = onFlicker
@@ -3789,7 +3789,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             let w2c = simd_inverse(camera.transform)
             if filmSurveyLiveOnQueue && surveyFloorY != nil {
                 let view, projection: simd_float4x4
-                if #available(iOS 27.0, *) {
+                if #available(iOS 27.0, *), ShippedAPI.viewRotationAngle {
                     view = camera.viewMatrix(viewRotationAngle: CGFloat(rotDeg))
                     projection = camera.projectionMatrix(viewRotationAngle: CGFloat(rotDeg), viewportSize: vp, zNear: 0.02, zFar: 0)
                 } else {
@@ -3807,7 +3807,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     continue
                 }
                 let sp: CGPoint
-                if #available(iOS 27.0, *) {
+                if #available(iOS 27.0, *), ShippedAPI.viewRotationAngle {
                     sp = camera.projectPoint(p, viewRotationAngle: CGFloat(rotDeg), viewportSize: vp)
                 } else {
                     sp = camera.projectPoint(p, orientation: orientation, viewportSize: vp)

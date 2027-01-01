@@ -1258,7 +1258,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard #available(iOS 27.0, *) else { return }
+            guard #available(iOS 27.0, *), ShippedAPI.exposureSignals else { return }
             guard let device = self.stateLock.withLockUnchecked({ $0.eyes[$0.lead]?.device }),
                   device.supportedExposureSignals.contains(.flicker),
                   (try? device.lockForConfiguration()) != nil else { return }
@@ -3693,7 +3693,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             softLeaf("conn.mirrorOff") { conn.isVideoMirrored = false }
         }
         var llnrActive = false
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction {
             // MUST set automaticallyEnablesLowLightVideoNoiseReduction = false BEFORE setting isLowLightVideoNoiseReductionEnabled.
             let cleared = softLeaf("conn.autoLowLightNR", onError: { AppLogger.warn("capture", $0) }) {
                 conn.automaticallyEnablesLowLightVideoNoiseReduction = false
@@ -3845,7 +3845,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 rollbackFOA()
                 return false
             }
-            if #available(iOS 26.4, *), input.isAudioZoomSupported {
+            if #available(iOS 26.4, *), ShippedAPI.audioZoom, input.isAudioZoomSupported {
                 softLeaf("mic.audioZoomOff", onError: { AppLogger.warn("capture", $0) }) {
                     input.isAudioZoomEnabled = false
                 }
@@ -3907,7 +3907,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 input.multichannelAudioMode = .stereo
             }) else { return false }
             softLeaf("mic.stereo.layoutUnknown") { primary.spatialAudioChannelLayoutTag = kAudioChannelLayoutTag_Unknown }
-            if #available(iOS 26.4, *), input.isAudioZoomSupported {
+            if #available(iOS 26.4, *), ShippedAPI.audioZoom, input.isAudioZoomSupported {
                 softLeaf("mic.audioZoomOff") { input.isAudioZoomEnabled = false }
             }
             let preferFront = rig.soundSide == .me
@@ -5959,7 +5959,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             if ticket.enqueued {
                 var sysFlicker = false
-                if #available(iOS 27.0, *) {
+                if #available(iOS 27.0, *), ShippedAPI.exposureSignals {
                     sysFlicker = eye.device.activeExposureSignals.contains(.flicker)
                 }
                 let sysFlickerFlag = sysFlicker
@@ -6987,7 +6987,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let awb = d.whiteBalanceMode == .locked
         let af = d.focusMode == .locked
         let ap: Bool
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture {
             ap = !d.automaticallyAdjustsLensAperture
         } else {
             ap = true
@@ -7168,7 +7168,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 stabPenalty = 0
             }
             var llnrPenalty: Double = 0
-            if want.lowLightNR, #available(iOS 27.0, *), !f.isLowLightVideoNoiseReductionSupported {
+            if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction, want.lowLightNR, !f.isLowLightVideoNoiseReductionSupported {
                 llnrPenalty = 5_000
             }
             let fullRangePenalty: Double = (sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -7399,7 +7399,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             lens = device
         }
         var bounds: (Double, Double)?
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture {
             let format = lens.activeFormat
             bounds = (Double(format.minLensAperture), Double(format.maxLensAperture))
         }

@@ -6,6 +6,15 @@ import simd
 
 @Suite("Shared Contract Smoke")
 struct ContractSmokeTests {
+    @Test("Selector checks require every selector, including when the list is empty")
+    func shippedAPISelectors() {
+        let length = #selector(getter: NSString.length)
+        let missing = NSSelectorFromString("witnessMissingSelectorForContractSmokeTest")
+        #expect(ShippedAPI.allRespond(NSString.self, [length]))
+        #expect(!ShippedAPI.allRespond(NSString.self, [length, missing]))
+        #expect(ShippedAPI.allRespond(NSString.self, []))
+    }
+
     @Test("Capacity follows writes and deletions without moving the exact reference")
     func capacityChanges() throws {
         let policy = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000)
