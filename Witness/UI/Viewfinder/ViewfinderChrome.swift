@@ -279,7 +279,8 @@ struct ProjectPill: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(.primary)
+            // The primary style on glass would skip the fade.
+            .foregroundStyle(.white)
             .padding(.leading, 14)
             .padding(.trailing, 16)
             .frame(minHeight: WT.hitMin)
@@ -1303,7 +1304,14 @@ struct ShutterDockView: View {
     let isVertical: Bool
     /// A card over the picture says what is wrong.
     let isCameraDown: Bool
+    /// The start the picture waits for, so the spinner here keeps the same time as the one there.
+    let pictureWait: MainViewfinderView.PictureWait
     let onToggleRide: () -> Void
+
+    private struct Wait: Equatable {
+        var isPreparing: Bool
+        var picture: MainViewfinderView.PictureWait
+    }
 
     @State private var showPreparingSpinner = false
 
@@ -1413,7 +1421,7 @@ struct ShutterDockView: View {
             }
         }
         .disabled(isShutterDisabled)
-        .opacity(isShutterDisabled ? 0.45 : 1)
+        .animation(.easeOut(duration: 0.15)) { $0.opacity(isShutterDisabled ? 0.45 : 1) }
     }
 
     // MARK: Layout
@@ -1453,9 +1461,13 @@ struct ShutterDockView: View {
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .task(id: isSessionPreparing) {
-            showPreparingSpinner = false
-            guard isSessionPreparing else { return }
+        .task(id: Wait(isPreparing: isSessionPreparing, picture: pictureWait)) {
+            guard isSessionPreparing, !pictureWait.isAway else {
+                showPreparingSpinner = false
+                return
+            }
+            // A new start after a long wait keeps the spinner.
+            guard !showPreparingSpinner else { return }
             #if DEBUG || targetEnvironment(simulator)
             // A launch staged for good stays at its first moment.
             if store.debugLaunchHold == .infinity { return }

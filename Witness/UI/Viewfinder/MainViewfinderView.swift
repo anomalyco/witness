@@ -12,6 +12,8 @@ struct MainViewfinderView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var liveFrameAspect: CGFloat?
+    /// A tool's own feed had that shape, so it says nothing about the camera that opens after the tool.
+    @State private var isLiveAspectFromTool = false
     @State private var hasPrimaryLiveFrame: Bool = false
     /// How far the wait for a picture has come. nil for the first moment, which shows only the blur.
     @State private var waiting: CameraState?
@@ -23,6 +25,10 @@ struct MainViewfinderView: View {
     /// Lines already shown for the chosen setup, so flipping back to a camera says nothing twice.
     @State private var shownLighterLines: Set<String> = []
     @State private var explainedLighterSetup: LighterSetup?
+    /// Still true while a closed card fades away.
+    @State private var isCardOnScreen = false
+    /// Still true while a message fades away.
+    @State private var isMessageOnScreen = false
     @State private var pipCorner: PiPCorner = .topTrailing
     @GestureState private var pipDragOffset: CGSize = .zero
     @State private var isPhonePiPSwapped: Bool = false
@@ -164,6 +170,13 @@ struct MainViewfinderView: View {
         return router.showOnboarding
     }
 
+    /// A sheet stops the camera, which is enough. Pausing the view too would clear the last frame, and that is what
+    /// shows, blurred, when the sheet closes.
+    private var isDrawingPaused: Bool {
+        guard isPreviewPaused else { return false }
+        return store.isSimulated || store.isRideActive || router.activeCover != nil || router.showOnboarding
+    }
+
     /// Stopped on purpose, behind a sheet or while sound or lens measuring has the phone to itself.
     private var isCameraAway: Bool { isPreviewPaused || isLentOut }
 
@@ -186,7 +199,8 @@ struct MainViewfinderView: View {
     }
 
     private func effectiveAspect(isLandscape: Bool) -> CGFloat {
-        if let live = liveFrameAspect, !store.isSimulated, live > 0.1, live < 10 {
+        if let live = liveFrameAspect, !store.isSimulated, live > 0.1, live < 10,
+           !isLiveAspectFromTool || store.toolCapture != nil {
             return live
         }
         return ViewfinderGeometry.displayAspect(
@@ -194,6 +208,19 @@ struct MainViewfinderView: View {
             isLandscape: isLandscape,
             camera: store.vfLeadCamera
         )
+    }
+
+    /// The camera's own picture is showing, but it has not reported a shape, which it only does for a new one.
+    private var isCameraBackFromTool: Bool {
+        isLiveAspectFromTool && store.toolCapture == nil && store.isSessionReady && hasPrimaryLiveFrame
+    }
+
+    /// No report means the camera has the tool's shape, so the measured one is right again.
+    private func trustLiveAspect() async {
+        guard isCameraBackFromTool else { return }
+        // A report for a different shape comes with the first frame.
+        try? await Task.sleep(for: .milliseconds(300))
+        if !Task.isCancelled { isLiveAspectFromTool = false }
     }
 
     // MARK: - Body
@@ -296,6 +323,9 @@ struct MainViewfinderView: View {
         }
         .task(id: autoShot) { await shootWhenAligned(autoShot) }
         .task(id: store.sessionProblem) { await followProblem(store.sessionProblem) }
+        .task(id: isCardOpen) { await followCard(isOpen: isCardOpen) }
+        .task(id: isCameraBackFromTool) { await trustLiveAspect() }
+        .task(id: message != nil) { await followMessage(isShown: message != nil) }
         .onChange(of: cameraState?.name) { _, name in
             if name != nil { explainedLighterSetup = nil }
         }
@@ -524,6 +554,7 @@ struct MainViewfinderView: View {
                         router: router,
                         isVertical: false,
                         isCameraDown: problem != nil,
+                        pictureWait: pictureWait,
                         onToggleRide: toggleRide
                     )
                     .frame(height: Self.dockHeight)
@@ -624,6 +655,7 @@ struct MainViewfinderView: View {
                     router: router,
                     isVertical: true,
                     isCameraDown: problem != nil,
+                    pictureWait: pictureWait,
                     onToggleRide: toggleRide
                 )
             }
@@ -939,7 +971,7 @@ struct MainViewfinderView: View {
 
     /// Landscape has no room for it and a card, so it comes once the card goes.
     private var isBannerHeld: Bool {
-        router.isLandscape && (cameraState?.card != nil || explainedLighterSetup != nil)
+        router.isLandscape && isCardOpen
     }
 
     /// Previz on the left and the lens in the centre. With Previz on, adding a marker takes the lens's place.
@@ -1068,7 +1100,7 @@ struct MainViewfinderView: View {
             isSecondary: swapPhonePiP,
             contentMode: spec.fill ? .fill : .fit,
             reduceMotion: reduceMotion,
-            isPaused: isPreviewPaused
+            isPaused: isDrawingPaused
         )
         if (swapPhonePiP || isPrevizOn) && showsCinemaOverlays {
             let sc = store.setup.screen
@@ -1081,7 +1113,7 @@ struct MainViewfinderView: View {
         if !scopeActive {
             cfg.scope = .off
         }
-        cfg.holdLastFrame = !store.isSimulated && !isPreviewPaused && expectsMetalLiveFrame
+        cfg.holdLastFrame = !store.isSimulated && !isDrawingPaused && expectsMetalLiveFrame
         let isCovered = isPictureCovered
         let state = cameraState
         let hasCard = state?.card != nil
@@ -1136,7 +1168,9 @@ struct MainViewfinderView: View {
                         )
                     }
 
-                    if spec.allowFocus && !isUsingNativeARHost && store.phase != .scanning && store.isSessionReady && !isCovered {
+                    if spec.allowFocus && !isUsingNativeARHost && store.phase != .scanning && store.isSessionReady && !isCovered
+                        // A second tap on a button of the fading card is not for the picture.
+                        && !isCardOnScreen {
                         focusOverlay(imageRect: imageRect, visibleSize: fitted.size)
                     }
                 }
@@ -1170,13 +1204,13 @@ struct MainViewfinderView: View {
                     .padding(insets)
                 }
 
-                if showPiP && !hasCard && explainedLighterSetup == nil && state != .slow && !spec.isShrunk
+                if showPiP && !spec.isShrunk
                     && !(showsPrompter && prompterControls.wrappedValue) {
                     let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
                     // The transient post-take toast isn't included in bottomStackHeight.
                     let toastHeight: CGFloat = showsPrompter && isIdleChrome && store.postTakeBanner != nil ? 100 : 0
                     let pipInsets = EdgeInsets(
-                        top: insets.top + (message == nil ? 0 : WT.hitMin + 8) + script.top,
+                        top: insets.top + (message == nil && !isMessageOnScreen ? 0 : WT.hitMin + 8) + script.top,
                         leading: insets.leading + script.leading,
                         bottom: insets.bottom + toastHeight,
                         trailing: insets.trailing + script.trailing
@@ -1185,9 +1219,13 @@ struct MainViewfinderView: View {
                         fitted.width - pipInsets.leading - pipInsets.trailing >= pip.width &&
                         fitted.height - pipInsets.top - pipInsets.bottom >= pip.height
                     ) {
-                        SecondPicture(isSimulated: store.isSimulated && !store.vfIsLaunchStaged) { onPicture in
+                        SecondPicture(
+                            isSimulated: store.isSimulated && !store.vfIsLaunchStaged,
+                            isCovered: isCardOpen || isCardOnScreen || state == .slow
+                        ) { onPicture in
                             pipOverlay(in: fitted.size, size: pip, insets: pipInsets, onPicture: onPicture)
                         }
+                        .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.15))))
                     }
                 }
 
@@ -1283,7 +1321,12 @@ struct MainViewfinderView: View {
                     .contentShape(.rect)
                     .onTapGesture { closeLighterSetup() }
                     .accessibilityHidden(true)
-                CameraStateCard(content: .init(explainedLighterSetup), space: space, onAction: closeLighterSetup)
+                let content = CameraStateCard.Content(
+                    explainedLighterSetup,
+                    hasTwoCameras: store.captureCameras == .both,
+                    frontLeads: store.effectiveIsFront(for: store.setup)
+                )
+                CameraStateCard(content: content, space: space, onAction: closeLighterSetup)
                     // Nothing dims a live picture behind it.
                     .background(.black.opacity(0.55), in: .rect(cornerRadius: 28))
                     .transition(.softReplace(reduceMotion: reduceMotion))
@@ -1309,8 +1352,10 @@ struct MainViewfinderView: View {
         store.backend?.retrySession()
     }
 
-    /// Another camera, mode or tool is a new start, so its wait begins again.
-    private struct PictureWait: Equatable {
+    /// Another camera, mode or tool is a new start, and so is coming back to the camera, so its wait begins again.
+    struct PictureWait: Equatable {
+        /// In the background, behind a sheet or lent out. That time is no wait.
+        var isAway: Bool
         var isExpected: Bool
         var hasProblem: Bool
         var retry: Int
@@ -1327,6 +1372,7 @@ struct MainViewfinderView: View {
 
     private var pictureWait: PictureWait {
         PictureWait(
+            isAway: isCameraAway || scenePhase != .active,
             isExpected: isPictureExpected,
             hasProblem: store.sessionProblem != nil,
             retry: transitionRetryNonce,
@@ -1371,6 +1417,29 @@ struct MainViewfinderView: View {
             guard !Task.isCancelled else { return }
         }
         shownProblem = problem
+    }
+
+    /// A state's card, or the one a lighter setup's notice opens.
+    private var isCardOpen: Bool { cameraState?.card != nil || explainedLighterSetup != nil }
+
+    /// The second picture comes back once the card has faded, so the two never overlap.
+    private func followCard(isOpen: Bool) async {
+        if !isOpen {
+            guard isCardOnScreen else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+        }
+        isCardOnScreen = isOpen
+    }
+
+    /// The second picture moves up once the message above it has faded, not underneath it.
+    private func followMessage(isShown: Bool) async {
+        if !isShown {
+            guard isMessageOnScreen else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+        }
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { isMessageOnScreen = isShown }
     }
 
     // MARK: - Lighter Setup
@@ -1509,6 +1578,8 @@ struct MainViewfinderView: View {
         #if DEBUG || targetEnvironment(simulator)
         if let seconds = store.debugLaunchHold, seconds.isFinite { return true }
         #endif
+        // A scan view that failed stays dimmed until its card comes. Other pictures do because the session is not ready.
+        if isUsingNativeARHost, store.sessionProblem != nil { return true }
         guard !store.isSimulated, !isAudioStage, !isUsingNativeARHost else { return false }
         if !store.isSessionReady { return true }
         return expectsMetalLiveFrame && !hasPrimaryLiveFrame
@@ -1573,6 +1644,7 @@ struct MainViewfinderView: View {
                 scopeBox: enableScope ? router.scopeBox : nil,
                 onFittedAspectChange: { newAspect in
                     liveFrameAspect = newAspect
+                    isLiveAspectFromTool = store.toolCapture != nil
                 },
                 onLiveFramePresenceChange: { present in
                     hasPrimaryLiveFrame = present
@@ -1609,9 +1681,11 @@ struct MainViewfinderView: View {
             isSecondary: !isSwapped,
             contentMode: .fill,
             reduceMotion: reduceMotion,
-            isPaused: isPreviewPaused
+            isPaused: isDrawingPaused
         )
         config.isPiP = true
+        // It fades out with its last frame in it, not black.
+        config.holdLastFrame = !store.isSimulated && !isDrawingPaused
         if isSwapped {
             config.falseColor = false
             config.zebras = false
@@ -1715,17 +1789,21 @@ struct MainViewfinderView: View {
     }
 }
 
-/// The second camera's box, invisible until its first frame so it never shows black. Goes with the box,
-/// so the next one waits for its own frame.
+/// The second camera's box. It fades in each time it comes, and not before its first frame, so it never shows
+/// black. The state goes with the box, so the next one waits for its own frame.
 private struct SecondPicture<Content: View>: View {
     /// The simulator draws its picture without any frames.
     let isSimulated: Bool
+    /// Out of the way of a card or a line of text, but still running, so it comes back with its picture.
+    let isCovered: Bool
     @ViewBuilder let content: (_ onPicture: @escaping (Bool) -> Void) -> Content
 
     @State private var hasPicture = false
+    @State private var hasAppeared = false
 
     var body: some View {
         content { hasPicture = $0 }
-            .appears(when: isSimulated || hasPicture)
+            .appears(when: hasAppeared && !isCovered && (isSimulated || hasPicture))
+            .onAppear { hasAppeared = true }
     }
 }

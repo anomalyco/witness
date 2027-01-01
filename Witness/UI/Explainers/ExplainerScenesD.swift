@@ -177,46 +177,76 @@ private enum Warmth {
 // MARK: - Lighter setup
 
 extension ExplainerScene {
-    /// Both cameras are more than the phone can carry, so neither runs. Without the front one it fits under
-    /// the line, and the back one films.
-    static let lighterSetup = ExplainerScene(seconds: 10, still: .phase(0.8)) { stage, phase in
-        let y = ExplainerStage.labelY, top = ExplainerStage.pictureRow.lowerBound
-        let size = CGSize(width: 116, height: 74)
-        let back = CGRect(origin: CGPoint(x: 16, y: top), size: size)
-        let front = CGRect(origin: CGPoint(x: 142, y: top), size: size)
-        let films = Load.films.value(phase), isChosen = Load.front.value(phase)
-        let light = ExplainerEase.mix(0.3, 1, films)
+    /// What was chosen is more than the phone can carry, so nothing runs. Then the second camera goes off, the leading
+    /// one steps down to a smaller format, or both, until it fits under the line and films.
+    static func lighterSetup(_ setup: LighterSetup, hasTwoCameras: Bool = true, frontLeads: Bool = false) -> ExplainerScene {
+        ExplainerScene(seconds: 10, still: .phase(0.8)) { stage, phase in
+            let y = ExplainerStage.labelY, top = ExplainerStage.pictureRow.lowerBound
+            let size = CGSize(width: 116, height: 74)
+            let films = Load.films.value(phase), isChosen = Load.chosen.value(phase)
+            let hasSecond = setup.secondCameraOff ? isChosen : 1, isSmall = setup.format == nil ? 0 : 1 - isChosen
+            let light = ExplainerEase.mix(0.3, 1, films)
+            let sway = Houseplant.sway(Load.pose(phase))
 
-        stage.picture(back) { picture in
-            Houseplant.draw(picture, size: size, center: size.width / 2, sway: Houseplant.sway(Load.pose(phase)), light: light)
-        }
-        stage.picture(front, border: Ink.line.opacity(0.24 + 0.31 * isChosen)) { SelfView.draw($0, size: size, light: light * isChosen) }
-        stage.label("Back", at: CGPoint(x: back.minX, y: y), Ink.line)
-        stage.label("Front", at: CGPoint(x: front.minX, y: y), Ink.line)
-        stage.faded(1 - isChosen).label("Off", at: CGPoint(x: front.maxX, y: y), anchor: .trailing)
-        stage.faded(films).dot(CGPoint(x: back.maxX - 2.5, y: y), radius: 2.5, Ink.camera)
+            for isFront in hasTwoCameras ? [false, true] : [frontLeads] {
+                let leads = isFront == frontLeads
+                let frame = CGRect(origin: CGPoint(x: hasTwoCameras ? (isFront ? 142 : 16) : 83, y: top), size: size)
+                let isOn = leads ? 1 : hasSecond, zoom = leads ? ExplainerEase.mix(1, Load.smallPicture, isSmall) : 1
+                if leads { stage.faded(isSmall).picture(frame, border: Ink.line.opacity(0.24)) { _ in } }
+                stage.picture(
+                    CGRect(x: frame.minX, y: frame.minY, width: size.width * zoom, height: size.height * zoom),
+                    border: Ink.line.opacity(0.24 + 0.31 * isOn)
+                ) { picture in
+                    if isFront {
+                        SelfView.draw(picture.scaled(zoom), size: size, light: light * isOn)
+                    } else {
+                        Houseplant.draw(picture.scaled(zoom), size: size, center: size.width / 2, sway: sway, light: light * isOn)
+                    }
+                }
+                stage.label(isFront ? "Front" : "Back", at: CGPoint(x: frame.minX, y: y), Ink.line)
+                if leads {
+                    stage.faded(films).dot(CGPoint(x: frame.maxX - 2.5, y: y), radius: 2.5, Ink.camera)
+                } else {
+                    stage.faded(1 - hasSecond).label("Off", at: CGPoint(x: frame.maxX, y: y), anchor: .trailing)
+                }
+                if leads, let format = setup.format {
+                    // There once the picture has made room for it.
+                    let middle = frame.maxY - size.height * (1 - Load.smallPicture) / 2
+                    stage.faded(max(0, 2 * isSmall - 1)).label(format, at: CGPoint(x: frame.minX + 6, y: middle), Ink.line)
+                }
+            }
 
-        let phone = CGRect(x: 300, y: top, width: 36, height: 74)
-        let scale = stage.gaugeScale(phone)
-        let weight = scale.height * Load.each
-        let lower = CGRect(x: scale.minX, y: scale.maxY - weight, width: scale.width, height: weight - 1)
-        let limit = stage.snap(scale.maxY - scale.height * Load.limit, .hair)
-        stage.gauge(phone) { screen in
-            screen.solid(Load.block(lower), 0.34)
-            let upper = Load.block(lower.offsetBy(dx: 0, dy: -weight))
-            screen.stroke(upper, .hair, Ink.line.opacity(0.5))
-            screen.faded(isChosen).solid(upper, 0.34)
-            let over = screen.clipped(to: Path(CGRect(x: phone.minX, y: phone.minY, width: phone.width, height: limit - phone.minY)))
-            over.faded(isChosen).solid(upper, 0.86, edge: 0.96)
+            let phone = CGRect(x: hasTwoCameras ? 300 : 241, y: top, width: 36, height: 74)
+            let scale = stage.gaugeScale(phone)
+            let share = hasTwoCameras ? Load.shared : Load.alone
+            let leadWeight = scale.height * ExplainerEase.mix(share.chosen, share.small, isSmall)
+            let secondWeight = scale.height * Load.shared.chosen
+            let lead = CGRect(x: scale.minX, y: scale.maxY - leadWeight, width: scale.width, height: leadWeight - 1)
+            let second = Load.block(CGRect(x: scale.minX, y: lead.minY - secondWeight, width: scale.width, height: secondWeight - 1))
+            let limit = stage.snap(scale.maxY - scale.height * Load.limit, .hair)
+            stage.gauge(phone) { screen in
+                let over = screen.clipped(to: Path(CGRect(x: phone.minX, y: phone.minY, width: phone.width, height: limit - phone.minY)))
+                screen.solid(Load.block(lead), 0.34)
+                over.solid(Load.block(lead), 0.86, edge: 0.96)
+                if hasTwoCameras {
+                    screen.stroke(second, .hair, Ink.line.opacity(0.5))
+                    screen.faded(hasSecond).solid(second, 0.34)
+                    over.faded(hasSecond).solid(second, 0.86, edge: 0.96)
+                }
+            }
+            stage.line(CGPoint(x: phone.minX - 8, y: limit), CGPoint(x: phone.maxX + 8, y: limit), .hair, Ink.line)
+            stage.label("iPhone", at: CGPoint(x: phone.midX, y: y), anchor: .center)
         }
-        stage.line(CGPoint(x: phone.minX - 8, y: limit), CGPoint(x: phone.maxX + 8, y: limit), .hair, Ink.line)
-        stage.label("iPhone", at: CGPoint(x: phone.midX, y: y), anchor: .center)
     }
 }
 
 private enum Load {
-    static let each = 0.45, limit = 0.64
-    static let front = ExplainerTrack((0.1, 0), (0.17, 1), (0.45, 1), (0.51, 0))
+    /// The leading camera's share of the phone as chosen, and in the smaller format. Alone it has the phone to itself.
+    static let shared = (chosen: 0.45, small: 0.17), alone = (chosen: 0.88, small: 0.45)
+    static let limit = 0.64
+    static let smallPicture = 0.7
+    /// 1 while the phone tries what was chosen, 0 once it is lighter.
+    static let chosen = ExplainerTrack((0.1, 0), (0.17, 1), (0.45, 1), (0.51, 0))
     static let films = ExplainerTrack((0, 1), (0.19, 1), (0.25, 0), (0.53, 0), (0.59, 1), (1, 1))
 
     /// The picture holds while nothing runs.

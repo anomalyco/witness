@@ -56,7 +56,8 @@ extension CameraStateCard.Content {
                 text: "It comes back when that app lets\u{00A0}go.",
                 action: .retry,
                 isActionQuiet: true,
-                explainer: .cameraInUse
+                explainer: .cameraInUse,
+                explanation: "One app at a time gets the camera."
             )
         case .multipleApps:
             self.init(
@@ -70,7 +71,8 @@ extension CameraStateCard.Content {
                 symbol: "thermometer.high",
                 title: "iPhone needs to cool down",
                 text: "The camera comes back by itself.",
-                explainer: .heat
+                explainer: .heat,
+                explanation: "A hot iPhone turns things off to cool down."
             )
         case .pausedBySystem:
             self.init(
@@ -111,20 +113,21 @@ extension CameraStateCard.Content {
     }
 
     /// Opened by "Why?" on the lighter setup notice, so the drawing is there from the start.
-    init(_ setup: LighterSetup) {
+    init(_ setup: LighterSetup, hasTwoCameras: Bool = true, frontLeads: Bool = false) {
         self.init(
             name: "lighterSetup",
             title: setup.line,
             text: setup.reason,
             action: .done,
             explainer: setup.becauseOfHeat ? .heat : .lighterSetup,
+            lighterDrawing: .init(setup: setup, hasTwoCameras: hasTwoCameras || setup.secondCameraOff, frontLeads: frontLeads),
             isAlwaysExplained: true
         )
     }
 }
 
 extension LighterSetup {
-    /// "Filming with one camera", "Filming in 1080p 30", or both in one line.
+    /// "Filming with one camera", "Filming in HD 30", or both in one line.
     var line: String {
         switch (secondCameraOff, format) {
         case (true, let format?): "Filming with one camera in\u{00A0}\(format.replacing(" ", with: "\u{00A0}"))"
@@ -166,6 +169,15 @@ struct CameraStateCard: View {
         }
     }
 
+    /// What was turned down and on which camera, so the drawing shows this phone's case.
+    struct LighterDrawing: Equatable {
+        var setup: LighterSetup
+        var hasTwoCameras: Bool
+        var frontLeads: Bool
+
+        var scene: ExplainerScene { .lighterSetup(setup, hasTwoCameras: hasTwoCameras, frontLeads: frontLeads) }
+    }
+
     struct Content: Equatable {
         var name: String
         var symbol: String? = nil
@@ -177,6 +189,9 @@ struct CameraStateCard: View {
         /// For what ends by itself, where trying again is only an extra.
         var isActionQuiet = false
         var explainer: Explainer? = nil
+        /// What opening it adds to `text`, above the drawing.
+        var explanation: String? = nil
+        var lighterDrawing: LighterDrawing? = nil
         var isAlwaysExplained = false
     }
 
@@ -186,12 +201,16 @@ struct CameraStateCard: View {
     let onAction: () -> Void
 
     @State private var isExplained: Bool
+    /// The button was pressed, so a second tap while the card fades does nothing.
+    @State private var isActionTaken = false
+    @AccessibilityFocusState private var isToggleFocused: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private static let sideGap: CGFloat = 18
     private static let padding: CGFloat = 20
+    private static let explanationID = "explanation"
 
     init(content: Content, space: CGSize, isExplained: Bool = false, onAction: @escaping () -> Void) {
         self.content = content
@@ -204,23 +223,70 @@ struct CameraStateCard: View {
 
     private var openExplainer: Explainer? { isExplained ? content.explainer : nil }
 
-    /// The drawing beside the words, where there is no height to put it under them.
-    private var isSideBySide: Bool { isShort && space.width >= 540 && openExplainer != nil }
+    /// The drawing goes beside the words, where there is no height to put it under them.
+    private var hasSidePlace: Bool { isShort && space.width >= 540 && content.explainer != nil }
+    private var isSideBySide: Bool { hasSidePlace && openExplainer != nil }
 
     /// Lying down there is width to spare, and large text needs it to keep the button in view.
-    private var wordsWidth: CGFloat { typeSize > .xLarge && !isSideBySide ? 440 : 330 }
+    /// The same open and closed, so opening never rewraps the title.
+    private var wordsWidth: CGFloat { typeSize > .xLarge && !hasSidePlace ? 440 : 330 }
 
     private var maxWidth: CGFloat {
         guard isShort else { return 320 }
         return isSideBySide ? 650 : wordsWidth + Self.padding * 2
     }
 
-    /// An unfolded explainer's caption says the same and more, so it takes the line's place.
-    private var text: String? { hasToggle ? openExplainer?.caption ?? content.text : content.text }
+    /// Beside the drawing, larger text would wrap the title and push the button out of a very low space.
+    private var largestText: DynamicTypeSize {
+        guard isShort else { return .accessibility1 }
+        return hasSidePlace && space.height < 220 ? .xLarge : .xxxLarge
+    }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            layout
+        ScrollViewReader { reader in
+            cards
+                .onChange(of: isExplained) { _, isOpen in
+                    if isOpen { scrollToExplanation(reader) }
+                }
+        }
+        .dynamicTypeSize(...largestText)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("vf.camera_state")
+        .accessibilityValue(content.name)
+        .task(id: content) {
+            isActionTaken = false
+            AccessibilityNotification.Announcement([content.title, content.text].compactMap { $0 }.joined(separator: ". ")).post()
+        }
+        .task(id: isActionTaken) {
+            // A card that is still here by then needs its button again.
+            guard isActionTaken else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { isActionTaken = false }
+        }
+    }
+
+    /// Only moves when the open card is taller than its space.
+    private func scrollToExplanation(_ reader: ScrollViewProxy) {
+        Task {
+            // The explanation has to be in the card first.
+            try? await Task.sleep(for: .milliseconds(50))
+            withAnimation(reduceMotion ? nil : WT.unfold) { reader.scrollTo(Self.explanationID, anchor: .bottom) }
+        }
+    }
+
+    private var cards: some View {
+        ZStack {
+            card
+                // Without movement one card fades out and then the other in. Otherwise it is one card that grows.
+                .id(reduceMotion && isExplained)
+                .transition(.afterRoom(0.1))
+        }
+        // And both stay where they are, because what holds them keeps its size.
+        .frame(maxWidth: reduceMotion && hasToggle ? .infinity : nil, maxHeight: reduceMotion && hasToggle ? .infinity : nil)
+    }
+
+    private var card: some View {
+        HuggingHeight {
             ScrollView { layout }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollIndicatorsFlash(onAppear: true)
@@ -228,13 +294,6 @@ struct CameraStateCard: View {
         .frame(maxWidth: maxWidth)
         .clipShape(.rect(cornerRadius: 28))
         .glassEffect(WT.chromeGlass, in: .rect(cornerRadius: 28))
-        .dynamicTypeSize(...(isShort ? DynamicTypeSize.xxxLarge : .accessibility1))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("vf.camera_state")
-        .accessibilityValue(content.name)
-        .task(id: content) {
-            AccessibilityNotification.Announcement([content.title, text].compactMap { $0 }.joined(separator: ". ")).post()
-        }
     }
 
     private var layout: some View {
@@ -255,7 +314,7 @@ struct CameraStateCard: View {
                     .accessibilityHidden(true)
             }
             words(.center)
-            if let explainer = openExplainer {
+            if content.isAlwaysExplained, let explainer = openExplainer {
                 drawing(explainer)
                     .padding(.top, 14)
             }
@@ -265,6 +324,7 @@ struct CameraStateCard: View {
                     .padding(.bottom, hasToggle ? 2 : 0)
             }
             if hasToggle { toggle() }
+            if hasToggle, let explainer = openExplainer { explanation(explainer, .center) }
         }
         .frame(maxWidth: .infinity)
     }
@@ -285,7 +345,7 @@ struct CameraStateCard: View {
                         if content.action == nil, hasToggle { toggle(.leading) }
                     }
                 }
-                if let explainer = openExplainer, !isSideBySide {
+                if content.isAlwaysExplained, !isSideBySide, let explainer = openExplainer {
                     drawing(explainer)
                         .padding(.top, 12)
                 }
@@ -297,9 +357,9 @@ struct CameraStateCard: View {
                     .padding(.top, 14)
                     .padding(.bottom, hasToggle ? 14 : 0)
                 }
+                if hasToggle, !isSideBySide, let explainer = openExplainer { explanation(explainer, .leading) }
             }
-            // The same width with and without the drawing beside it, so opening it never rewraps the title.
-            .frame(minWidth: isSideBySide ? wordsWidth : nil, maxWidth: wordsWidth, alignment: .leading)
+            .frame(minWidth: hasSidePlace ? min(wordsWidth, space.width - Self.padding * 2) : nil, maxWidth: wordsWidth, alignment: .leading)
 
             if let explainer = openExplainer, isSideBySide { sideDrawing(explainer) }
         }
@@ -310,12 +370,10 @@ struct CameraStateCard: View {
             Text(content.title)
                 .font(.headline)
                 .foregroundStyle(.white)
-            if let text {
+            if let text = content.text {
                 Text(text)
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.8))
-                    .id(text)
-                    .transition(.opacity)
             }
             if let detail = content.detail, !detail.isEmpty {
                 Text(detail)
@@ -332,25 +390,58 @@ struct CameraStateCard: View {
         .accessibilityIdentifier("vf.camera_state.title")
     }
 
-    /// The caption is already on the card, in a color that reads over the picture.
+    /// What "Why?" unfolds. It comes last, so nothing above it has to move.
+    private func explanation(_ explainer: Explainer, _ alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 10) {
+            explanationText
+                .multilineTextAlignment(alignment == .center ? .center : .leading)
+            drawing(explainer)
+        }
+        .padding(.top, 2)
+        .padding(.bottom, Self.padding - 6)
+        .id(Self.explanationID)
+        .transition(.afterRoom(0.2))
+    }
+
+    @ViewBuilder
+    private var explanationText: some View {
+        if let explanation = content.explanation {
+            Text(explanation)
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.8))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The words are already on the card, in a color that reads over the picture.
     private func drawing(_ explainer: Explainer) -> some View {
-        ExplainerCard(explainer, showsCaption: false)
+        ExplainerCard(explainer, scene: explainer == .lighterSetup ? content.lighterDrawing?.scene : nil, showsCaption: false)
             .accessibilityHidden(true)
-            .transition(.opacity.animation(WT.reducedFade))
     }
 
     /// Labels in a drawing keep their size at any width, so below 264 pt the whole drawing scales instead.
     private func sideDrawing(_ explainer: Explainer) -> some View {
         let width = max(1, min(space.width, maxWidth) - Self.padding * 2 - Self.sideGap - wordsWidth)
         let drawn = max(width, 264)
-        return drawing(explainer)
-            .frame(width: drawn)
-            .scaleEffect(width / drawn, anchor: .topLeading)
-            .frame(width: width, height: width / 3, alignment: .topLeading)
+        return VStack(alignment: .leading, spacing: 8) {
+            drawing(explainer)
+                .frame(width: drawn, height: drawn / 3)
+                .scaleEffect(width / drawn, anchor: .topLeading)
+                .frame(width: width, height: width / 3, alignment: .topLeading)
+            explanationText
+        }
+        .frame(width: width, alignment: .leading)
+        .padding(.bottom, hasToggle ? Self.padding - 6 : 0)
+        .id(Self.explanationID)
+        .transition(.afterRoom(0.2))
     }
 
     private func button(_ action: Action) -> some View {
-        let button = Button(action: onAction) {
+        let button = Button {
+            guard !isActionTaken else { return }
+            isActionTaken = true
+            onAction()
+        } label: {
             Text(action.title)
                 .fontWeight(.semibold)
                 .lineLimit(1)
@@ -371,7 +462,18 @@ struct CameraStateCard: View {
 
     private func toggle(_ alignment: Alignment = .center) -> some View {
         Button {
-            withAnimation(WT.motion(WT.unfold, reduce: reduceMotion)) { isExplained.toggle() }
+            let wasFocused = isToggleFocused
+            // On closing, the card waits until the drawing has faded, so its edge never cuts through it.
+            let unfold = isExplained ? WT.unfold.delay(0.08) : WT.unfold
+            withAnimation(WT.motion(unfold, reduce: reduceMotion)) { isExplained.toggle() }
+            // With Reduce Motion this button is replaced. VoiceOver follows once the old one is gone, and only a change
+            // from false moves it.
+            guard reduceMotion, wasFocused else { return }
+            isToggleFocused = false
+            Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                isToggleFocused = true
+            }
         } label: {
             HStack(spacing: 5) {
                 Text("Why?")
@@ -388,6 +490,21 @@ struct CameraStateCard: View {
         .accessibilityLabel("Why this happens")
         .accessibilityValue(isExplained ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("vf.camera_state.learn")
+        .accessibilityFocused($isToggleFocused)
+    }
+}
+
+/// As tall as its scroll view's content while that fits, and then it scrolls. One view either way, so a card that
+/// grows keeps its parts and moves as a whole.
+private struct HuggingHeight: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let ideal = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: ideal.width, height: min(ideal.height, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -438,10 +555,19 @@ struct SoftReplace: Transition {
 }
 
 extension AnyTransition {
+    /// Fades in once there is room for it, and is gone before that room closes.
+    static func afterRoom(_ delay: Double) -> AnyTransition {
+        .asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.15).delay(delay)),
+            removal: .opacity.animation(.easeOut(duration: 0.1))
+        )
+    }
+
     static func softReplace(reduceMotion: Bool) -> AnyTransition {
         let soft = AnyTransition(SoftReplace(reduceMotion: reduceMotion))
         return .asymmetric(
-            insertion: soft.animation(WT.motion(WT.unfold, reduce: reduceMotion)),
+            // The second picture fades out first, as it can reach under the card.
+            insertion: soft.animation(WT.motion(WT.unfold, reduce: reduceMotion).delay(0.12)),
             removal: soft.animation(WT.motion(WT.quick, reduce: reduceMotion))
         )
     }
@@ -473,10 +599,14 @@ extension LighterSetup {
     static func sample(_ name: String) -> LighterSetup? {
         switch name.lowercased() {
         case "lighter-one-camera": LighterSetup(secondCameraOff: true)
-        case "lighter-format": LighterSetup(format: "1080p 30")
-        case "lighter-heat": LighterSetup(secondCameraOff: true, format: "1080p 30", becauseOfHeat: true)
+        case "lighter-format": LighterSetup(format: loweredFormat)
+        case "lighter-both": LighterSetup(secondCameraOff: true, format: loweredFormat)
+        case "lighter-heat": LighterSetup(secondCameraOff: true, format: loweredFormat, becauseOfHeat: true)
         default: nil
         }
     }
+
+    /// 1080p 30 in the words the engine uses.
+    private static let loweredFormat = "\(Setup.Camera.size(1920, 1080)) \(Setup.Camera.formatFPS(30))"
 }
 #endif

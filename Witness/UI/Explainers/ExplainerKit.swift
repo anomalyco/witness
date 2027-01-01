@@ -119,7 +119,7 @@ struct ExplainerStage {
     static let labelY: CGFloat = 103
 
     private(set) var context: GraphicsContext
-    private let scale: CGFloat
+    private var scale: CGFloat
     private let displayScale: CGFloat
 
     init(context: GraphicsContext, size: CGSize, displayScale: CGFloat) {
@@ -194,6 +194,14 @@ struct ExplainerStage {
     func moved(x: CGFloat = 0, y: CGFloat = 0) -> ExplainerStage {
         var copy = self
         copy.context.translateBy(x: x, y: y)
+        return copy
+    }
+
+    /// Everything smaller or larger but the strokes and the words.
+    func scaled(_ factor: CGFloat) -> ExplainerStage {
+        var copy = self
+        copy.context.scaleBy(x: factor, y: factor)
+        copy.scale *= factor
         return copy
     }
 

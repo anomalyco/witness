@@ -105,7 +105,7 @@ struct SessionProblem: Equatable, Sendable {
 struct LighterSetup: Equatable, Sendable {
     /// Both cameras were chosen and only one is running.
     var secondCameraOff = false
-    /// The picture format in use when it is lower than the chosen one, such as "1080p 30".
+    /// The picture format in use when it is lower than the chosen one, such as "HD 30".
     var format: String?
     /// The phone's heat or load is the reason, as far as the engine can tell.
     var becauseOfHeat = false

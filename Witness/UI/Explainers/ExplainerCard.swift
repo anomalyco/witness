@@ -7,6 +7,7 @@ struct ExplainerCard: View {
     }
 
     private let explainer: Explainer
+    private let customScene: ExplainerScene?
     private let showsCaption: Bool
     private var moment = Moment.live
 
@@ -18,8 +19,10 @@ struct ExplainerCard: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.explainerRearDepth) private var rearDepth
 
-    init(_ explainer: Explainer, showsCaption: Bool = true) {
+    /// `scene` replaces the explainer's own drawing where the card says something more exact.
+    init(_ explainer: Explainer, scene: ExplainerScene? = nil, showsCaption: Bool = true) {
         self.explainer = explainer
+        customScene = scene
         self.showsCaption = showsCaption
     }
 
@@ -44,7 +47,7 @@ struct ExplainerCard: View {
 
     private var drawing: some View {
         let shape = RoundedRectangle(cornerRadius: WT.radiusSM, style: .continuous)
-        let scene = explainer == .bothCameras && !rearDepth ? ExplainerScene.bothCamerasFrontDepth : explainer.scene
+        let scene = customScene ?? (explainer == .bothCameras && !rearDepth ? .bothCamerasFrontDepth : explainer.scene)
         // Read here, not in the closures below: SwiftUI only tracks state that `body` itself reads.
         let time = clock, displayScale = displayScale, isStill = reduceMotion
         return TimelineView(.animation(paused: !isRunning)) { timeline in
@@ -150,7 +153,7 @@ extension Explainer {
         // Camera states
         case .cameraInUse: .cameraInUse
         case .heat: .heat
-        case .lighterSetup: .lighterSetup
+        case .lighterSetup: .lighterSetup(LighterSetup(secondCameraOff: true))
         }
     }
 }

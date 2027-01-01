@@ -864,7 +864,7 @@ struct WitnessApp: App {
         }
     }
 
-    /// `-camerastate <name>`: a state of `CameraState`, `lighter-one-camera`, `lighter-format`, `lighter-heat`,
+    /// `-camerastate <name>`: a state of `CameraState`, `lighter-one-camera`, `lighter-format`, `lighter-both`, `lighter-heat`,
     /// `room-starting`, or `tracked-starting`, which waits for real: spinner, line, then the retry card.
     /// `lighter-back` runs lighter with the back camera only. `quick-switch` ends a problem with the picture live,
     /// then switches once for a moment. After the name, `+open` unfolds its explainer, `+take` adds the message
@@ -893,6 +893,8 @@ struct WitnessApp: App {
             store.isTrackedPreviewStarting = true
             try? await Task.sleep(for: .seconds(1))
             store.sessionProblem = SessionProblem(.cameraInUse)
+            // On a phone the session is not ready when a problem arrives, so the picture stays covered until the card.
+            try? await Task.sleep(for: .milliseconds(200))
             store.isTrackedPreviewStarting = false
             try? await Task.sleep(for: .seconds(2))
             store.sessionProblem = nil

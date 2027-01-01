@@ -119,9 +119,10 @@ struct PrevizToggle: View {
                     .frame(width: 36)
             }
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(isOn ? AnyShapeStyle(WT.base) : AnyShapeStyle(.primary))
+            // Not the primary style, which would skip the fade on glass.
+            .foregroundStyle(isOn ? WT.base : .white)
             // On the label, because a glass container draws its glass at full strength whatever the button's opacity.
-            .opacity(isAvailable ? 1 : 0.4)
+            .animation(.easeOut(duration: 0.15)) { $0.opacity(isAvailable ? 1 : 0.4) }
             .frame(minHeight: 36)
             .glassEffect(isOn ? .regular.tint(WT.ink).interactive() : WT.interactiveGlass, in: .capsule)
             .frame(minWidth: WT.hitMin, minHeight: WT.hitMin, alignment: .leading)
