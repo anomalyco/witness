@@ -330,9 +330,10 @@ struct FormatPill: View {
         let seconds = store.telemetry.remainingSeconds
         guard seconds.isFinite, seconds > 0, seconds < 36_000 else { return nil }
         if seconds < 60 { return ("Under 1m left", "less than a minute left") }
-        if seconds < 5_400 {
+        // Keep minutes below 2 hours so 90–119 minutes never truncates down to "1h left".
+        if seconds < 7_200 {
             let minutes = Int(seconds / 60)
-            return ("\(minutes)m left", "\(minutes) minutes left")
+            return ("\(minutes)m left", minutes == 1 ? "1 minute left" : "\(minutes) minutes left")
         }
         let hours = Int(seconds / 3_600)
         return ("\(hours)h left", "\(hours) hours left")
@@ -362,6 +363,7 @@ struct FormatPill: View {
                 if let remaining {
                     Text(remaining.short)
                         .font(.caption2.weight(.medium))
+                        .contentTransition(.identity)
                         .foregroundStyle(Color.white.opacity(0.8))
                         .appears(when: store.vfKnowsTimeLeft)
                 }
