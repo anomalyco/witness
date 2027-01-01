@@ -311,6 +311,7 @@ final class LiveTelemetry {
     var freeBytes: Int64 = 128_000_000_000
     var totalBytes: Int64 = 512_000_000_000
     var remainingSeconds: Double = 3600
+    var isRemainingTimeKnown = false
     var writeSpeedMBps: Double = 0
     var estimatedMBps: Double = 24
     var bufferPressure: Double = 0 // 0...1

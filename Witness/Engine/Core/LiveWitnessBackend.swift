@@ -742,6 +742,9 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             let eff = self.effectiveSetup()
             self.store.telemetry.estimatedMBps = gear.estimatedMBps(eff, front: self.effectiveIsFront(for: eff))
+            if let sample = self.cachedStorageCapacity?.sample, sample.total > 0 {
+                self.updateRemainingSeconds(from: sample)
+            }
             if self.store.mode == .scan && self.store.scanSubmode == .object && !self.isObjectCaptureActive {
                 self.store.objectCapture.stage = gear.supportsObjectCapture || self.store.isSimulated ? .ready : .unsupported
             }
@@ -960,6 +963,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 guard !self.isBackgrounded, !AppForegroundGate.isBackgrounded else { return }
                 if self.store.recordings.first?.id == first.id {
                     self.store.latestThumbnail = thumb
+                    self.store.didLoadLibrary = true
                     self.needsThumbnailRefresh = false
                 }
             }
@@ -7892,6 +7896,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 if !isBackgrounded, !AppForegroundGate.isBackgrounded {
                     if store.recordings.first?.id == first.id {
                         store.latestThumbnail = thumb
+                        store.didLoadLibrary = true
                         needsThumbnailRefresh = false
                     }
                 } else {
@@ -7900,6 +7905,7 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         } else {
             store.latestThumbnail = nil
+            store.didLoadLibrary = true
             needsThumbnailRefresh = false
         }
     }
@@ -8877,7 +8883,7 @@ final class LiveWitnessBackend: WitnessBackend {
         cachedStorageCapacity = (path, sample)
         store.telemetry.freeBytes = sample.free
         store.telemetry.totalBytes = sample.total
-        updateRemainingSeconds(freeBytes: sample.free)
+        updateRemainingSeconds(from: sample)
         evaluateThermalAndStorageAutoStop(thermal: ProcessInfo.processInfo.thermalState.rawValue, capacity: sample)
     }
 
@@ -8960,7 +8966,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.telemetry.writeSpeedMBps = 0
         }
 
-        updateRemainingSeconds(freeBytes: cap.free)
+        updateRemainingSeconds(from: cap)
         evaluateThermalAndStorageAutoStop(thermal: thermal, capacity: cap)
     }
 
@@ -9077,9 +9083,14 @@ final class LiveWitnessBackend: WitnessBackend {
         return .init(bytesPerSecond: rate, stopBytes: Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate)
     }
 
-    private func updateRemainingSeconds(freeBytes: Int64) {
-        let usableBytes = max(Int64(0), freeBytes - Self.storageFloorBytes)
+    private func updateRemainingSeconds(from sample: StorageManager.CapacitySample) {
+        let usableBytes = max(Int64(0), sample.free - Self.storageFloorBytes)
         store.telemetry.remainingSeconds = Double(usableBytes) / storageBytesPerSecond
+        // Before the first volume read, the timer's fallback can contain the store's defaults.
+        if case .fallback = sample.source { return }
+        if !store.telemetry.isRemainingTimeKnown, store.didDiscoverGear, sample.total > 0 {
+            store.telemetry.isRemainingTimeKnown = true
+        }
     }
 
     private func isCurrentlySeriousHeat(thermal: Int) -> Bool {

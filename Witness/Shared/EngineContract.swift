@@ -407,12 +407,15 @@ final class WitnessStore {
     var projectSummaries: [ProjectSummary] = []
     /// Nil means the next new recording starts a project.
     var activeProjectID: String?
+    var didRestoreProject = false
     var activeProject: ProjectSummary? {
         guard let activeProjectID else { return nil }
         return projectSummaries.first { $0.id == activeProjectID }
     }
     var isLoadingLibrary: Bool = false
     var latestThumbnail: UIImage?
+    /// The first library scan and any thumbnail lookup have finished, even if there was no picture.
+    var didLoadLibrary = false
     var autoSaveProgress: Double? // observable (fixes v1 Saver bug!)
     var exportProgress: ExportProgress?
     var storageTargets: [StorageTarget] = []

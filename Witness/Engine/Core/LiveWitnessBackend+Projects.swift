@@ -42,12 +42,15 @@ extension LiveWitnessBackend {
         guard !projectState.restored else { return }
         let last = projectState.defaults.string(forKey: Self.activeProjectDefaultsKey)
         setActiveProject(id: ProjectCatalog.activeProjectID(lastActiveID: last, summaries: store.projectSummaries))
+        // The lookup also finishes if a busy recording prevents activating a recovered project.
+        store.didRestoreProject = true
     }
 
     private func rememberProject(_ id: String?) {
         // A choice or a record press during launch takes precedence over the first library scan.
         projectState.restored = true
         store.activeProjectID = id
+        store.didRestoreProject = true
         projectState.defaults.set(id, forKey: Self.activeProjectDefaultsKey)
     }
 
