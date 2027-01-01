@@ -212,6 +212,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     // MARK: - Callbacks
 
     var onPreviewViewChanged: (@MainActor @Sendable (UIView?) -> Void)?
+    var onFirstScanFrame: (@Sendable () -> Void)?
     var onReading: (@Sendable (CameraReading) -> Void)?
     var onScanProgress: (@Sendable (ScanProgress) -> Void)?
     var onSurveySnapshot: (@Sendable (SurveySnapshot) -> Void)?
@@ -2815,6 +2816,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         guard let purpose = currentPurpose else { return }
         if !loggedFirstFrame, purpose != .film {
             loggedFirstFrame = true
+            if purpose == .scan { onFirstScanFrame?() }
             let pb = frame.capturedImage
             let ms = Int(((tCallback - openAskedHost) * 1000).rounded())
             AppLogger.info("arscan", "first \(purpose.rawValue) frame in \(ms) ms: \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb))")

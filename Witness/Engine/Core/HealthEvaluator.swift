@@ -708,6 +708,10 @@ final class CoachEngine: @unchecked Sendable {
     func update(signal raw: Signal?, at t: Double) -> CoachHint? {
         let incoming = raw.flatMap { isLearned($0) ? nil : $0 }
 
+        // These describe live camera state. Don't hold them on screen after it changes.
+        if let active, active != incoming, active == .thermalWarm || active == .lensSmudged {
+            reset()
+        }
         if let cur = active {
             if incoming == cur {
                 clearedAt = 0
@@ -748,7 +752,7 @@ final class CoachEngine: @unchecked Sendable {
     }
 
     func showWelcomeIfNeeded(at t: Double) -> CoachHint? {
-        guard !isLearned(.pressToFilm) else { return nil }
+        guard active == nil, candidate == nil, !isLearned(.pressToFilm) else { return nil }
         active = .pressToFilm
         shownAt = t
         clearedAt = 0

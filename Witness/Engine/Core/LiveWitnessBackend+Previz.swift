@@ -8,6 +8,7 @@ struct PrevizState {
     var saved: SurveySnapshot?
     var manualSave: (token: UInt64, survey: SurveySnapshot)?
     var spaceReset = false
+    var resetHadMarkers = false
     var useAVFallback = false
 
     /// An AV recovery request belongs only to the preview opened by this exit.
@@ -66,6 +67,7 @@ extension LiveWitnessBackend {
             return
         }
         previz = PrevizState(wasFront: store.isFront)
+        store.postTakeBanner = nil
         store.isFront = false
         store.mode = .take
         #if targetEnvironment(simulator)
@@ -85,13 +87,14 @@ extension LiveWitnessBackend {
                 ? await self.ensureSessionOwner(target, forceRestart: rebuild, keepARSpace: !rebuild) : .none
             // ARSession.run returns before the first frame, including on some configuration failures.
             let deadline = ContinuousClock.now + .seconds(3)
-            while settled == target, self.previz.isStarting, !self.arScan.isLive, .now < deadline {
+            while settled == target, self.previz.isStarting, .now < deadline,
+                  !self.arScan.isLive || !self.store.isSessionReady {
                 try? await Task.sleep(for: .milliseconds(40))
             }
             let latest = PrevizState.trackedSetup(self.store.setup, gear: self.store.gear)
             var filmReady: Bool {
                 self.previz.isStarting && settled == target && self.store.sessionOwner == target
-                    && self.arScan.purpose == .film && self.arScan.isLive && self.store.sessionError == nil
+                    && self.store.isSessionReady && self.arScan.purpose == .film && self.arScan.isLive && self.store.sessionError == nil
             }
             var survey: SurveySnapshot?
             if filmReady, !self.arScan.needsRebuild(for: latest) {
@@ -171,11 +174,15 @@ extension LiveWitnessBackend {
     }
 
     func showPrevizResetIfIdle() {
-        guard !previz.useAVFallback, !store.phase.isActivelyRecording, !store.phase.isWaiting else { return }
+        guard previz.resetHadMarkers, !previz.useAVFallback,
+              !store.phase.isActivelyRecording, !store.phase.isWaiting else { return }
+        previz.resetHadMarkers = false
         store.showToast("Tracking reset. Place markers again.")
     }
 
     private func clearPrevizSpace() {
+        // The writer can report the reset after a fresh (empty) survey has arrived.
+        if !store.survey.points.isEmpty { previz.resetHadMarkers = true }
         previz.spaceReset = true
         previz.saved = nil
         previz.manualSave = nil
@@ -195,7 +202,9 @@ extension LiveWitnessBackend {
             // The writer's snapshot is authoritative even if the reset callback hasn't arrived.
             if !previz.spaceReset { clearPrevizSpace() }
             previz.useAVFallback = true
-            store.showToast("Markers were not saved with this take: tracking was reset")
+            if previz.resetHadMarkers {
+                store.showToast("Markers were not saved with this take: tracking was reset")
+            }
             return false
         case .write:
             guard let survey else { return false }

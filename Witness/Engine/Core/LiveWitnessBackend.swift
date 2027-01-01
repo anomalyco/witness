@@ -272,6 +272,8 @@ final class LiveWitnessBackend: WitnessBackend {
     private var toolOrigin: ToolOrigin?
     /// A setup chosen before this iPhone's hardware was known.
     private var pendingSetupMode: AppSetupMode?
+    /// Keep only the latest tool request, including its destination when adding to a take.
+    private var pendingToolOpen: (@MainActor () -> Void)?
     /// Keep the app's lock observable even when the camera reports a different mode.
     private var isAWBLockOn: Bool {
         get { store.whiteBalanceLocked }
@@ -302,6 +304,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private var completedTakeCount: Int = UserDefaults.standard.integer(forKey: "witness.completedTakes.v2")
     private var lastThermalLevel: Int = 0
     private var lastCoachSignal: CoachEngine.Signal?
+    private var welcomePending = false
     private var activeAudioTargetBundleURL: URL? {
         didSet { if oldValue != nil && activeAudioTargetBundleURL == nil { updateStorageTelemetry(force: true) } }
     }
@@ -322,7 +325,11 @@ final class LiveWitnessBackend: WitnessBackend {
     }
     private var activeObjectBundleIsNew = false
     private var activeObjectStagingDir: URL?
-    private var isStartingObjectCapture = false
+    private var isStartingObjectCapture = false {
+        didSet {
+            if store.isObjectScanStarting != isStartingObjectCapture { store.isObjectScanStarting = isStartingObjectCapture }
+        }
+    }
     private var objectCaptureStartGeneration: UInt64 = 0
     private var activeRoomPlanBundleURL: URL? {
         didSet { if oldValue != nil && activeRoomPlanBundleURL == nil { updateStorageTelemetry(force: true) } }
@@ -438,8 +445,10 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("Stop audio capture before \(action)")
         } else if isFinalizingBundle || isFinishingDoItAll || stopTask != nil {
             store.showToast("Finishing save before \(action)")
-        } else {
+        } else if store.phase == .recording || store.phase == .scanning {
             store.showToast("Stop recording before \(action)")
+        } else {
+            store.showToast("The camera is still starting")
         }
     }
 
@@ -460,6 +469,21 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private func endCaptureToken() {
         activeCaptureToken.withLock { $0 = 0 }
+        resetCoaching()
+    }
+
+    private func resetCoaching() {
+        lastCoachSignal = nil
+        coach.reset()
+        store.coachHint = nil
+        store.telemetry.exposureShifted = false
+        store.telemetry.lensSmudged = false
+    }
+
+    private func clearCameraFeedback() {
+        resetCoaching()
+        store.lighterSetup = nil
+        store.isTrackedPreviewStarting = false
     }
 
     private func currentValidTrueHeadingDeg() -> Double? {
@@ -680,9 +704,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 return
             }
             #endif
-            if self.completedTakeCount == 0 {
-                self.store.coachHint = self.coach.showWelcomeIfNeeded(at: ClockSync.hostTimeNow())
-            }
+            self.welcomePending = self.completedTakeCount == 0
         }
     }
 
@@ -717,6 +739,10 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             if self.store.mode == .scan && self.store.scanSubmode == .room && !self.isRoomPlanActive {
                 self.store.roomPlan.stage = gear.supportsRoomPlan || self.store.isSimulated ? .idle : .unsupported
+            }
+            if let open = self.pendingToolOpen {
+                self.pendingToolOpen = nil
+                open()
             }
             #if !targetEnvironment(simulator)
             GearDiscovery.writeReportsAsync(documentsURL: self.storage.internalRoot, gear: gear)
@@ -936,7 +962,9 @@ final class LiveWitnessBackend: WitnessBackend {
     func enterBackground() {
         AppForegroundGate.setBackgrounded(true)
         isBackgrounded = true
+        pendingToolOpen = nil
         clearSessionTrouble()
+        clearCameraFeedback()
         store.isSessionReady = false
         if previz.opening != nil { previz.opening = .cancelled }
         cancelPendingModeReconcile()
@@ -1214,7 +1242,9 @@ final class LiveWitnessBackend: WitnessBackend {
         pendingModalPauseAllowPassive = nil
         modalPauseDepth += 1
         guard modalPauseDepth == 1 else { return }
+        pendingToolOpen = nil
         clearSessionTrouble()
+        clearCameraFeedback()
         store.isSessionReady = false
         leavePreviz()
         cancelPendingModeReconcile()
@@ -1485,7 +1515,10 @@ final class LiveWitnessBackend: WitnessBackend {
     private func scheduleModeReconcile(forceRestart: Bool) {
         let force = pendingModeForceRestart || forceRestart || sessionTrouble != nil
         clearSessionTrouble()
-        if force || desiredOwner() != store.sessionOwner { store.isSessionReady = false }
+        if force || desiredOwner() != store.sessionOwner {
+            resetCoaching()
+            store.isSessionReady = false
+        }
         modeReconcileTask?.cancel()
         modeReconcileTask = nil
         guard !isBackgrounded, !isModalPaused else {
@@ -1524,6 +1557,17 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    private func cancelStartingScan() {
+        if isStartingRoomPlan {
+            AppLogger.info("roomplan", "cancelled room scan startup to leave the tool")
+            roomPlanCancel()
+        }
+        if isStartingObjectCapture {
+            AppLogger.info("session", "cancelled object scan startup to leave the tool")
+            objectCaptureCancel()
+        }
+    }
+
     private func detachLeavingSpatialPreviews(fromMode: CaptureMode, fromScan: ScanSubmode) {
         #if !targetEnvironment(simulator)
         guard fromMode == .scan else { return }
@@ -1539,7 +1583,9 @@ final class LiveWitnessBackend: WitnessBackend {
 
     /// `.take` and `.dual` both mean Capture; `store.captureMode` decides how many cameras film.
     func selectMode(_ requested: CaptureMode) {
+        pendingToolOpen = nil
         let mode = requested == .take || requested == .dual ? store.captureMode : requested
+        if mode != store.mode { cancelStartingScan() }
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching modes")
             return
@@ -1579,6 +1625,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.survey.active = false
         }
         store.mode = mode
+        if store.toolCapture != nil { store.postTakeBanner = nil }
         detachLeavingSpatialPreviews(fromMode: prev, fromScan: store.scanSubmode)
         store.telemetry.activeFallbackNote = nil
         refreshScanStage()
@@ -1672,7 +1719,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func refreshScanStage() {
-        guard store.mode == .scan else { return }
+        guard store.mode == .scan, store.didDiscoverGear else { return }
         if store.scanSubmode == .object {
             store.objectCapture.stage = store.gear.supportsObjectCapture || store.isSimulated ? .ready : .unsupported
         }
@@ -1682,6 +1729,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func canOpenScan(_ sub: ScanSubmode) -> Bool {
+        guard store.didDiscoverGear else { return false }
         guard store.gear.supports(sub) else {
             store.showToast("\(ToolCapture.scan(sub).title) isn't available on this iPhone")
             return false
@@ -1690,11 +1738,13 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func selectScanSubmode(_ sub: ScanSubmode) {
+        pendingToolOpen = nil
+        if store.didDiscoverGear, !canOpenScan(sub) { return }
+        if sub != store.scanSubmode { cancelStartingScan() }
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "switching scan modes")
             return
         }
-        if store.didDiscoverGear, !canOpenScan(sub) { return }
         let prevSub = store.scanSubmode
         guard prevSub != sub else { return }
         let hadError = (store.sessionError != nil)
@@ -1753,6 +1803,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func selectViewfinderMode(_ mode: ViewfinderMode) {
         switch mode {
         case .capture:
+            pendingToolOpen = nil
             if store.toolCapture != nil { endToolCapture(); return }
             guard store.mode != .take, store.mode != .dual else { return }
             selectMode(store.captureMode)
@@ -1873,11 +1924,13 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("End Guided Set Capture first")
             return
         }
+        cancelStartingScan()
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "changing setup")
             return
         }
         let mode: AppSetupMode = mode == .scan ? .solo : mode
+        pendingToolOpen = nil
         leavePreviz()
         store.setupMode = mode
         guard store.didDiscoverGear else {
@@ -1923,10 +1976,19 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func beginToolCapture(_ tool: ToolCapture) {
+        guard store.didDiscoverGear else {
+            AppLogger.info("session", "waiting for camera discovery before opening the tool")
+            pendingToolOpen = { [weak self] in self?.beginToolCapture(tool) }
+            return
+        }
         if store.toolCapture == tool, tool != .guidedSet || store.doItAll.active { return }
         guard !store.doItAll.active else {
             store.showToast("End Guided Set Capture first")
             return
+        }
+        if isStartingRoomPlan || isStartingObjectCapture {
+            if let sub = ScanSubmode.allCases.first(where: { ToolCapture.scan($0) == tool }), !canOpenScan(sub) { return }
+            cancelStartingScan()
         }
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "opening \(tool.title)")
@@ -1950,12 +2012,15 @@ final class LiveWitnessBackend: WitnessBackend {
                 selectMode(.hdri)
             }
         }
-        if store.toolCapture == tool { toolOrigin = origin }
+        guard store.toolCapture == tool else { return }
+        toolOrigin = origin
+        store.postTakeBanner = nil
         // RoomPlan has no picture until it scans, so Room opens scanning.
-        if tool == .roomScan && store.toolCapture == .roomScan { roomPlanStart() }
+        if tool == .roomScan { roomPlanStart() }
     }
 
     func endToolCapture() {
+        pendingToolOpen = nil
         guard store.toolCapture != nil else {
             toolOrigin = nil
             return
@@ -1966,6 +2031,7 @@ final class LiveWitnessBackend: WitnessBackend {
             finishDoItAll()
             return
         }
+        cancelStartingScan()
         guard canTransitionSession(allowCancelCountdown: true) else {
             showBlockedTransitionToast(action: "closing this tool")
             return
@@ -2241,7 +2307,14 @@ final class LiveWitnessBackend: WitnessBackend {
 
     func selectWay(_ wayID: String) {
         guard canTransitionSession(allowCancelCountdown: true) else { return }
-        if store.ways.all.first(where: { $0.id == wayID })?.setup.what == .scan, !canOpenScan(.lidar) { return }
+        pendingToolOpen = nil
+        if store.ways.all.first(where: { $0.id == wayID })?.setup.what == .scan {
+            guard store.didDiscoverGear else {
+                pendingToolOpen = { [weak self] in self?.selectWay(wayID) }
+                return
+            }
+            guard canOpenScan(.lidar) else { return }
+        }
         leavePreviz()
         let old = store.setup
         store.ways.select(wayID)
@@ -2255,6 +2328,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.mode = store.captureMode
         }
         if store.setup.what == .scan && store.mode == .take {
+            store.postTakeBanner = nil
             store.mode = .scan
             store.scanSubmode = .lidar
         }
@@ -2304,24 +2378,28 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func tapToFocus(normalizedPoint: CGPoint, lock: Bool) {
+        guard store.isSessionReady, sessionIsForeground, !isSessionTransitioningOrQueued,
+              modeReconcileTask == nil, !store.isTrackedPreviewStarting, !previz.isStarting else { return }
+        switch store.sessionOwner {
+        case .avCapture:
+            guard avCapture.isRunning, !avCapture.isInterrupted else { return }
+            let leadFront = effectiveIsFront(for: effectiveSetup())
+            avCapture.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: leadFront), lock: lock)
+        case .arWorld(let purpose):
+            guard purpose != "hdri", arScan.isLive else { return }
+            arScan.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: false), lock: lock)
+        case .avPhoto:
+            guard hdriEngine.isOpen, !isHDRICaptureInFlight else { return }
+            let photoFront = store.frameHub.latestPrimary()?.isFront ?? false
+            hdriEngine.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: photoFront), lock: lock)
+        case .simulator:
+            guard store.mode == .take || store.mode == .dual || store.mode == .hdri else { return }
+        default: return
+        }
         store.focusPoint = normalizedPoint
         store.focusLocked = lock
         store.reading.aeLocked = lock
         store.reading.afLocked = lock
-        #if !targetEnvironment(simulator)
-        switch store.sessionOwner {
-        case .avCapture:
-            let leadFront = effectiveIsFront(for: effectiveSetup())
-            avCapture.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: leadFront), lock: lock)
-        case .arWorld:
-            arScan.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: false), lock: lock)
-        case .avPhoto:
-            let photoFront = store.frameHub.latestPrimary()?.isFront ?? false
-            hdriEngine.tapToFocus(point: uprightToRawSensorPoint(normalizedPoint, leadIsFront: photoFront), lock: lock)
-        default:
-            break
-        }
-        #endif
     }
 
     func setEVBias(_ ev: Double) {
@@ -2574,6 +2652,9 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private func enqueueSessionOp(_ op: QueuedSessionOp, preservingProblem: Bool = false) {
         clearSessionTrouble(preservingProblem: preservingProblem)
+        if op.forceRestart || op.target != inFlightSessionTarget || op.target == .none {
+            clearCameraFeedback()
+        }
         // A reused owner has no start callback. Otherwise leave the old engine's callbacks
         // stamped with the old sequence until teardown finishes and the new start begins.
         if !op.forceRestart, op.target == store.sessionOwner, store.isSessionReady {
@@ -2688,6 +2769,7 @@ final class LiveWitnessBackend: WitnessBackend {
         activeStartSeq.withLock { $0 = seq }
         guard isCurrentSessionRequest(seq), store.sessionProblem == nil else { return }
         store.isSessionReady = pictureIsAvailable(for: owner, seq: seq)
+        if store.isSessionReady && store.flicker.isAnalyzing && !flickerAnalyzer.isActive { setFlickerAnalysisActive(true) }
     }
 
     private func pictureIsAvailable(for owner: SessionOwner, seq: UInt64) -> Bool {
@@ -2946,6 +3028,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     await avCapture.close()
                     await MainActor.run { [weak self] in
                         guard let self else { return }
+                        self.clearCameraFeedback()
                         self.lastAppliedThermalShedLevel = 0
                         self.store.cameraControlFullscreen = false
                         self.clearAudioMeters()
@@ -2960,7 +3043,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     guard self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return false }
                     self.store.arPreviewView = nil
                     self.lastAppliedThermalShedLevel = 0
-                    self.applyAVCaptureOpenResult(res, openSeq: seq)
+                    self.applyAVCaptureOpenResult(res, openSeq: seq, requested: snap.eff)
                     let latestEff = self.effectiveSetup()
                     let latestFront = self.effectiveIsFront(for: latestEff)
                     if latestEff != snap.eff && !avCapture.needsRebuild(for: latestEff, front: latestFront) {
@@ -2994,6 +3077,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     await MainActor.run { [weak self] in
                         guard let self else { return }
                         self.store.arPreviewView = nil
+                        self.clearCameraFeedback()
                         self.lastARSessionActive = false
                         self.lastAppliedThermalShedLevel = 0
                     }
@@ -3630,6 +3714,12 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func startAppendCapture(into bundle: RecordingBundle, mode: CaptureMode, submode: String?) {
+        if !store.didDiscoverGear, mode == .scan || mode == .hdri {
+            pendingToolOpen = { [weak self] in self?.startAppendCapture(into: bundle, mode: mode, submode: submode) }
+            return
+        }
+        pendingToolOpen = nil
+        cancelStartingScan()
         guard canTransitionSession() else {
             showBlockedTransitionToast(action: "adding to a recording")
             return
@@ -5668,7 +5758,8 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 self.applyPendingModalPauseIfNeeded()
             }
-            guard !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil else { return }
+            guard self.objectCaptureStartGeneration == gen,
+                  !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil else { return }
             let settled = await self.ensureSessionOwner(.objectCapture, forceRestart: false)
             guard self.objectCaptureStartGeneration == gen,
                   !self.isBackgrounded, !self.isModalPaused, self.pendingModalPauseAllowPassive == nil,
@@ -5846,6 +5937,8 @@ final class LiveWitnessBackend: WitnessBackend {
             self.roomPlan.releaseCaptureView()
             do {
                 try await ARKitHandoffGate.waitIfNeeded()
+                // Give SwiftUI time to draw the starting state before the first RoomCaptureView blocks main.
+                try await Task.sleep(for: .milliseconds(50))
             } catch {
                 return
             }
@@ -6847,6 +6940,11 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func setPreviz(_ on: Bool) {
+        if !store.didDiscoverGear {
+            pendingToolOpen = nil
+            if on { pendingToolOpen = { [weak self] in self?.setPreviz(true) } }
+            return
+        }
         if !on, previz.opening != nil { previz.opening = .cancelled; return }
         guard store.previzActive != on, !isBackgrounded, !isModalPaused, backgroundStopTask == nil else { return }
         let busy = isSessionTransitioningOrQueued || modeReconcileTask != nil || store.isCalibrating
@@ -6877,6 +6975,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func updatePrevizCamera(resume: Bool = false, recoverPreview: Bool = false) {
         let eff = effectiveSetup()
         let front = effectiveIsFront(for: eff)
+        resetCoaching()
         store.focusPoint = nil
         resetLockUIState()
         clockSync.configureTimecode(source: eff.files.timecode, fps: eff[keyPath: eff.lead(front: front)].fps)
@@ -6903,16 +7002,22 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     func setSurveyActive(_ active: Bool) {
+        if active {
+            pendingToolOpen = nil
+            cancelStartingScan()
+        }
         if store.previzActive {
             guard active, canTransitionSession() else { return }
             leavePreviz()
         }
         #if targetEnvironment(simulator)
+        if active { store.postTakeBanner = nil }
         simulator.setSurveyActive(active)
         #else
         guard store.survey.active != active else { return }
         guard canTransitionSession() else { return }
         if active {
+            store.postTakeBanner = nil
             arScan.setSurveyUseImperial(store.survey.useImperial)
         }
         let hadError = (store.sessionError != nil)
@@ -7018,11 +7123,20 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private var isFlickerSupportedByCurrentOwner: Bool {
-        switch store.sessionOwner {
+        let owner: SessionOwner
+        if store.isSessionReady { owner = store.sessionOwner }
+        else if modeReconcileTask != nil { owner = desiredOwner() }
+        else { owner = inFlightSessionTarget }
+        switch owner {
         case .avCapture:
             return true
         case .arWorld(let purpose):
             return purpose == "film"
+        case .none:
+            // Discovery, a permission prompt or backgrounding can precede the next request.
+            let mode = activeLogicalMode().mode
+            return (mode == .take || mode == .dual) && store.setup.what != .scan
+                && (!store.survey.active || store.previzActive)
         case .simulator:
             return true
         default:
@@ -7042,9 +7156,14 @@ final class LiveWitnessBackend: WitnessBackend {
             flickerAnalyzer.setActive(false)
             return
         }
+        if active && !store.flicker.isAnalyzing {
+            store.flicker.note = FlickerReading().note
+            if !store.isSessionReady { AppLogger.info("session", "flicker check waiting for the camera") }
+        }
         store.flicker.isAnalyzing = active
-        avCapture.setFlickerActive(active)
-        arScan.setFlickerActive(active)
+        let run = active && store.isSessionReady
+        avCapture.setFlickerActive(run)
+        arScan.setFlickerActive(run)
         #endif
     }
 
@@ -8577,19 +8696,40 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         #endif
 
-        // Coach signal evaluation (persistent warnings never permanently silenced).
-        let sig: CoachEngine.Signal? = {
-            if store.telemetry.exposureShifted { return .exposureShifted }
-            if store.telemetry.lensSmudged { return .lensSmudged }
-            if store.telemetry.thermalLevel >= 2 { return .thermalWarm }
-            return lastCoachSignal
-        }()
-        if store.phase == .idle || store.phase.isActivelyRecording {
-            store.coachHint = coach.update(signal: sig, at: now)
-        }
+        updateCoach(at: now)
         if store.offload.isRunning {
             store.offload = offloadServer.status
         }
+    }
+
+    private func updateCoach(at now: Double) {
+        let canWelcome = store.isSessionReady && store.phase == .idle
+            && (store.mode == .take || store.mode == .dual) && store.setup.what == .take
+            && store.toolCapture == nil && !store.survey.active && !wantsPrevizFilm
+            && !isScanFirstFlow && store.appendTarget == nil
+        if !canWelcome, store.coachHint?.id == CoachEngine.Signal.pressToFilm.id {
+            coach.reset()
+            store.coachHint = nil
+        }
+        guard store.isSessionReady, store.phase == .idle || store.phase == .recording else { return }
+        // Both engines also signal heat for work other than pausing a second movie.
+        // Use the same cutoff as the AV writer, and only for a real two-camera take.
+        let signal: CoachEngine.Signal? = {
+            if store.phase == .recording, store.telemetry.exposureShifted { return .exposureShifted }
+            if store.telemetry.lensSmudged { return .lensSmudged }
+            if store.phase == .recording, activePartKind == "take_av", !wantsPrevizFilm,
+               lastAppliedThermalShedLevel >= 2, case .avCapture = store.sessionOwner,
+               store.hasSecondaryFeed, avCapture.isRecording, avCapture.hasSecondaryFeed { return .thermalWarm }
+            return lastCoachSignal
+        }()
+        if welcomePending, canWelcome, completedTakeCount == 0 {
+            welcomePending = false
+            if signal == nil, store.coachHint == nil, let welcome = coach.showWelcomeIfNeeded(at: now) {
+                store.coachHint = welcome
+                return
+            }
+        }
+        store.coachHint = coach.update(signal: signal, at: now)
     }
 
     @discardableResult
@@ -8785,9 +8925,25 @@ final class LiveWitnessBackend: WitnessBackend {
         return (storage.internalRoot, false, "iPhone", store.telemetry.freeBytes, store.telemetry.totalBytes)
     }
 
-    private func applyAVCaptureOpenResult(_ res: AVCaptureEngine.OpenResult, openSeq: UInt64?) {
+    private func applyAVCaptureOpenResult(_ res: AVCaptureEngine.OpenResult, openSeq: UInt64?, requested: Setup) {
+        if openSeq == nil { resetCoaching() }
         store.hasSecondaryFeed = res.hasSecondaryFeed
         if !res.hasSecondaryFeed { store.frameHub.clearSecondary() }
+        // Compare the lead with the gear-fitted request, including the two-camera limits.
+        let front = res.leadRole == "face"
+        let lead = requested.lead(front: front)
+        let chosen = requested[keyPath: lead]
+        let running = res.effectiveSetup[keyPath: lead]
+        let smaller = SafeNumber.multiply(running.width, running.height) < SafeNumber.multiply(chosen.width, chosen.height)
+        let lighter = LighterSetup(
+            secondCameraOff: requested[keyPath: requested.second(front: front)].on && !res.hasSecondaryFeed,
+            format: smaller || running.fps < chosen.fps ? running.picture : nil,
+            becauseOfHeat: res.steppedDownForPressure
+        )
+        store.lighterSetup = lighter.isEmpty ? nil : lighter
+        if !lighter.isEmpty {
+            AppLogger.info("capture", "lighter setup: second camera off=\(lighter.secondCameraOff), format=\(lighter.format ?? "unchanged"), heat=\(lighter.becauseOfHeat)")
+        }
         store.activePreviewAspect = res.previewAspect
         store.telemetry.hardwareCost = res.hardwareCost
         store.telemetry.systemPressureCost = res.systemPressureCost
@@ -8919,6 +9075,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     avCapture.applyThermalShed(level: targetShed)
                     arScan.applyThermalShed(level: targetShed)
                     #endif
+                    if targetShed < 2 { updateCoach(at: ClockSync.hostTimeNow()) }
                 }
             }
         } else if !isSeriousHeat && lastAppliedThermalShedLevel != 0 {
@@ -9007,6 +9164,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.sessionProblem = nil
                 }
                 if owner == .none || (current && problem != nil) {
+                    self.clearCameraFeedback()
                     self.store.hasSecondaryFeed = false
                     self.store.frameHub.clearSecondary()
                     self.clearAudioMeters()
@@ -9016,15 +9174,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.reconcileIfStranded()
                 }
                 #if !targetEnvironment(simulator)
-                if self.store.flicker.isAnalyzing && !self.isFlickerSupportedByCurrentOwner {
-                    if case .transitioning = owner {} else {
-                        self.store.flicker.isAnalyzing = false
-                        self.store.flicker.note = "Switch to Capture to check for flicker."
-                        self.avCapture.setFlickerActive(false)
-                        self.arScan.setFlickerActive(false)
-                        self.flickerAnalyzer.setActive(false)
-                    }
-                }
+                if self.store.flicker.isAnalyzing { self.setFlickerAnalysisActive(true) }
                 #endif
             }
         }
@@ -9095,6 +9245,20 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let captureTokenBox = self.activeCaptureToken
         let startSeqBox = self.activeStartSeq
+        let coachSignal: @Sendable (CaptureSource, CoachEngine.Signal?) -> Void = { [weak self] source, signal in
+            let seq = startSeqBox.withLock { $0 }
+            let token = captureTokenBox.withLock { $0 }
+            Task { @MainActor [weak self] in
+                guard let self, self.acceptsEngineEvent(from: source, seq: seq),
+                      self.activeCaptureToken.withLock({ $0 }) == token,
+                      token != 0 || (source == .avCapture && self.store.phase == .idle && self.store.isFront) else { return }
+                // Exposure, lens and heat have authoritative live state; never latch them here.
+                switch signal {
+                case .thermalWarm, .lensSmudged, .exposureShifted: self.lastCoachSignal = nil
+                default: self.lastCoachSignal = signal
+                }
+            }
+        }
         avCapture.onTrouble = { [weak self] trouble in
             let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
@@ -9116,9 +9280,14 @@ final class LiveWitnessBackend: WitnessBackend {
             Task { @MainActor [weak self] in self?.handleLiveDrop(ev, token: tok) }
         }
         avCapture.onExposureShift = { [weak self] ev in
+            let seq = startSeqBox.withLock { $0 }
+            let token = captureTokenBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.store.telemetry.exposureShifted = true
+                if token != 0, self.activeCaptureToken.withLock({ $0 }) == token,
+                   self.acceptsEngineEvent(from: .avCapture, seq: seq) {
+                    self.store.telemetry.exposureShifted = true
+                }
                 self.activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(ev.tHost), "exposure_shift", ev.detail, ev.field])
             }
         }
@@ -9128,9 +9297,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.flicker = f
             }
         }
-        avCapture.onCoachSignal = { [weak self] sig in
-            Task { @MainActor [weak self] in self?.lastCoachSignal = sig }
-        }
+        avCapture.onCoachSignal = { coachSignal(.avCapture, $0) }
         avCapture.onCameraControlFullscreen = { [weak self] fs in
             Task { @MainActor [weak self] in self?.store.cameraControlFullscreen = fs }
         }
@@ -9168,7 +9335,7 @@ final class LiveWitnessBackend: WitnessBackend {
             let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self, self.acceptsEngineEvent(from: .avCapture, seq: seq) else { return }
-                self.applyAVCaptureOpenResult(res, openSeq: nil)
+                self.applyAVCaptureOpenResult(res, openSeq: nil, requested: self.effectiveSetup())
             }
         }
         avCapture.onStillFace = { [weak self] reading in
@@ -9181,6 +9348,7 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         avCapture.onPressureChanged = { [weak self] p in
+            let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self, case .avCapture = self.store.sessionOwner else { return }
                 if p.level != self.store.telemetry.pressureLevel || p.factors != self.store.telemetry.pressureFactors {
@@ -9188,12 +9356,33 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 self.store.telemetry.pressureLevel = p.level
                 self.store.telemetry.pressureFactors = p.factors
-                self.store.telemetry.lensSmudged = p.lensSmudged
+                if self.acceptsEngineEvent(from: .avCapture, seq: seq) {
+                    self.store.telemetry.lensSmudged = p.lensSmudged
+                }
             }
         }
 
+        // A second request can reuse the same scan before its first frame. Track the view
+        // attachment across that handoff, and ignore a queued frame from a detached view.
+        let previewGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
         arScan.onPreviewViewChanged = { [weak self] v in
-            self?.store.arPreviewView = v
+            guard let self else { return }
+            // A kept scan republishes its existing view without another first frame.
+            if let v, v === self.store.arPreviewView { return }
+            previewGeneration.withLock { $0 &+= 1 }
+            self.store.arPreviewView = v
+            // Only a scan mounts a native AR view. Film, survey and headless probes don't.
+            self.store.isTrackedPreviewStarting = v != nil && self.sessionIsForeground
+                && self.inFlightSessionTarget == .arWorld(purpose: "scan")
+        }
+        arScan.onFirstScanFrame = { [weak self] in
+            let generation = previewGeneration.withLock { $0 }
+            Task { @MainActor [weak self] in
+                guard let self, previewGeneration.withLock({ $0 }) == generation,
+                      self.store.isTrackedPreviewStarting else { return }
+                self.store.isTrackedPreviewStarting = false
+                AppLogger.info("arscan", "tracked preview has its first picture")
+            }
         }
         arScan.onScanProgress = { [weak self] p in
             Task { @MainActor [weak self] in self?.store.scanProgress = p }
@@ -9206,9 +9395,10 @@ final class LiveWitnessBackend: WitnessBackend {
                 guard let self else { return }
                 var updated = s
                 if self.store.previzActive {
+                    guard self.sessionIsForeground else { return }
                     updated = self.arScan.latestSurvey
                     guard updated.active else { return }
-                    // An interruption also resets space, but never resumes an active film survey.
+                    // A resumed survey can have a new coordinate space.
                     if self.previz.spaceReset { self.showPrevizResetIfIdle() }
                     self.previz.spaceReset = false
                 }
@@ -9225,9 +9415,14 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         arScan.onExposureShift = { [weak self] ev in
+            let seq = startSeqBox.withLock { $0 }
+            let token = captureTokenBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.store.telemetry.exposureShifted = true
+                if token != 0, self.activeCaptureToken.withLock({ $0 }) == token,
+                   self.acceptsEngineEvent(from: .arWorld, seq: seq) {
+                    self.store.telemetry.exposureShifted = true
+                }
                 self.activeBundle?.eventsWriter?.appendRow([WitnessCSV.fmt(ev.tHost), "exposure_shift", ev.detail, ev.field])
             }
         }
@@ -9237,9 +9432,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.flicker = f
             }
         }
-        arScan.onCoachSignal = { [weak self] sig in
-            Task { @MainActor [weak self] in self?.lastCoachSignal = sig }
-        }
+        arScan.onCoachSignal = { coachSignal(.arWorld, $0) }
         arScan.onFallbackNote = { [weak self] note in
             Task { @MainActor [weak self] in self?.store.telemetry.activeFallbackNote = note }
         }
@@ -9255,9 +9448,10 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         arScan.onSpaceReset = { [weak self] in
+            let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.previzSpaceReset()
+                if self.acceptsEngineEvent(from: .arWorld, seq: seq) { self.previzSpaceReset() }
                 self.arSessionStartTrueHeadingDeg = self.currentValidTrueHeadingDeg()
                 if let b = self.activeBundle {
                     b.arSessionResetSinceScan = true
@@ -9271,22 +9465,22 @@ final class LiveWitnessBackend: WitnessBackend {
             let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.previz.opening != nil {
-                    if self.previz.opening == .starting { self.previz.opening = .failed }
-                    return
-                }
-                if self.store.previzActive {
-                    self.previz.useAVFallback = true
-                    if self.store.phase == .preparing { self.prepareCaptureTask?.cancel() }
-                    if self.store.phase.isActivelyRecording {
-                        await self.stopActiveCaptureAndFinalize(reason: msg, forceCloseBundle: true)
-                    } else if self.canTransitionSession(allowCancelCountdown: true) {
-                        self.leavePreviz(resumeCamera: true)
-                        self.store.showToast("Tracking stopped. Previz was turned off.")
+                let trouble = Self.captureTrouble(msg)
+                if self.previz.opening != nil || self.store.previzActive {
+                    guard self.wantsPrevizFilm, self.acceptsEngineEvent(from: .arWorld, seq: seq) else {
+                        self.logIgnoredTrouble()
+                        return
+                    }
+                    // A running writer still stops on interruption. Only the preview can wait.
+                    if case .interrupted = trouble, !self.store.phase.isActivelyRecording {
+                        self.handleEngineTrouble(trouble, from: .arWorld, seq: seq)
+                    } else {
+                        self.clearSessionTrouble()
+                        await self.handlePrevizFailure(msg)
                     }
                     return
                 }
-                self.handleEngineTrouble(Self.captureTrouble(msg), from: .arWorld, seq: seq)
+                self.handleEngineTrouble(trouble, from: .arWorld, seq: seq)
             }
         }
         arScan.onInterruptionEnded = { [weak self] in
@@ -9565,6 +9759,24 @@ final class LiveWitnessBackend: WitnessBackend {
             reconcileIfStranded()
         } else {
             store.isSessionReady = true
+            if store.flicker.isAnalyzing && !flickerAnalyzer.isActive { setFlickerAnalysisActive(true) }
+        }
+    }
+
+    private func handlePrevizFailure(_ message: String) async {
+        if previz.isStarting {
+            previz.opening = .failed
+            return
+        }
+        guard store.previzActive else { return }
+        AppLogger.info("previz", "tracking stopped, returning to the camera")
+        previz.useAVFallback = true
+        if store.phase == .preparing { prepareCaptureTask?.cancel() }
+        if store.phase.isActivelyRecording {
+            await stopActiveCaptureAndFinalize(reason: message, forceCloseBundle: true)
+        } else if canTransitionSession(allowCancelCountdown: true) {
+            leavePreviz(resumeCamera: true)
+            store.showToast("Tracking stopped. Previz was turned off.")
         }
     }
 
@@ -9612,6 +9824,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         clearSessionTrouble()
         sessionTrouble = trouble
+        resetCoaching()
         store.isSessionReady = false
         switch trouble {
         case .interrupted(.background):
@@ -9619,6 +9832,7 @@ final class LiveWitnessBackend: WitnessBackend {
         case .recovering, .recordingFailed:
             break
         case .stopped(let detail):
+            store.isTrackedPreviewStarting = false
             store.sessionProblem = SessionProblem(.stopped, detail: detail)
         case .interrupted:
             let target = inFlightSessionTarget
@@ -9638,6 +9852,11 @@ final class LiveWitnessBackend: WitnessBackend {
                     return
                 }
                 AppLogger.info("backend", "interruption grace expired")
+                if source == .arWorld && self.wantsPrevizFilm {
+                    await self.handlePrevizFailure("Interrupted")
+                    return
+                }
+                self.store.isTrackedPreviewStarting = false
                 self.store.sessionProblem = SessionProblem.interruption(kind)
             }
         }
