@@ -1425,6 +1425,7 @@ struct LaunchOptions: Equatable, Sendable {
     var scriptID: String? // -script <id>
     var prompterWord: Int? // -word <n>
     var cameraState: String? // -camerastate <state>, see WitnessApp.stageCameraState
+    var launchHold: Double? // -launchstate unknown|<seconds until everything is known>
 
     static func current(args: [String] = ProcessInfo.processInfo.arguments) -> LaunchOptions {
         var o = LaunchOptions()
@@ -1471,6 +1472,7 @@ struct LaunchOptions: Equatable, Sendable {
         o.scriptID = val("-script")
         o.prompterWord = val("-word").flatMap(Int.init).map { max(0, $0) }
         o.cameraState = val("-camerastate")?.lowercased()
+        o.launchHold = val("-launchstate").map { Double($0) ?? .infinity }
         #endif
         return o
     }

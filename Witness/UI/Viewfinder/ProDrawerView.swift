@@ -174,7 +174,7 @@ private struct ControlsPageView: View {
         var lines: [String] = []
         if store.captureCameras == .both, store.activeCamera.fps > store.vfLeadCamera.fps { lines.append("Uses 4K 30 with two cameras.") }
         if let note = store.telemetry.activeFallbackNote, !note.isEmpty { lines.append(note) }
-        if let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
+        if store.vfKnowsTimeLeft, let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
         return lines.joined(separator: "\n")
     }
 

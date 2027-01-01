@@ -238,6 +238,9 @@ struct WitnessApp: App {
         }
         #endif
         Self.configureInitialOnboarding(launch: initialStore.launch, router: initialRouter)
+        #if DEBUG || targetEnvironment(simulator)
+        initialStore.debugLaunchHold = initialStore.launch.launchHold
+        #endif
         _store = State(initialValue: initialStore)
         _router = State(initialValue: initialRouter)
     }
@@ -535,6 +538,12 @@ struct WitnessApp: App {
     #if DEBUG || targetEnvironment(simulator)
     @MainActor
     private func applyLaunchOptions(_ launch: LaunchOptions, backend: any WitnessBackend) async {
+        if let seconds = launch.launchHold, seconds.isFinite {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(seconds))
+                store.debugLaunchHold = nil
+            }
+        }
         // Orientation first so layout settles into the requested geometry.
         if let ori = launch.orientation?.lowercased() {
             switch ori {
@@ -898,7 +907,8 @@ struct WitnessApp: App {
         } else if name == "tracked-starting" {
             hold {
                 if !store.isTrackedPreviewStarting { store.isTrackedPreviewStarting = true }
-            }        } else if case .problem(let problem) = CameraState.sample(name) {
+            }
+        } else if case .problem(let problem) = CameraState.sample(name) {
             store.sessionProblem = problem
         } else if let wait = CameraState.sample(name) {
             router.debugCameraState = wait
@@ -916,6 +926,7 @@ struct WitnessApp: App {
             }
         }
     }
+
     /// The Library refreshes as it opens, so a staged state goes in after that.
     @MainActor
     private func stageProjects(_ words: String?) async {

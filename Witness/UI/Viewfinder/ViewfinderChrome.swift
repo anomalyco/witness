@@ -50,6 +50,41 @@ extension WitnessStore {
         let s = effectiveSetup()
         return s[keyPath: s.lead(front: effectiveIsFront(for: s))]
     }
+
+    /// The best guess at it before the lenses are known, so a hidden label already has its final width.
+    var vfExpectedCamera: Setup.Camera {
+        let s = effectiveSetup(), front = effectiveIsFront(for: s)
+        return gear.fittingTwoCameras(s, front: front)[keyPath: s.lead(front: front)]
+    }
+
+    // What the camera screen may show during a launch. Each turns true once, when the real value is in.
+    var vfKnowsLenses: Bool { didDiscoverGear && !vfIsLaunchStaged }
+    var vfKnowsTimeLeft: Bool { telemetry.isRemainingTimeKnown && !vfIsLaunchStaged }
+    var vfKnowsLibrary: Bool { didLoadLibrary && !vfIsLaunchStaged }
+    var vfKnowsProject: Bool { didRestoreProject && !vfIsLaunchStaged }
+
+    /// Only ever true while a launch is staged.
+    var vfIsLaunchStaged: Bool {
+        #if DEBUG || targetEnvironment(simulator)
+        debugLaunchHold != nil
+        #else
+        false
+        #endif
+    }
+}
+
+extension View {
+    /// Keeps the view's place but hides it until its value is known, then fades it in. Nothing else animates.
+    func appears(when isKnown: Bool) -> some View {
+        animation(.easeOut(duration: 0.15)) { $0.opacity(isKnown ? 1 : 0) }
+            .allowsHitTesting(isKnown)
+            .accessibilityHidden(!isKnown)
+    }
+
+    /// The same for glass, which ignores opacity inside a `GlassEffectContainer`.
+    func glass(_ glass: Glass, in shape: some Shape, when isKnown: Bool) -> some View {
+        animation(.easeOut(duration: 0.15)) { $0.glassEffect(isKnown ? glass : .identity, in: shape) }
+    }
 }
 
 extension ScanSubmode {
@@ -128,6 +163,8 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
     let label: (Item) -> String
     let idPrefix: String
     let accessibilityName: String
+    /// Hides the pill in place until its items are known, then fades it in.
+    var isKnown = true
     let onSelect: (Item) -> Void
 
     @Namespace private var selection
@@ -140,10 +177,12 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
             }
         }
         .fixedSize()
-        .glassEffect(WT.chromeGlass, in: .rect(cornerRadius: WT.hitMin / 2))
+        .appears(when: isKnown)
+        .glass(WT.chromeGlass, in: .rect(cornerRadius: WT.hitMin / 2), when: isKnown)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityName)
         .accessibilityIdentifier("\(idPrefix)_strip")
+        .accessibilityHidden(!isKnown)
     }
 
     private func segment(_ item: Item) -> some View {
@@ -179,6 +218,8 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
 // MARK: - Lens Zoom
 
 struct LensSwitcherPill: View {
+    /// False until the lenses were looked up. Until then the pill is invisible.
+    let isKnown: Bool
     let gear: Gear
     let activeLens: String
     let onSelect: (String) -> Void
@@ -189,6 +230,10 @@ struct LensSwitcherPill: View {
     }
 
     private var lenses: [Lens] {
+        // Never seen. Three lenses take the room most iPhones need, so the Previz pill beside it keeps its size.
+        guard isKnown else {
+            return [("ultra wide", "0.5×"), ("wide", "1×"), ("telephoto", "4×")].map { Lens(id: $0.0, title: $0.1) }
+        }
         let order = ["ultra wide", "wide", "telephoto"]
         return gear.names(front: false)
             .sorted { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
@@ -204,6 +249,7 @@ struct LensSwitcherPill: View {
                 label: \.title,
                 idPrefix: "vf.lens",
                 accessibilityName: "Zoom",
+                isKnown: isKnown,
                 onSelect: { onSelect($0.id) }
             )
             .monospacedDigit()
@@ -215,6 +261,8 @@ struct LensSwitcherPill: View {
 
 /// The project the next take goes into. Opens the Project sheet.
 struct ProjectPill: View {
+    /// False until this launch's project was looked up. Until then the pill only holds its place.
+    let isKnown: Bool
     /// nil until the first take starts one.
     let name: String?
     let action: () -> Void
@@ -236,13 +284,16 @@ struct ProjectPill: View {
             .padding(.trailing, 16)
             .frame(minHeight: WT.hitMin)
             .contentShape(Capsule())
+            .appears(when: isKnown)
         }
         .buttonStyle(.plain)
-        .glassEffect(WT.interactiveGlass, in: .capsule)
+        .glass(WT.interactiveGlass, in: .capsule, when: isKnown)
         .accessibilityLabel("Project")
         .accessibilityValue(name ?? "New Project")
         .accessibilityHint("Chooses where your next take goes")
         .accessibilityIdentifier("vf.project")
+        .allowsHitTesting(isKnown)
+        .accessibilityHidden(!isKnown)
     }
 }
 
@@ -270,7 +321,11 @@ struct FormatPill: View {
     let isOn: Bool
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var remaining: (short: String, spoken: String)? {
+        // Holds the line's place. It is hidden and never spoken.
+        guard store.vfKnowsTimeLeft else { return ("00m left", "") }
         let seconds = store.telemetry.remainingSeconds
         guard seconds.isFinite, seconds > 0, seconds < 36_000 else { return nil }
         if seconds < 60 { return ("Under 1m left", "less than a minute left") }
@@ -283,7 +338,8 @@ struct FormatPill: View {
     }
 
     var body: some View {
-        let camera = store.vfLeadCamera
+        let isFormatKnown = store.vfKnowsLenses
+        let camera = isFormatKnown ? store.vfLeadCamera : store.vfExpectedCamera
         let needsAttention = store.controlsNeedAttention
         Button {
             WT.hapticSelect()
@@ -298,11 +354,15 @@ struct FormatPill: View {
                     }
                     Text("\(camera.picture) · \(camera.colour.name)")
                         .font(.footnote.weight(.semibold))
+                        // The primary style on glass would skip the fade.
+                        .foregroundStyle(.white)
+                        .appears(when: isFormatKnown)
                 }
                 if let remaining {
                     Text(remaining.short)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(Color.white.opacity(0.8))
+                        .appears(when: store.vfKnowsTimeLeft)
                 }
             }
             .lineLimit(1)
@@ -322,8 +382,13 @@ struct FormatPill: View {
         }
         .buttonStyle(.plain)
         .glassEffect(WT.interactiveGlass, in: .capsule)
-        .accessibilityLabel("Video format \(camera.picture), \(camera.colour.name)")
-        .accessibilityValue([remaining?.spoken, needsAttention ? "Settings need attention" : nil].compactMap { $0 }.joined(separator: ", "))
+        // With hours of room the second line goes, and the first one settles in the middle.
+        .animation(reduceMotion ? nil : WT.quick, value: remaining == nil)
+        .accessibilityLabel(isFormatKnown ? "Video format \(camera.picture), \(camera.colour.name)" : "Video format")
+        .accessibilityValue(
+            [store.vfKnowsTimeLeft ? remaining?.spoken : nil, needsAttention ? "Settings need attention" : nil]
+                .compactMap { $0 }.joined(separator: ", ")
+        )
         .accessibilityHint(isOn ? "Hides the pro controls" : "Shows the pro controls")
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier("vf.status_pill")
@@ -1140,6 +1205,8 @@ struct RecordButton: View {
 // MARK: - Library Thumbnail
 
 struct LibraryThumbButton: View {
+    /// False until the recordings were read once. Until then the tile stays plain.
+    let isKnown: Bool
     let thumbnail: UIImage?
     let count: Int
     let autoSaveProgress: Double?
@@ -1153,15 +1220,18 @@ struct LibraryThumbButton: View {
         Button(action: action) {
             ZStack {
                 Color(white: 0.16)
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: "film.stack")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                Group {
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
                 }
+                .appears(when: isKnown)
                 if let autoSaveProgress {
                     Color.black.opacity(0.55)
                     Circle()
@@ -1189,11 +1259,13 @@ struct LibraryThumbButton: View {
         }
         .buttonStyle(WitnessPressStyle())
         .accessibilityLabel("Library")
-        .accessibilityValue(
-            (count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")")
-                + (isSharing ? ", sharing takes" : "")
-        )
+        .accessibilityValue([spokenCount, isSharing ? "sharing takes" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier("vf.library")
+    }
+
+    private var spokenCount: String? {
+        guard isKnown else { return nil }
+        return count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")"
     }
 }
 
@@ -1246,7 +1318,7 @@ struct ShutterDockView: View {
 
     private var isSessionPreparing: Bool {
         guard store.phase == .idle, !isShutterOff, !isAudioStep else { return false }
-        if store.isTrackedPreviewStarting || store.isObjectScanStarting { return true }
+        if store.isTrackedPreviewStarting || store.isObjectScanStarting || store.vfIsLaunchStaged { return true }
         return !store.isSessionReady && !store.isSimulated
     }
 
@@ -1384,7 +1456,12 @@ struct ShutterDockView: View {
         .task(id: isSessionPreparing) {
             showPreparingSpinner = false
             guard isSessionPreparing else { return }
-            try? await Task.sleep(for: .milliseconds(350))
+            #if DEBUG || targetEnvironment(simulator)
+            // A launch staged for good stays at its first moment.
+            if store.debugLaunchHold == .infinity { return }
+            #endif
+            // Longer than a normal launch or switch, which go straight from dim to ready.
+            try? await Task.sleep(for: .seconds(1.25))
             if !Task.isCancelled { showPreparingSpinner = true }
         }
     }
@@ -1423,6 +1500,7 @@ struct ShutterDockView: View {
                 lightCancelButton.disabled(store.phase != .idle)
             } else if !store.vfIsAudioCaptureActive {
                 LibraryThumbButton(
+                    isKnown: store.vfKnowsLibrary,
                     thumbnail: store.latestThumbnail,
                     count: store.recordings.count,
                     autoSaveProgress: store.autoSaveProgress,

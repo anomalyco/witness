@@ -425,6 +425,10 @@ final class WitnessStore {
 
     // Launch options
     var launch = LaunchOptions.current()
+    #if DEBUG || targetEnvironment(simulator)
+    /// Stages a launch where the camera screen knows nothing yet: for good when infinite, else for that many seconds.
+    var debugLaunchHold: Double?
+    #endif
 
     var setup: Setup {
         get { ways.setup }

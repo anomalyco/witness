@@ -113,7 +113,7 @@ struct MainViewfinderView: View {
     private var showsLensZoom: Bool {
         isIdleChrome && isCamera && !isPrevizOn
             && !store.setup.beside && !store.isFront
-            && store.gear.names(front: false).count > 1
+            && (!store.vfKnowsLenses || store.gear.names(front: false).count > 1)
     }
 
     private var showsBottomPills: Bool { showsPrevizToggle || showsLensZoom }
@@ -653,7 +653,7 @@ struct MainViewfinderView: View {
         if let job = store.toolCapture {
             if isIdleChrome { JobTitle(title: job.title) }
         } else if isIdleChrome, isCamera {
-            ProjectPill(name: store.activeProject?.project.name) { router.openSheet(.projects) }
+            ProjectPill(isKnown: store.vfKnowsProject, name: store.activeProject?.project.name) { router.openSheet(.projects) }
                 .glassEffectID("project", in: glass)
         }
     }
@@ -964,7 +964,7 @@ struct MainViewfinderView: View {
                 if isPrevizOn {
                     AddMarkerButton(store: store)
                 } else if showsLensZoom {
-                    LensSwitcherPill(gear: store.gear, activeLens: store.setup.back.lens) {
+                    LensSwitcherPill(isKnown: store.vfKnowsLenses, gear: store.gear, activeLens: store.setup.back.lens) {
                         store.backend?.selectBackLens($0)
                     }
                 }
@@ -1185,7 +1185,9 @@ struct MainViewfinderView: View {
                         fitted.width - pipInsets.leading - pipInsets.trailing >= pip.width &&
                         fitted.height - pipInsets.top - pipInsets.bottom >= pip.height
                     ) {
-                        pipOverlay(in: fitted.size, size: pip, insets: pipInsets)
+                        SecondPicture(isSimulated: store.isSimulated && !store.vfIsLaunchStaged) { onPicture in
+                            pipOverlay(in: fitted.size, size: pip, insets: pipInsets, onPicture: onPicture)
+                        }
                     }
                 }
 
@@ -1350,8 +1352,8 @@ struct MainViewfinderView: View {
         // A new start after a long wait keeps the spinner, but not the line or the card.
         if waiting != nil { waiting = .starting }
         let steps: [(pause: Double, next: CameraState)] = [
-            (0.35, .starting),
-            (2.15, .slow),
+            (1.25, .starting),
+            (1.25, .slow),
             // The session reports its own timeout first. This is for a stall it never notices.
             (SessionCoordinator.defaultWatchdogTimeoutSeconds + 5 - 2.5, .stalled),
         ]
@@ -1504,6 +1506,9 @@ struct MainViewfinderView: View {
     private var isPreviewTransitioning: Bool {
         // These previews are on screen, black, before their first frame.
         if store.isTrackedPreviewStarting || (store.isObjectScanStarting && !hasObjectPicture) { return true }
+        #if DEBUG || targetEnvironment(simulator)
+        if let seconds = store.debugLaunchHold, seconds.isFinite { return true }
+        #endif
         guard !store.isSimulated, !isAudioStage, !isUsingNativeARHost else { return false }
         if !store.isSessionReady { return true }
         return expectsMetalLiveFrame && !hasPrimaryLiveFrame
@@ -1581,7 +1586,12 @@ struct MainViewfinderView: View {
 
     // MARK: - Second Camera
 
-    private func pipOverlay(in bounds: CGSize, size pip: CGSize, insets: EdgeInsets) -> some View {
+    private func pipOverlay(
+        in bounds: CGSize,
+        size pip: CGSize,
+        insets: EdgeInsets,
+        onPicture: @escaping (Bool) -> Void
+    ) -> some View {
         let left = insets.leading + pip.width / 2
         let right = max(left, bounds.width - insets.trailing - pip.width / 2)
         let top = insets.top + pip.height / 2
@@ -1621,7 +1631,7 @@ struct MainViewfinderView: View {
             isSwapped == store.isFront
         }
 
-        return MetalViewfinderView(frameHub: store.frameHub, config: config)
+        return MetalViewfinderView(frameHub: store.frameHub, config: config, onLiveFramePresenceChange: onPicture)
             .allowsHitTesting(false)
             .frame(width: pip.width, height: pip.height)
             .clipShape(shape)
@@ -1702,5 +1712,20 @@ struct MainViewfinderView: View {
         case "mic_modes": store.backend?.showSystemMicModePicker()
         default: router.openControls()
         }
+    }
+}
+
+/// The second camera's box, invisible until its first frame so it never shows black. Goes with the box,
+/// so the next one waits for its own frame.
+private struct SecondPicture<Content: View>: View {
+    /// The simulator draws its picture without any frames.
+    let isSimulated: Bool
+    @ViewBuilder let content: (_ onPicture: @escaping (Bool) -> Void) -> Content
+
+    @State private var hasPicture = false
+
+    var body: some View {
+        content { hasPicture = $0 }
+            .appears(when: isSimulated || hasPicture)
     }
 }
