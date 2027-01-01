@@ -93,6 +93,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var isInterrupted: Bool = false
         var aeafLocked: Bool = false
         var awbLocked: Bool = false
+        /// The chosen setup was passed over because the phone is too hot or overloaded.
+        var steppedDownForPressure: Bool = false
     }
 
     struct TakeResult: @unchecked Sendable {
