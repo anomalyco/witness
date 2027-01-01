@@ -488,6 +488,9 @@ struct MessagePill: View {
             }
 
             Text(message.text)
+                .monospacedDigit()
+                // A new count replaces the old one at once, never two over each other.
+                .contentTransition(.identity)
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)

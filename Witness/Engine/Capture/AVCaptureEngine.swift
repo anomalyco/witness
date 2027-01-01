@@ -822,7 +822,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     }
     var activePreviewAspect: CGFloat {
         stateLock.withLockUnchecked { s in
-            let primaryRole = Self.primaryPreviewRole(lead: s.lead, setup: s.setup, eyes: s.eyes)
+            let primaryRole = Self.primaryPreviewRole(
+                lead: s.lead,
+                setup: s.setup,
+                eyes: s.eyes,
+                sheddingSecondary: s.activeTake != nil && s.thermalShedLevel >= 2
+            )
             guard let eye = s.eyes[primaryRole] else { return 16.0 / 9.0 }
             let w = CGFloat(max(1, eye.want.width))
             let h = CGFloat(max(1, eye.want.height))
@@ -1233,19 +1238,25 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     /// The lead video stream is NEVER shed.
     func applyThermalShed(level: Int) {
         let clamped = min(3, max(0, level))
-        let (changed, take) = stateLock.withLockUnchecked { s -> (Bool, ActiveTake?) in
+        let (changed, take, shouldClearSecondary) = stateLock.withLockUnchecked { s -> (Bool, ActiveTake?, Bool) in
+            let wasShedding = s.activeTake != nil && s.thermalShedLevel >= 2
             let didChange = s.thermalShedLevel != clamped
             s.thermalShedLevel = clamped
-            return (didChange, s.activeTake)
+            let nowShedding = s.activeTake != nil && clamped >= 2
+            let clearSec = !wasShedding && nowShedding && s.lead == .room && s.setup.screen.me && s.eyes[.face] != nil
+            return (didChange, s.activeTake, clearSec)
         }
         guard changed else { return }
+        if shouldClearSecondary {
+            // In beside+screen.me, secondary previously held the live lead (.room) frame.
+            frameHub.clearSecondary()
+        }
         AppLogger.info("capture", "thermal shed level -> \(clamped)")
         if clamped >= 2 {
             take?.journal?.record(.checkpoint, tHost: ClockSync.hostTimeNow(), fields: [
                 "reason": "thermal_shed",
                 "level": clamped,
             ])
-            onCoachSignal?(.thermalWarm)
         }
     }
 
@@ -5798,7 +5809,14 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             "rotation_from": rotationSource,
         ])
 
-        stateLock.withLockUnchecked { $0.activeTake = take }
+        let shouldClearSecondary = stateLock.withLockUnchecked { s -> Bool in
+            s.activeTake = take
+            return s.thermalShedLevel >= 2 && s.lead == .room && s.setup.screen.me && s.eyes[.face] != nil
+        }
+        if shouldClearSecondary {
+            // In beside+screen.me, secondary previously held the live lead (.room) frame.
+            frameHub.clearSecondary()
+        }
 
         if beside, snap.setup.sound.beep {
             let vol = Float(min(1, max(0, snap.setup.sound.volume)))
@@ -5844,7 +5862,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             lastStereo: AVAudioSession.StereoOrientation?
         ) in
             let found = s.eyes.values.first { $0.out === output }
-            let primary = Self.primaryPreviewRole(lead: s.lead, setup: s.setup, eyes: s.eyes)
+            let primary = Self.primaryPreviewRole(
+                lead: s.lead,
+                setup: s.setup,
+                eyes: s.eyes,
+                sheddingSecondary: s.activeTake != nil && s.thermalShedLevel >= 2
+            )
             let faceAge = tCallbackHost - s.latestFaceDepthHost
             let freshFace = (s.latestFaceDepthHost > 0 && faceAge >= -0.05 && faceAge <= Self.maxLiveDepthAgeSeconds)
                 ? s.latestFaceDepth
@@ -5924,7 +5947,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     depth: matchingDepth,
                     confidence: nil
                 )
-            } else if snap.hasMultiple, snap.shedLevel < 3 {
+            } else if snap.hasMultiple, snap.shedLevel < 3, !(snap.take != nil && snap.shedLevel >= 2),
+                      stateLock.withLockUnchecked({ !($0.activeTake != nil && $0.thermalShedLevel >= 2) }) {
                 frameHub.pushSecondary(
                     pb,
                     color: colorDesc,
@@ -6133,8 +6157,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     let sig: CoachEngine.Signal?
                     if didShiftThisFrame, snap.setup.light.warnOnShift {
                         sig = .exposureShifted
-                    } else if snap.shedLevel >= 2 {
-                        sig = .thermalWarm
                     } else if snap.lensSmudged {
                         sig = .lensSmudged
                     } else {
@@ -6947,7 +6969,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private func makeOpenResult(session s: AVCaptureSession, effectiveSetup: Setup) -> OpenResult {
         let snap = stateLock.withLockUnchecked { $0 }
-        let primaryRole = Self.primaryPreviewRole(lead: snap.lead, setup: snap.setup, eyes: snap.eyes)
+        let primaryRole = Self.primaryPreviewRole(
+            lead: snap.lead,
+            setup: snap.setup,
+            eyes: snap.eyes,
+            sheddingSecondary: snap.activeTake != nil && snap.thermalShedLevel >= 2
+        )
         let primaryEye = snap.eyes[primaryRole] ?? snap.eyes[snap.lead]
         let aspect: CGFloat = primaryEye.map { CGFloat(max(1, $0.want.width)) / CGFloat(max(1, $0.want.height)) } ?? (16.0 / 9.0)
         let activeColor = snap.eyes[snap.lead]?.colorHint ?? .rec709
@@ -6997,8 +7024,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     // MARK: - Static Helpers
 
-    private static func primaryPreviewRole(lead: Role, setup: Setup, eyes: [Role: Eye]) -> Role {
-        if lead == .room, setup.screen.me, eyes[.face] != nil {
+    private static func primaryPreviewRole(
+        lead: Role,
+        setup: Setup,
+        eyes: [Role: Eye],
+        sheddingSecondary: Bool = false
+    ) -> Role {
+        if !sheddingSecondary, lead == .room, setup.screen.me, eyes[.face] != nil {
             return .face
         }
         return lead

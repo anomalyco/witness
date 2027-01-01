@@ -29,6 +29,8 @@ struct MainViewfinderView: View {
     @State private var isCardOnScreen = false
     /// Still true while a message fades away.
     @State private var isMessageOnScreen = false
+    /// Height of the message slot with a message in it, kept while that message fades away.
+    @State private var messageHeight: CGFloat = 0
     @State private var pipCorner: PiPCorner = .topTrailing
     @GestureState private var pipDragOffset: CGSize = .zero
     @State private var isPhonePiPSwapped: Bool = false
@@ -167,6 +169,8 @@ struct MainViewfinderView: View {
         if store.isRideActive { return true }
         if let sheet = router.activeSheet, sheet.pausesCamera { return true }
         if router.activeCover != nil { return true }
+        // The next sheet or cover is on its way, and the camera stays stopped for it.
+        if router.pendingSheet?.pausesCamera == true || router.pendingCover != nil { return true }
         return router.showOnboarding
     }
 
@@ -195,7 +199,7 @@ struct MainViewfinderView: View {
     }
 
     private var isPhonePiPFeedSwapped: Bool {
-        isPhonePiPSwapped && showPiP && !store.setup.beside
+        isPhonePiPSwapped && showPiP && !store.setup.beside && !store.telemetry.isSecondCameraShed
     }
 
     private func effectiveAspect(isLandscape: Bool) -> CGFloat {
@@ -313,12 +317,14 @@ struct MainViewfinderView: View {
             .onChange(of: store.isFront) { _, _ in
                 isPhonePiPSwapped = false
             }
+            .onChange(of: store.telemetry.isSecondCameraShed) { _, isShed in
+                if isShed { isPhonePiPSwapped = false }
+            }
             .animation(WT.motion(WT.medium, reduce: reduceMotion), value: router.isControlsOpen)
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: store.mode)
             .animation(WT.motion(WT.spring, reduce: reduceMotion), value: isCapturing)
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: showsProStrip)
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isPrevizOn)
-            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: message)
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.postTakeBanner)
         }
         .task(id: autoShot) { await shootWhenAligned(autoShot) }
@@ -530,6 +536,7 @@ struct MainViewfinderView: View {
                         // An empty message slot already leaves 8 pt under the top bar.
                         prompter(isLandscape: false, isLandscapeLeft: false)
                             .padding(.top, isMessageSlotEmpty ? 0 : 8)
+                            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isMessageSlotEmpty)
                             .layoutPriority(1)
                     }
                     if isAudioStage {
@@ -590,6 +597,7 @@ struct MainViewfinderView: View {
                 if docksPrompter {
                     landscapePrompterRow(lensOnRight: shutterOnLeft)
                         .padding(.top, isMessageSlotEmpty ? 0 : 6)
+                        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isMessageSlotEmpty)
                 } else {
                     if isAudioStage {
                         audioStage
@@ -816,11 +824,26 @@ struct MainViewfinderView: View {
         if telemetry.thermalLevel >= 3, problem?.kind != .tooHot {
             return ViewfinderMessage(id: "hot", text: "iPhone is too hot. Recording may stop.", tone: .warning)
         }
-        if store.phase == .recording, telemetry.liveMainDrops > 0 {
-            let count = telemetry.liveMainDrops
+        let drops = store.phase == .recording ? telemetry.liveDropsTotal : 0
+        let shed = telemetry.isSecondCameraShed
+        if shed, drops > 0 {
+            return ViewfinderMessage(
+                id: "drops_shed",
+                text: "iPhone is warm. Second camera video isn’t recording · \(drops) dropped",
+                tone: .warning
+            )
+        }
+        if shed {
+            return ViewfinderMessage(
+                id: "warm_shed",
+                text: "iPhone is warm. Second camera video isn’t recording.",
+                tone: .warning
+            )
+        }
+        if drops > 0 {
             return ViewfinderMessage(
                 id: "drops",
-                text: count == 1 ? "1 frame was dropped" : "\(count) frames were dropped",
+                text: drops == 1 ? "1 frame was dropped" : "\(drops) frames were dropped",
                 tone: .warning
             )
         }
@@ -834,9 +857,10 @@ struct MainViewfinderView: View {
         message == nil && !(isIdleChrome && (store.mode == .doItAll || store.appendTarget != nil))
     }
 
-    @ViewBuilder
     private var messageSlot: some View {
-        VStack(spacing: 8) {
+        let message = message
+        let hasMessage = message != nil
+        return VStack(spacing: 8) {
             if store.mode == .doItAll, isIdleChrome {
                 GuidedStepsView(
                     state: store.doItAll,
@@ -852,6 +876,7 @@ struct MainViewfinderView: View {
                         store.statusToast = nil
                     }
                 }
+                .transition(.opacity)
             } else if let target = store.appendTarget, isIdleChrome {
                 AppendTargetChip(title: target.displayTitle(for: store.setupMode)) {
                     store.appendTarget = nil
@@ -859,6 +884,17 @@ struct MainViewfinderView: View {
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .onGeometryChange(for: CGFloat.self) { hasMessage ? $0.size.height : 0 } action: { height in
+            guard height > 0, abs(height - messageHeight) > 0.5 else { return }
+            messageHeight = height
+        }
+        // Only coming and going fades. A count that ticks up in the same message just changes.
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: hasMessage)
+    }
+
+    /// Room the second picture leaves under the top bar for a message, however many lines it takes.
+    private var messageRoom: CGFloat {
+        message != nil || isMessageOnScreen ? max(WT.hitMin, messageHeight) + 8 : 0
     }
 
     // MARK: - Bottom Stack
@@ -1070,6 +1106,7 @@ struct MainViewfinderView: View {
             attachTarget: store.appendTarget
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: message != nil)
     }
 
     // MARK: - Light: Automatic Shots
@@ -1230,8 +1267,10 @@ struct MainViewfinderView: View {
                     let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
                     // The transient post-take toast isn't included in bottomStackHeight.
                     let toastHeight: CGFloat = showsPrompter && isIdleChrome && store.postTakeBanner != nil ? 100 : 0
+                    let room = messageRoom
+                    let isShed = store.telemetry.isSecondCameraShed
                     let pipInsets = EdgeInsets(
-                        top: insets.top + (message == nil && !isMessageOnScreen ? 0 : WT.hitMin + 8) + script.top,
+                        top: insets.top + room + script.top,
                         leading: insets.leading + script.leading,
                         bottom: insets.bottom + toastHeight,
                         trailing: insets.trailing + script.trailing
@@ -1242,9 +1281,13 @@ struct MainViewfinderView: View {
                     ) {
                         SecondPicture(
                             isSimulated: store.isSimulated && !store.vfIsLaunchStaged,
-                            isCovered: isCardOpen || isCardOnScreen || state == .slow
+                            isCovered: isCardOpen || isCardOnScreen || state == .slow,
+                            isShed: isShed
                         ) { onPicture in
-                            pipOverlay(in: fitted.size, size: pip, insets: pipInsets, onPicture: onPicture)
+                            pipOverlay(
+                                in: fitted.size, size: pip, insets: pipInsets, messageRoom: room, isShed: isShed,
+                                onPicture: onPicture
+                            )
                         }
                         .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.15))))
                     }
@@ -1413,7 +1456,8 @@ struct MainViewfinderView: View {
     private func watchTransition() async {
         guard isPictureExpected else {
             // A spinner on screen stays until the card takes its place, and comes back when the card goes.
-            waiting = store.sessionProblem != nil && waiting != nil ? .starting : nil
+            let keepsWaiting = store.sessionProblem != nil && waiting != nil && !isCameraAway && scenePhase == .active
+            waiting = keepsWaiting ? .starting : nil
             return
         }
         // A new start after a long wait keeps the spinner, but not the line or the card.
@@ -1460,7 +1504,10 @@ struct MainViewfinderView: View {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
         }
-        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { isMessageOnScreen = isShown }
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
+            isMessageOnScreen = isShown
+            if !isShown { messageHeight = 0 }
+        }
     }
 
     // MARK: - Lighter Setup
@@ -1623,7 +1670,7 @@ struct MainViewfinderView: View {
 
     /// What the picture area says in place of a live picture. nil while the picture is fine, or only blurred.
     private var cameraState: CameraState? {
-        guard !isLentOut else { return nil }
+        guard !isCameraAway, scenePhase == .active else { return nil }
         if let problem { return .problem(problem) }
         #if DEBUG || targetEnvironment(simulator)
         if let staged = router.debugCameraState { return staged }
@@ -1683,6 +1730,8 @@ struct MainViewfinderView: View {
         in bounds: CGSize,
         size pip: CGSize,
         insets: EdgeInsets,
+        messageRoom: CGFloat,
+        isShed: Bool,
         onPicture: @escaping (Bool) -> Void
     ) -> some View {
         let left = insets.leading + pip.width / 2
@@ -1705,8 +1754,10 @@ struct MainViewfinderView: View {
             isPaused: isDrawingPaused
         )
         config.isPiP = true
-        // It fades out with its last frame in it, not black.
+        // It fades out with its last frame in it, not black. In beside mode with the front camera
+        // on the main screen, shedding moves the back camera out of this slot, so drop its held frame.
         config.holdLastFrame = !store.isSimulated && !isDrawingPaused
+            && !(isShed && store.setup.beside && store.setup.screen.me)
         if isSwapped {
             config.falseColor = false
             config.zebras = false
@@ -1721,14 +1772,35 @@ struct MainViewfinderView: View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
         let showsFront: Bool = if store.setup.beside {
-            !store.setup.screen.me
+            isShed || !store.setup.screen.me
         } else {
             isSwapped == store.isFront
         }
+        let name = showsFront ? "Front camera" : "Back camera"
 
         return MetalViewfinderView(frameHub: store.frameHub, config: config, onLiveFramePresenceChange: onPicture)
             .allowsHitTesting(false)
             .frame(width: pip.width, height: pip.height)
+            .overlay {
+                if isShed {
+                    // The picture under it is the last frame before the heat paused this camera.
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        VStack(spacing: 3) {
+                            Image(systemName: "video.slash.fill")
+                            Text("Not recording")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .padding(.horizontal, 6)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
             .clipShape(shape)
             .overlay {
                 shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
@@ -1737,6 +1809,7 @@ struct MainViewfinderView: View {
             .contentShape(shape)
             .onTapGesture { swapCameras() }
             .position(x: x, y: y)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: messageRoom)
             .gesture(
                 DragGesture(minimumDistance: 6)
                     .updating($pipDragOffset) { value, state, _ in
@@ -1754,14 +1827,18 @@ struct MainViewfinderView: View {
                     }
             )
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(showsFront ? "Front camera" : "Back camera")
-            .accessibilityHint("Swaps the two pictures. Drag to move it to another corner")
+            .accessibilityLabel(isShed ? name + ", video not recording" : name)
+            .accessibilityHint(
+                isShed ? "Drag to move it to another corner" : "Swaps the two pictures. Drag to move it to another corner"
+            )
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { swapCameras() }
             .accessibilityIdentifier("vf.pip")
     }
 
     private func swapCameras() {
+        // A paused second camera would fill the screen with a still picture.
+        guard !store.telemetry.isSecondCameraShed else { return }
         WT.hapticLight()
         if store.setup.beside {
             store.updateSetup { $0.screen.me.toggle() }
@@ -1817,6 +1894,8 @@ private struct SecondPicture<Content: View>: View {
     let isSimulated: Bool
     /// Out of the way of a card or a line of text, but still running, so it comes back with its picture.
     let isCovered: Bool
+    /// Paused for heat. No more frames come, so it shows even without one.
+    let isShed: Bool
     @ViewBuilder let content: (_ onPicture: @escaping (Bool) -> Void) -> Content
 
     @State private var hasPicture = false
@@ -1824,7 +1903,7 @@ private struct SecondPicture<Content: View>: View {
 
     var body: some View {
         content { hasPicture = $0 }
-            .appears(when: hasAppeared && !isCovered && (isSimulated || hasPicture))
+            .appears(when: hasAppeared && !isCovered && (isSimulated || hasPicture || isShed))
             .onAppear { hasAppeared = true }
     }
 }

@@ -3435,7 +3435,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Emit coach signal when fault changes.
         let sig: CoachEngine.Signal? = {
             if shifted { return .exposureShifted }
-            if thermalLevel >= 2 { return .thermalWarm }
             switch run.judge.currentFault {
             case .fast: return .slower
             case .dark: return .moreLight

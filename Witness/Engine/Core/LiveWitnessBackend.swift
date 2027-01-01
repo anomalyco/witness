@@ -220,7 +220,14 @@ final class LiveWitnessBackend: WitnessBackend {
     private var isRequestingCorePermissions = false
     private var lastSyncedOrientation: UIInterfaceOrientation = .unknown
     private var isStopping = false {
-        didSet { if oldValue && !isStopping { updateStorageTelemetry(force: true) } }
+        didSet {
+            if oldValue && !isStopping {
+                updateStorageTelemetry(force: true)
+                if !store.phase.isActivelyRecording {
+                    refreshIdleRemainingSeconds()
+                }
+            }
+        }
     }
     private var stopTask: Task<Void, Never>?
     private var prepareCaptureTask: Task<Void, Never>?
@@ -266,7 +273,15 @@ final class LiveWitnessBackend: WitnessBackend {
         latestRequestSeq.withLock { $0 = seq }
         return seq
     }
+    private struct PendingLiveDrops: Sendable {
+        var token: UInt64 = 0
+        var total: Int = 0
+        var byStream: [String: Int] = [:]
+        var hasPublished = false
+        var flushScheduled = false
+    }
     private let activeCaptureToken = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    nonisolated private let pendingLiveDrops = OSAllocatedUnfairLock(initialState: PendingLiveDrops())
     private var nextCaptureToken: UInt64 = 0
     private let activeBundleURLBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
     private let offloadScriptsChangedBox = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
@@ -742,8 +757,11 @@ final class LiveWitnessBackend: WitnessBackend {
             }
             let eff = self.effectiveSetup()
             self.store.telemetry.estimatedMBps = gear.estimatedMBps(eff, front: self.effectiveIsFront(for: eff))
-            if let sample = self.cachedStorageCapacity?.sample, sample.total > 0 {
-                self.updateRemainingSeconds(from: sample)
+            let activeStoragePath = Self.normalizedPath(self.cachedActiveStorageInfo().url)
+            if let entry = self.cachedStorageCapacity,
+               entry.sample.total > 0,
+               Self.isPath(entry.path, insideFolder: activeStoragePath) {
+                self.updateRemainingSeconds(from: entry.sample)
             }
             if self.store.mode == .scan && self.store.scanSubmode == .object && !self.isObjectCaptureActive {
                 self.store.objectCapture.stage = gear.supportsObjectCapture || self.store.isSimulated ? .ready : .unsupported
@@ -2814,6 +2832,7 @@ final class LiveWitnessBackend: WitnessBackend {
         pendingReconcile = nil
         lastCompletedRequestSeq = seq
         store.sessionOwner = owner
+        syncSecondCameraShed()
         guard owner != .none else { return }
         strandedRestartSeq = nil
         // The coordinator may have reused an owner that finished opening just before enqueue.
@@ -3113,6 +3132,7 @@ final class LiveWitnessBackend: WitnessBackend {
                         guard let self else { return }
                         self.clearCameraFeedback()
                         self.lastAppliedThermalShedLevel = 0
+                        self.syncSecondCameraShed()
                         self.store.cameraControlFullscreen = false
                         self.clearAudioMeters()
                     }
@@ -3192,6 +3212,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.telemetry.activeFallbackNote = openRes.fallbackNote
                     self.store.arPreviewView = purpose == "scan" ? arScan.previewView : nil
                     self.lastAppliedThermalShedLevel = 0
+                    self.syncSecondCameraShed()
                     if p != .film { self.clearAudioMeters() }
                     if !keepARSpace { self.resetLockUIState() }
                     let latestEff = self.effectiveSetup()
@@ -3751,9 +3772,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         store.scanProgress = ScanProgress()
-        store.telemetry.liveDropsTotal = 0
-        store.telemetry.liveMainDrops = 0
-        store.telemetry.liveDropsByStream = [:]
+        resetLiveDrops()
         store.phase = .idle
         if !isBackgrounded {
             store.showToast("Scan cancelled")
@@ -4131,9 +4150,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.phase = .preparing
         store.liveMarkers = []
         store.elapsedSeconds = 0
-        store.telemetry.liveDropsTotal = 0
-        store.telemetry.liveMainDrops = 0
-        store.telemetry.liveDropsByStream = [:]
+        resetLiveDrops()
         store.telemetry.exposureShifted = false
 
         prepareCaptureTaskID &+= 1
@@ -4353,6 +4370,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.phase = .recording
                 self.store.activeBundleName = bundle.url.deletingPathExtension().lastPathComponent
                 self.syncThermalShedForActiveCapture()
+                self.flushPendingLiveDrops()
                 AppLogger.info("backend", "take started in \(bundle.url.lastPathComponent) (\(self.activePartKind ?? ""))")
             } catch {
                 self.endCaptureToken()
@@ -4443,9 +4461,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.dismissDepthToast()
         store.phase = .preparing
         store.elapsedSeconds = 0
-        store.telemetry.liveDropsTotal = 0
-        store.telemetry.liveMainDrops = 0
-        store.telemetry.liveDropsByStream = [:]
+        resetLiveDrops()
 
         prepareCaptureTaskID &+= 1
         let prepID = prepareCaptureTaskID
@@ -4595,6 +4611,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.phase = .scanning
                 self.store.activeBundleName = bundle.url.deletingPathExtension().lastPathComponent
                 self.syncThermalShedForActiveCapture()
+                self.flushPendingLiveDrops()
             } catch {
                 self.endCaptureToken()
                 let isCancel = error is CancellationError
@@ -4818,10 +4835,12 @@ final class LiveWitnessBackend: WitnessBackend {
         let wasCapturingPhoto: Bool
         if case .capturingPhoto = store.phase { wasCapturingPhoto = true } else { wasCapturingPhoto = false }
         let part = activePartKind
+        flushPendingLiveDrops()
         activePartKind = nil
         endCaptureToken()
         let stopHost = ClockSync.hostTimeNow()
         store.phase = .saving(label: "Saving")
+        syncSecondCameraShed()
         if let reason {
             activeBundle?.endedBy = reason
             if showStopToast, !store.previzActive || !previz.spaceReset { store.showToast("Stopped: \(reason)") }
@@ -5658,9 +5677,11 @@ final class LiveWitnessBackend: WitnessBackend {
         let bundleKey = Self.normalizedPath(b.url)
         isFinalizingBundle = true
         finalizingBundlePaths.insert(bundleKey)
+        flushPendingLiveDrops()
         store.phase = .saving(label: "Saving")
         endCaptureToken()
         activeBundle = nil
+        syncSecondCameraShed()
         store.activeBundleName = nil
         store.appendTarget = nil
         defer {
@@ -5710,11 +5731,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
         await refreshLibrary()
         let saved = await BundleLibrary.readBundle(at: b.url, isExternal: b.isExternal)
-        store.telemetry.liveDropsTotal = 0
-        store.telemetry.liveMainDrops = 0
-        store.telemetry.liveDropsByStream = [:]
+        resetLiveDrops()
         if activeBundle == nil && activePartKind == nil {
             store.phase = .idle
+            refreshIdleRemainingSeconds()
         }
 
         if finishedTake {
@@ -8800,7 +8820,23 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    private func syncSecondCameraShed() {
+        // Use the same cutoff as the AV writer, and only for a real two-camera take.
+        let shed: Bool
+        if store.phase == .recording, activePartKind == "take_av", !wantsPrevizFilm,
+           lastAppliedThermalShedLevel >= 2, case .avCapture = store.sessionOwner,
+           store.hasSecondaryFeed, avCapture.isRecording, avCapture.hasSecondaryFeed {
+            shed = true
+        } else {
+            shed = false
+        }
+        if store.telemetry.isSecondCameraShed != shed {
+            store.telemetry.isSecondCameraShed = shed
+        }
+    }
+
     private func updateCoach(at now: Double) {
+        syncSecondCameraShed()
         let canWelcome = store.isSessionReady && store.phase == .idle
             && (store.mode == .take || store.mode == .dual) && store.setup.what == .take
             && store.toolCapture == nil && !store.survey.active && !wantsPrevizFilm
@@ -8810,14 +8846,9 @@ final class LiveWitnessBackend: WitnessBackend {
             store.coachHint = nil
         }
         guard store.isSessionReady, store.phase == .idle || store.phase == .recording else { return }
-        // Both engines also signal heat for work other than pausing a second movie.
-        // Use the same cutoff as the AV writer, and only for a real two-camera take.
         let signal: CoachEngine.Signal? = {
             if store.phase == .recording, store.telemetry.exposureShifted { return .exposureShifted }
             if store.telemetry.lensSmudged { return .lensSmudged }
-            if store.phase == .recording, activePartKind == "take_av", !wantsPrevizFilm,
-               lastAppliedThermalShedLevel >= 2, case .avCapture = store.sessionOwner,
-               store.hasSecondaryFeed, avCapture.isRecording, avCapture.hasSecondaryFeed { return .thermalWarm }
             return lastCoachSignal
         }()
         if welcomePending, canWelcome, completedTakeCount == 0 {
@@ -8859,8 +8890,11 @@ final class LiveWitnessBackend: WitnessBackend {
 
         let samplePath = Self.normalizedPath(sampleURL)
         let cached = cachedStorageCapacity.flatMap { entry -> StorageManager.CapacitySample? in
-            // A newly created take can use the exact preflight of its containing folder.
-            if entry.path == samplePath || (activeBundle != nil && Self.isPath(samplePath, insideFolder: entry.path)) {
+            // Reuse a containing folder's preflight when starting a take, and the finished
+            // take's sample when returning to its parent folder while a fresh read runs.
+            if entry.path == samplePath
+                || (activeBundle != nil && Self.isPath(samplePath, insideFolder: entry.path))
+                || (activeBundle == nil && Self.isPath(entry.path, insideFolder: samplePath)) {
                 return entry.sample
             }
             return nil
@@ -8972,6 +9006,8 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         #endif
 
+        flushPendingLiveDrops()
+
         // Measure actual write throughput while recording (serialized off main thread, EMA-smoothed).
         if let b = activeBundle, store.phase.isActivelyRecording {
             if !isMeasuringBundleSize && (b.lastMeasuredTime == 0 || now - b.lastMeasuredTime >= 0.75) {
@@ -9029,6 +9065,7 @@ final class LiveWitnessBackend: WitnessBackend {
         if openSeq == nil { resetCoaching() }
         store.hasSecondaryFeed = res.hasSecondaryFeed
         if !res.hasSecondaryFeed { store.frameHub.clearSecondary() }
+        syncSecondCameraShed()
         // Compare the lead with the gear-fitted request, including the two-camera limits.
         let front = res.leadRole == "face"
         let lead = requested.lead(front: front)
@@ -9128,6 +9165,15 @@ final class LiveWitnessBackend: WitnessBackend {
                      keepReference: store.phase == .recording && !isStopping && activeBundle?.isExternal == false)
     }
 
+    private func refreshIdleRemainingSeconds() {
+        store.telemetry.writeSpeedMBps = 0
+        if store.telemetry.isRemainingTimeKnown {
+            updateRemainingSeconds(from: .init(
+                free: store.telemetry.freeBytes, total: store.telemetry.totalBytes, source: .fallback
+            ))
+        }
+    }
+
     private func updateRemainingSeconds(from sample: StorageManager.CapacitySample) {
         let usableBytes = max(Int64(0), sample.free - Self.storageFloorBytes)
         store.telemetry.remainingSeconds = Double(usableBytes) / storageBytesPerSecond
@@ -9152,6 +9198,7 @@ final class LiveWitnessBackend: WitnessBackend {
         avCapture.applyThermalShed(level: targetShed)
         arScan.applyThermalShed(level: targetShed)
         #endif
+        syncSecondCameraShed()
     }
 
     private func evaluateThermalAndStorageAutoStop(thermal: Int, capacity: StorageManager.CapacitySample) {
@@ -9186,6 +9233,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     avCapture.applyThermalShed(level: targetShed)
                     arScan.applyThermalShed(level: targetShed)
                     #endif
+                    syncSecondCameraShed()
                     if targetShed < 2 { updateCoach(at: ClockSync.hostTimeNow()) }
                 }
             }
@@ -9195,6 +9243,7 @@ final class LiveWitnessBackend: WitnessBackend {
             avCapture.applyThermalShed(level: 0)
             arScan.applyThermalShed(level: 0)
             #endif
+            syncSecondCameraShed()
         }
 
         // Also protect audio tools, Object Capture, and RoomPlan (which leave `store.phase == .idle`).
@@ -9277,6 +9326,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.frameHub.clearSecondary()
                     self.clearAudioMeters()
                 }
+                self.syncSecondCameraShed()
                 self.resetStaleTelemetryForOwner(owner)
                 if current, let problem {
                     // The coordinator emits the failure before completion. Decide whether to
@@ -9396,8 +9446,9 @@ final class LiveWitnessBackend: WitnessBackend {
             prompterRef.feedAudio(sb, tHost: tHost)
         }
         avCapture.onDrop = { [weak self] ev in
+            guard ev.kind != .ignoredBoundary, ev.kind != .thermalShed, ev.gapFrames > 0 else { return }
             let tok = captureTokenBox.withLock { $0 }
-            Task { @MainActor [weak self] in self?.handleLiveDrop(ev, token: tok) }
+            self?.enqueueLiveDrop(ev, token: tok)
         }
         avCapture.onExposureShift = { [weak self] ev in
             let seq = startSeqBox.withLock { $0 }
@@ -9622,8 +9673,9 @@ final class LiveWitnessBackend: WitnessBackend {
             prompterRef.feedAudio(sb, tHost: tHost)
         }
         arScan.onDrop = { [weak self] ev in
+            guard ev.kind != .ignoredBoundary, ev.kind != .thermalShed, ev.gapFrames > 0 else { return }
             let tok = captureTokenBox.withLock { $0 }
-            Task { @MainActor [weak self] in self?.handleLiveDrop(ev, token: tok) }
+            self?.enqueueLiveDrop(ev, token: tok)
         }
         arScan.onCovered = { [weak self] in
             Task { @MainActor [weak self] in
@@ -9822,18 +9874,68 @@ final class LiveWitnessBackend: WitnessBackend {
         #endif
     }
 
-    private func handleLiveDrop(_ ev: DropEvent, token: UInt64) {
-        guard ev.kind != .ignoredBoundary else { return }
-        guard token != 0,
-              token == activeCaptureToken.withLock({ $0 }),
-              let b = activeBundle,
-              store.phase.isActivelyRecording else { return }
-        store.telemetry.liveDropsTotal += ev.gapFrames
-        store.telemetry.liveDropsByStream[ev.stream, default: 0] += ev.gapFrames
-        if ev.stream == b.mainStream {
-            store.telemetry.liveMainDrops += ev.gapFrames
+    nonisolated private func enqueueLiveDrop(_ ev: DropEvent, token: UInt64) {
+        guard ev.kind != .ignoredBoundary, ev.kind != .thermalShed, ev.gapFrames > 0, token != 0 else { return }
+        let shouldSchedule = pendingLiveDrops.withLock { state -> Bool in
+            if token != state.token {
+                guard token > state.token else { return false }
+                state.token = token
+                state.total = 0
+                state.byStream.removeAll(keepingCapacity: true)
+                state.hasPublished = false
+                state.flushScheduled = false
+            }
+            state.total += ev.gapFrames
+            state.byStream[ev.stream, default: 0] += ev.gapFrames
+            if !state.hasPublished && !state.flushScheduled {
+                state.flushScheduled = true
+                return true
+            }
+            return false
+        }
+        if shouldSchedule {
+            Task { @MainActor [weak self] in self?.flushPendingLiveDrops() }
+        }
+    }
+
+    private func flushPendingLiveDrops() {
+        let currentToken = activeCaptureToken.withLock { $0 }
+        let canPublish = currentToken != 0 && activeBundle != nil && store.phase.isActivelyRecording
+        let isPreparing = currentToken != 0 && store.phase == .preparing
+        let drained = pendingLiveDrops.withLock { state -> (token: UInt64, total: Int, byStream: [String: Int]) in
+            // Keep drops recorded right after startTake while the store is still leaving .preparing.
+            if !canPublish, isPreparing, state.token == currentToken {
+                state.flushScheduled = false
+                return (token: 0, total: 0, byStream: [:])
+            }
+            let batch = (token: state.token, total: state.total, byStream: state.byStream)
+            state.total = 0
+            state.byStream.removeAll(keepingCapacity: true)
+            state.flushScheduled = false
+            if canPublish, batch.token == currentToken, batch.total > 0 {
+                state.hasPublished = true
+            }
+            return batch
+        }
+        guard canPublish,
+              drained.token == currentToken,
+              drained.total > 0,
+              let b = activeBundle else { return }
+        store.telemetry.liveDropsTotal += drained.total
+        for (stream, count) in drained.byStream {
+            store.telemetry.liveDropsByStream[stream, default: 0] += count
+        }
+        if let mainStream = b.mainStream, let mainCount = drained.byStream[mainStream], mainCount > 0 {
+            store.telemetry.liveMainDrops += mainCount
         }
         // Note: `AVCaptureEngine` and `ARScanEngine` already record `.drop` with reason to `TakeJournal`.
+    }
+
+    private func resetLiveDrops() {
+        pendingLiveDrops.withLock { $0 = PendingLiveDrops() }
+        store.telemetry.liveDropsTotal = 0
+        store.telemetry.liveMainDrops = 0
+        store.telemetry.liveDropsByStream = [:]
     }
 
     private enum CaptureSource {
