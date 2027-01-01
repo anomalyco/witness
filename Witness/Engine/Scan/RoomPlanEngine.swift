@@ -18,11 +18,17 @@ final class RoomPlanEngine {
 
     var onSnapshot: ((RoomPlanSnapshot) -> Void)?
     var onCompleted: ((URL?) -> Void)?
+    var onFirstFrame: (() -> Void)?
 
     private var roomPlanDir: URL?
     private var proxy: DelegateProxy?
     private var exportTask: Task<Void, Never>?
     private var fallbackTask: Task<Void, Never>?
+    nonisolated(unsafe) private var firstFrameTask: Task<Void, Never>?
+
+    deinit {
+        firstFrameTask?.cancel()
+    }
     private var isARSessionRunning = false
     private var didRunSession = false
     private var isFinishing = false
@@ -87,7 +93,32 @@ final class RoomPlanEngine {
 
         snapshot = RoomPlanSnapshot(stage: .scanning)
         emitSnapshot()
+        startFirstFramePoll(on: captureView, generation: generation)
         AppLogger.info("roomplan", "RoomCaptureSession started -> \(roomPlanDir.path)")
+    }
+
+    /// Polls `arSession.currentFrame` without touching `arSession.delegate`, which RoomPlan owns.
+    private func startFirstFramePoll(on captureView: RoomCaptureView, generation gen: UInt64) {
+        let baselineTimestamp = captureView.captureSession.arSession.currentFrame?.timestamp
+        firstFrameTask?.cancel()
+        firstFrameTask = Task { [weak self, weak captureView] in
+            let clock = ContinuousClock()
+            let deadline = clock.now + .milliseconds(4500)
+            while !Task.isCancelled, clock.now < deadline {
+                guard let self, let captureView,
+                      self.generation == gen,
+                      self.isARSessionRunning,
+                      !self.isCancelled, !self.isFinishing,
+                      self.view === captureView else { return }
+                if let frame = captureView.captureSession.arSession.currentFrame,
+                   frame.timestamp != baselineTimestamp {
+                    self.firstFrameTask = nil
+                    self.onFirstFrame?()
+                    return
+                }
+                try? await clock.sleep(for: .milliseconds(40))
+            }
+        }
     }
 
     func releaseCaptureView() {
@@ -97,6 +128,8 @@ final class RoomPlanEngine {
     func finish() {
         guard !isCancelled, !isFinishing, !didEmitCompletion, snapshot.stage == .scanning, let view else { return }
         isFinishing = true
+        firstFrameTask?.cancel()
+        firstFrameTask = nil
         let gen = generation
         proxy?.setShouldPresent(true)
         snapshot.stage = .processing
@@ -435,6 +468,8 @@ final class RoomPlanEngine {
 
     @discardableResult
     private func stopCaptureView() -> Bool {
+        firstFrameTask?.cancel()
+        firstFrameTask = nil
         proxy?.setShouldPresent(false)
         var hadView = false
         if let v = view {

@@ -21,19 +21,23 @@ struct MetalViewfinderView: UIViewRepresentable {
     var scopeBox: ScopeDataBox? = nil
     var onFittedAspectChange: ((CGFloat) -> Void)? = nil
     var onLiveFramePresenceChange: ((Bool) -> Void)? = nil
+    var onHostView: ((UIView) -> Void)? = nil
 
     func makeUIView(context: Context) -> UIView {
-        ViewfinderMetalHostView(
+        let host = ViewfinderMetalHostView(
             frameHub: frameHub,
             config: config,
             scopeBox: scopeBox,
             onFittedAspectChange: onFittedAspectChange,
             onLiveFramePresenceChange: onLiveFramePresenceChange
         )
+        onHostView?(host)
+        return host
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         guard let host = uiView as? ViewfinderMetalHostView else { return }
+        onHostView?(host)
         host.apply(
             frameHub: frameHub,
             config: config,

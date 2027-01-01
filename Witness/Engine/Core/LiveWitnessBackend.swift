@@ -1029,6 +1029,10 @@ final class LiveWitnessBackend: WitnessBackend {
         if store.roomCaptureView != nil {
             store.roomCaptureView = nil
         }
+        store.hasRoomPlanFrame = false
+        if let snap = store.previewTransitionSnapshot {
+            store.releasePreviewSnapshot(id: snap.id, reason: "cleared")
+        }
         #endif
 
         let hasActiveCapture = store.phase.isActivelyRecording
@@ -1606,6 +1610,29 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
+    private func previewSurfaceKind(mode: CaptureMode, scan: ScanSubmode, surveyActive: Bool) -> PreviewSurfaceKind {
+        guard !surveyActive, mode == .scan else { return .metal }
+        switch scan {
+        case .lidar:
+            // Confidence overlay renders in MetalViewfinderView rather than the native ARView.
+            return store.setup.scan.showConfidence ? .metal : .lidar
+        case .room:
+            return .room
+        case .object:
+            return .object
+        case .face:
+            return .metal
+        }
+    }
+
+    private func captureScanTransitionSnapshot(from: PreviewSurfaceKind, to: PreviewSurfaceKind) {
+        #if !targetEnvironment(simulator)
+        guard !isBackgrounded, !isModalPaused else { return }
+        guard from != to, from.isNativeScan || to.isNativeScan else { return }
+        store.capturePreviewSnapshot(from: from, to: to)
+        #endif
+    }
+
     private func detachLeavingSpatialPreviews(fromMode: CaptureMode, fromScan: ScanSubmode) {
         #if !targetEnvironment(simulator)
         guard fromMode == .scan else { return }
@@ -1615,6 +1642,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         if fromScan == .room && !(store.mode == .scan && store.scanSubmode == .room && !store.survey.active) {
             store.roomCaptureView = nil
+            store.hasRoomPlanFrame = false
         }
         #endif
     }
@@ -1659,6 +1687,11 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
 
+        if prev != .audio && mode != .audio {
+            let fromSurface = previewSurfaceKind(mode: prev, scan: store.scanSubmode, surveyActive: store.survey.active)
+            let toSurface = previewSurfaceKind(mode: mode, scan: store.scanSubmode, surveyActive: store.survey.active && mode == .scan)
+            captureScanTransitionSnapshot(from: fromSurface, to: toSurface)
+        }
         if store.survey.active && mode != .scan {
             store.survey.active = false
         }
@@ -1762,6 +1795,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.objectCapture.stage = store.gear.supportsObjectCapture || store.isSimulated ? .ready : .unsupported
         }
         if store.scanSubmode == .room {
+            store.hasRoomPlanFrame = false
             store.roomPlan = RoomPlanSnapshot(stage: store.gear.supportsRoomPlan || store.isSimulated ? .idle : .unsupported)
         }
     }
@@ -1786,6 +1820,11 @@ final class LiveWitnessBackend: WitnessBackend {
         let prevSub = store.scanSubmode
         guard prevSub != sub else { return }
         let hadError = (store.sessionError != nil)
+        if store.mode == .scan {
+            let fromSurface = previewSurfaceKind(mode: .scan, scan: prevSub, surveyActive: store.survey.active)
+            let toSurface = previewSurfaceKind(mode: .scan, scan: sub, surveyActive: store.survey.active)
+            captureScanTransitionSnapshot(from: fromSurface, to: toSurface)
+        }
         store.scanSubmode = sub
         store.scanProgress = ScanProgress()
         store.sessionError = nil
@@ -2107,6 +2146,9 @@ final class LiveWitnessBackend: WitnessBackend {
     private func returnFromTool(to origin: ToolOrigin) {
         let old = captureSnapshot()
         let previousScan = store.scanSubmode
+        let fromSurface = previewSurfaceKind(mode: old.mode, scan: previousScan, surveyActive: store.survey.active)
+        let toSurface = previewSurfaceKind(mode: store.captureMode, scan: origin.scan, surveyActive: store.survey.active)
+        captureScanTransitionSnapshot(from: fromSurface, to: toSurface)
         if activeHDRIBundleURL != nil || store.mode == .hdri { resetHDRISession() }
         toolOrigin = nil
         store.appendTarget = nil
@@ -2391,6 +2433,8 @@ final class LiveWitnessBackend: WitnessBackend {
             store.mode = store.captureMode
         }
         if store.setup.what == .scan && store.mode == .take {
+            let toSurface = previewSurfaceKind(mode: .scan, scan: .lidar, surveyActive: store.survey.active)
+            captureScanTransitionSnapshot(from: .metal, to: toSurface)
             store.postTakeBanner = nil
             store.mode = .scan
             store.scanSubmode = .lidar
@@ -3313,6 +3357,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.hasSecondaryFeed = false
                     self.store.arPreviewView = nil
                     self.clearAudioMeters()
+                    self.store.hasRoomPlanFrame = false
                     self.store.roomPlan = RoomPlanSnapshot(stage: RoomPlanEngine.isSupported ? .idle : .unsupported)
                     return true
                 }
@@ -3326,6 +3371,7 @@ final class LiveWitnessBackend: WitnessBackend {
                         self.roomPlanStartTask?.cancel()
                         self.roomPlanStartTask = nil
                         self.isStartingRoomPlan = false
+                        self.store.hasRoomPlanFrame = false
                         self.store.roomCaptureView = nil
                         let bURL = self.activeRoomPlanBundleURL
                         let bNew = self.activeRoomPlanBundleIsNew
@@ -5970,6 +6016,10 @@ final class LiveWitnessBackend: WitnessBackend {
         #if targetEnvironment(simulator)
         simulator.objectCancel()
         #else
+        if !isBackgrounded, !isModalPaused, store.objectCaptureSession != nil,
+           store.objectCapture.stage != .idle || store.previewTransitionSnapshot != nil {
+            store.capturePreviewSnapshot(from: .object, to: .object)
+        }
         store.objectCaptureSession = nil
         objectCapture.cancel()
         if let stageDir {
@@ -6047,6 +6097,7 @@ final class LiveWitnessBackend: WitnessBackend {
                   self.store.mode == .scan, self.store.scanSubmode == .room,
                   self.store.roomPlan.stage != .scanning,
                   self.store.roomPlan.stage != .processing else { return }
+            self.store.hasRoomPlanFrame = false
             self.store.roomCaptureView = nil
             self.roomPlan.releaseCaptureView()
             do {
@@ -6067,6 +6118,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 let (u, isNew) = try self.resolveStandaloneOrAttachedBundle(attachTo: nil, modeName: "RoomPlan", part: "scan")
                 self.activeRoomPlanBundleURL = u
                 self.activeRoomPlanBundleIsNew = isNew
+                self.store.hasRoomPlanFrame = false
                 let view = self.roomPlan.prepare(roomPlanDir: u.appending(path: "scan/roomplan"))
                 self.store.roomCaptureView = self.roomPlan.view
                 guard let view else { return }
@@ -6122,6 +6174,11 @@ final class LiveWitnessBackend: WitnessBackend {
         #if targetEnvironment(simulator)
         simulator.roomPlanCancel()
         #else
+        if !isBackgrounded, !isModalPaused, store.roomCaptureView != nil,
+           store.hasRoomPlanFrame || store.previewTransitionSnapshot != nil {
+            store.capturePreviewSnapshot(from: .room, to: store.toolCapture == .roomScan ? .metal : .room)
+        }
+        store.hasRoomPlanFrame = false
         store.roomCaptureView = nil
         roomPlan.cancel()
         #endif
@@ -9711,6 +9768,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         objectCapture.onCompleted = { [weak self] url in self?.handleObjectCaptureDone(outputURL: url) }
         roomPlan.onSnapshot = { [weak self] snap in self?.store.roomPlan = snap }
+        roomPlan.onFirstFrame = { [weak self] in self?.store.hasRoomPlanFrame = true }
         roomPlan.onCompleted = { [weak self] url in self?.handleRoomPlanDone(outputURL: url) }
 
         hdriEngine.onProgress = { [weak self] p in

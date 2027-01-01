@@ -15,6 +15,8 @@ struct MainViewfinderView: View {
     /// A tool's own feed had that shape, so it says nothing about the camera that opens after the tool.
     @State private var isLiveAspectFromTool = false
     @State private var hasPrimaryLiveFrame: Bool = false
+    /// The transition snapshot currently fading out before being released.
+    @State private var fadingSnapshotID: UInt64?
     /// How far the wait for a picture has come. nil for the first moment, which shows only the blur.
     @State private var waiting: CameraState?
     @State private var transitionRetryNonce: Int = 0
@@ -348,6 +350,13 @@ struct MainViewfinderView: View {
             }
         }
         .task(id: showsPrevizNote) { await retirePrevizNote() }
+        .onChange(of: isUsingNativeARHost) { _, isNative in
+            if isNative { hasPrimaryLiveFrame = false }
+        }
+        .task(id: store.previewTransitionSnapshot?.id) { await watchSnapshotTimeout() }
+        .task(id: SnapshotActionKey(id: store.previewTransitionSnapshot?.id, action: snapshotReleaseAction)) {
+            await handleSnapshotAction()
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("vf.root")
     }
@@ -1171,7 +1180,7 @@ struct MainViewfinderView: View {
         if !scopeActive {
             cfg.scope = .off
         }
-        cfg.holdLastFrame = !store.isSimulated && !isDrawingPaused && expectsMetalLiveFrame
+        cfg.holdLastFrame = !store.isSimulated && !isDrawingPaused && (!isAudioStage || isRulerOpen)
         let isCovered = isPictureCovered
         let state = cameraState
         let hasCard = state?.card != nil
@@ -1183,6 +1192,19 @@ struct MainViewfinderView: View {
                 ZStack {
                     activePreviewSurface(config: cfg, enableScope: scopeActive)
                         .overlay { Color.black.opacity(isCovered ? coverDim(for: state) : 0) }
+
+                    if let snap = store.previewTransitionSnapshot {
+                        let isFading = fadingSnapshotID == snap.id
+                        TransitionSnapshotView(snapshot: snap.view, sourceSize: snap.sourceSize)
+                            .blur(radius: 24, opaque: true)
+                            .overlay { Color.black.opacity(state == nil || state == .starting ? 0.24 : 0.5) }
+                            .clipped()
+                            .opacity(isFading ? 0 : 1)
+                            .animation(isFading ? WT.motion(.easeOut(duration: 0.14), reduce: reduceMotion) : nil, value: isFading)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .transition(.identity)
+                    }
 
                     if isCleanPlate && !isRulerOpen && !isCovered {
                         LastTakeOnionSkin(store: store)
@@ -1693,12 +1715,136 @@ struct MainViewfinderView: View {
         return store.isSessionReady && problem == nil && !isPreviewTransitioning
     }
 
+    private enum SnapshotReleaseAction: Equatable {
+        case hold
+        case clearNow
+        case release(settleMs: Int)
+    }
+
+    private struct SnapshotActionKey: Equatable {
+        let id: UInt64?
+        let action: SnapshotReleaseAction
+    }
+
+    private var snapshotReleaseAction: SnapshotReleaseAction {
+        guard let snap = store.previewTransitionSnapshot else { return .hold }
+        if scenePhase == .background
+            || isDrawingPaused
+            || (isAudioStage && !isRulerOpen)
+            || store.sessionProblem != nil
+            || cameraState?.card != nil {
+            return .clearNow
+        }
+        switch snap.to {
+        case .lidar:
+            if store.didDiscoverGear && !store.gear.supports(.lidar) { return .clearNow }
+            if store.setup.scan.showConfidence {
+                return store.isSessionReady && hasPrimaryLiveFrame ? .release(settleMs: 0) : .hold
+            }
+            if store.arPreviewView != nil && !store.isTrackedPreviewStarting && store.isSessionReady {
+                return .release(settleMs: 80)
+            }
+            return .hold
+        case .room:
+            if store.roomPlan.errorMessage != nil
+                || store.roomPlan.stage == .unsupported
+                || store.roomPlan.stage == .failed {
+                return .clearNow
+            }
+            if store.mode == .scan && store.scanSubmode == .room
+                && !store.isRoomScanStarting && store.roomCaptureView == nil
+                && store.roomPlan.stage == .idle {
+                return .clearNow
+            }
+            if store.roomCaptureView != nil && store.hasRoomPlanFrame {
+                return .release(settleMs: 80)
+            }
+            return .hold
+        case .object:
+            if store.objectCapture.errorMessage != nil
+                || store.objectCapture.stage == .unsupported
+                || store.objectCapture.stage == .failed {
+                return .clearNow
+            }
+            if let session = store.objectCaptureSession {
+                let stageReady: Bool = switch store.objectCapture.stage {
+                case .ready, .detecting, .capturing, .passDone: true
+                default: false
+                }
+                if stageReady {
+                    if case .initializing = session.state { return .hold }
+                    return .release(settleMs: 150)
+                }
+            }
+            return .hold
+        case .metal:
+            if !isUsingNativeARHost && store.isSessionReady && hasPrimaryLiveFrame {
+                return .release(settleMs: 0)
+            }
+            return .hold
+        }
+    }
+
+    private func watchSnapshotTimeout() async {
+        guard let snap = store.previewTransitionSnapshot else {
+            fadingSnapshotID = nil
+            return
+        }
+        if fadingSnapshotID != nil, fadingSnapshotID != snap.id {
+            fadingSnapshotID = nil
+        }
+        let cap: Duration = switch snap.to {
+        case .lidar: .milliseconds(2500)
+        case .room: .milliseconds(4000)
+        case .object: .milliseconds(3000)
+        case .metal: .milliseconds(3500)
+        }
+        let id = snap.id
+        try? await Task.sleep(for: cap)
+        guard !Task.isCancelled else { return }
+        await fadeOutSnapshot(id: id, reason: "timeout")
+    }
+
+    private func handleSnapshotAction() async {
+        guard let snap = store.previewTransitionSnapshot else { return }
+        let id = snap.id
+        switch snapshotReleaseAction {
+        case .hold:
+            return
+        case .clearNow:
+            if fadingSnapshotID == id { fadingSnapshotID = nil }
+            store.releasePreviewSnapshot(id: id, reason: "cleared")
+        case .release(let settleMs):
+            if settleMs > 0 {
+                try? await Task.sleep(for: .milliseconds(settleMs))
+                guard !Task.isCancelled else { return }
+            }
+            await fadeOutSnapshot(id: id, reason: "firstFrame")
+        }
+    }
+
+    private func fadeOutSnapshot(id: UInt64, reason: String) async {
+        guard store.previewTransitionSnapshot?.id == id else { return }
+        if reduceMotion {
+            store.releasePreviewSnapshot(id: id, reason: reason)
+            return
+        }
+        if fadingSnapshotID != id { fadingSnapshotID = id }
+        try? await Task.sleep(for: .milliseconds(150))
+        if Task.isCancelled && snapshotReleaseAction == .clearNow { return }
+        guard store.previewTransitionSnapshot?.id == id else { return }
+        if fadingSnapshotID == id { fadingSnapshotID = nil }
+        store.releasePreviewSnapshot(id: id, reason: reason)
+    }
+
     @ViewBuilder
     private func activePreviewSurface(config: ViewfinderRenderConfig, enableScope: Bool) -> some View {
         if !isRulerOpen && store.mode == .scan && store.scanSubmode == .object, let session = store.objectCaptureSession {
-            ObjectCaptureView(session: session)
-                .id(session.id)
-                .transition(.identity)
+            HostedObjectCaptureView(session: session) { view in
+                store.objectCapturePreviewView = view
+            }
+            .id(session.id)
+            .transition(.identity)
         } else if !isRulerOpen && store.mode == .scan && store.scanSubmode == .room, let rcv = store.roomCaptureView {
             HostedUIView(view: rcv)
                 .transition(.identity)
@@ -1716,6 +1862,9 @@ struct MainViewfinderView: View {
                 },
                 onLiveFramePresenceChange: { present in
                     hasPrimaryLiveFrame = present
+                },
+                onHostView: { view in
+                    store.primaryMetalPreviewView = view
                 }
             )
             // While cameras switch, the last frame stays on screen, blurred.
@@ -1905,5 +2054,98 @@ private struct SecondPicture<Content: View>: View {
         content { hasPicture = $0 }
             .appears(when: hasAppeared && !isCovered && (isSimulated || hasPicture || isShed))
             .onAppear { hasAppeared = true }
+    }
+}
+
+/// Hosts `ObjectCaptureView` in its own `UIHostingController` so its `UIView` can be snapshotted without chrome.
+private struct HostedObjectCaptureView: UIViewControllerRepresentable {
+    let session: ObjectCaptureSession
+    let onHostView: (UIView) -> Void
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let host = UIHostingController(rootView: ObjectCaptureView(session: session))
+        host.sizingOptions = []
+        host.view.backgroundColor = .clear
+        onHostView(host.view)
+        return host
+    }
+
+    func updateUIViewController(_ host: UIViewController, context: Context) {
+        onHostView(host.view)
+    }
+}
+
+/// Displays a transient `UIView.snapshotView` scaled aspect-fill so 4:3 <-> 16:9 swaps never show black bars.
+private struct TransitionSnapshotView: UIViewRepresentable {
+    let snapshot: UIView
+    let sourceSize: CGSize
+
+    func makeUIView(context: Context) -> ContainerView {
+        let container = ContainerView()
+        container.setSnapshot(snapshot, sourceSize: sourceSize)
+        return container
+    }
+
+    func updateUIView(_ container: ContainerView, context: Context) {
+        container.setSnapshot(snapshot, sourceSize: sourceSize)
+    }
+
+    static func dismantleUIView(_ container: ContainerView, coordinator: ()) {
+        container.clear()
+    }
+
+    final class ContainerView: UIView {
+        private var snapshotView: UIView?
+        private var sourceSize: CGSize = .zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            clipsToBounds = true
+            isUserInteractionEnabled = false
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        func setSnapshot(_ view: UIView, sourceSize: CGSize) {
+            let sizeChanged = self.sourceSize != sourceSize
+            self.sourceSize = sourceSize
+            if snapshotView !== view {
+                snapshotView?.removeFromSuperview()
+                view.removeFromSuperview()
+                view.autoresizingMask = []
+                view.translatesAutoresizingMaskIntoConstraints = true
+                view.isUserInteractionEnabled = false
+                addSubview(view)
+                snapshotView = view
+                setNeedsLayout()
+            } else if sizeChanged {
+                setNeedsLayout()
+            }
+        }
+
+        func clear() {
+            snapshotView?.removeFromSuperview()
+            snapshotView = nil
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let snapshotView, !bounds.isEmpty else { return }
+            guard sourceSize.width > 0, sourceSize.height > 0 else {
+                snapshotView.frame = bounds
+                return
+            }
+            let scale = max(bounds.width / sourceSize.width, bounds.height / sourceSize.height)
+            let width = sourceSize.width * scale
+            let height = sourceSize.height * scale
+            snapshotView.frame = CGRect(
+                x: (bounds.width - width) * 0.5,
+                y: (bounds.height - height) * 0.5,
+                width: width,
+                height: height
+            )
+        }
     }
 }

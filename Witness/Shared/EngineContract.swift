@@ -222,6 +222,26 @@ struct CaptureDepth: Equatable, Sendable {
     }
 }
 
+/// Preview surface kind involved in a transition to or from a native-AR scan view.
+enum PreviewSurfaceKind: String, Equatable, Sendable {
+    case metal
+    case lidar
+    case room
+    case object
+
+    var isNativeScan: Bool { self != .metal }
+}
+
+/// Transient snapshot of the outgoing preview surface held across an AV <-> native-AR scan swap.
+struct PreviewTransitionSnapshot: Identifiable {
+    let id: UInt64
+    let view: UIView
+    let sourceSize: CGSize
+    let from: PreviewSurfaceKind
+    let to: PreviewSurfaceKind
+    let capturedAt: ContinuousClock.Instant
+}
+
 /// Observable state shared by the capture engine and the UI.
 /// High-frequency video frames & audio/IMU samples bypass SwiftUI via `frameHub` and `meterHub`.
 @MainActor
@@ -399,7 +419,83 @@ final class WitnessStore {
     var roomCaptureView: RoomCaptureView?
     /// True while Room prepares its view and starts the capture session.
     var isRoomScanStarting = false
+    /// True once the active `RoomCaptureSession` has produced its first `ARFrame`.
+    var hasRoomPlanFrame = false
     var arPreviewView: UIView?
+    /// Transient blurred cover held while swapping between `MetalViewfinderView` and a native-AR scan host.
+    var previewTransitionSnapshot: PreviewTransitionSnapshot?
+    @ObservationIgnored private var nextPreviewSnapshotID: UInt64 = 0
+    @ObservationIgnored weak var primaryMetalPreviewView: UIView?
+    @ObservationIgnored weak var objectCapturePreviewView: UIView?
+
+    /// Captures the currently rendered preview surface synchronously before it unmounts or clears.
+    /// Keeps an already-visible snapshot across rapid switches so an unready black view is never captured.
+    func capturePreviewSnapshot(from: PreviewSurfaceKind, to: PreviewSurfaceKind) {
+        guard !isSimulated, from.isNativeScan || to.isNativeScan else { return }
+        if let existing = previewTransitionSnapshot {
+            nextPreviewSnapshotID &+= 1
+            let id = nextPreviewSnapshotID
+            previewTransitionSnapshot = PreviewTransitionSnapshot(
+                id: id,
+                view: existing.view,
+                sourceSize: existing.sourceSize,
+                from: from,
+                to: to,
+                capturedAt: .now
+            )
+            AppLogger.debug(
+                "preview",
+                "snapshot \(from.rawValue) -> \(to.rawValue) size=\(Int(existing.sourceSize.width))x\(Int(existing.sourceSize.height)) result=kept id=\(id)"
+            )
+            return
+        }
+        let source: UIView? = switch from {
+        case .metal:
+            primaryMetalPreviewView
+        case .lidar:
+            if let ar = arPreviewView, ar.window != nil { ar } else { primaryMetalPreviewView }
+        case .room:
+            roomCaptureView
+        case .object:
+            objectCapturePreviewView
+        }
+        let size = source?.bounds.size ?? .zero
+        guard let source, source.window != nil, !source.bounds.isEmpty,
+              let snap = source.snapshotView(afterScreenUpdates: false) else {
+            AppLogger.debug(
+                "preview",
+                "snapshot \(from.rawValue) -> \(to.rawValue) size=\(Int(size.width))x\(Int(size.height)) result=missed"
+            )
+            return
+        }
+        snap.isUserInteractionEnabled = false
+        nextPreviewSnapshotID &+= 1
+        let id = nextPreviewSnapshotID
+        previewTransitionSnapshot = PreviewTransitionSnapshot(
+            id: id,
+            view: snap,
+            sourceSize: size,
+            from: from,
+            to: to,
+            capturedAt: .now
+        )
+        AppLogger.debug(
+            "preview",
+            "snapshot \(from.rawValue) -> \(to.rawValue) size=\(Int(size.width))x\(Int(size.height)) result=ok id=\(id)"
+        )
+    }
+
+    /// Drops `previewTransitionSnapshot` if it still matches `id`, releasing the snapshot view immediately.
+    func releasePreviewSnapshot(id: UInt64, reason: String) {
+        guard let snap = previewTransitionSnapshot, snap.id == id else { return }
+        let held = snap.capturedAt.duration(to: .now)
+        let heldMs = Int(held.components.seconds * 1000 + held.components.attoseconds / 1_000_000_000_000_000)
+        previewTransitionSnapshot = nil
+        AppLogger.debug(
+            "preview",
+            "snapshot release \(snap.from.rawValue) -> \(snap.to.rawValue) reason=\(reason) heldMs=\(heldMs) id=\(id)"
+        )
+    }
 
     // Library, storage, export, offload, recovery
     var recordings: [RecordingBundle] = []
