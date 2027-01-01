@@ -78,6 +78,8 @@ private struct ControlsPageView: View {
     private var isCapture: Bool { store.viewfinderMode == .capture }
     /// Previz films its own way. A row it overrides shows what it does, and the saved choice waits until it ends.
     private var isPreviz: Bool { store.filmsPreviz }
+    /// Until this iPhone’s cameras are known, every row keeps its place and says nothing about them.
+    private var isLoading: Bool { !store.didDiscoverGear }
 
     var body: some View {
         let lead = LeadFormat(store: store)
@@ -90,7 +92,7 @@ private struct ControlsPageView: View {
                     Section { WarningLabel(line: line) }
                 }
                 formatSection(lead)
-                if !lead.colours.isEmpty { colorSection(lead) }
+                if isLoading || !lead.colours.isEmpty { colorSection(lead) }
                 lookSection
                 camerasSection(lead)
                 stabilizationSection(lead)
@@ -98,7 +100,7 @@ private struct ControlsPageView: View {
                 if store.gear.supportsStereoDepth { depthSection }
                 exposureSection
                 timerSection
-                if store.hasProChanges { changesSection }
+                if !isLoading, store.hasProChanges { changesSection }
             } else {
                 Section {
                     BrightnessRow(store: store)
@@ -113,6 +115,7 @@ private struct ControlsPageView: View {
         .listSectionSpacing(.compact)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.focus)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isCapture)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isLoading)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.hasProChanges)
         .onAppear { store.backend?.refreshLUTs() }
         .alert("Save these settings", isPresented: $isNaming) {
@@ -131,19 +134,26 @@ private struct ControlsPageView: View {
     private func formatSection(_ lead: LeadFormat) -> some View {
         Section {
             QualityRow(store: store)
-            ChoiceRow(title: "Resolution", items: lead.sizes, current: [lead.camera.width, lead.camera.height], id: "pro.res") {
+            ChoiceRow(
+                title: "Resolution", isLoading: isLoading,
+                items: lead.sizes, current: [lead.camera.width, lead.camera.height], id: "pro.res"
+            ) {
                 Setup.Camera.size($0[0], $0[1])
             } onSelect: { size in
                 lead.update(store, keep: .size) { $0.width = size[0]; $0.height = size[1] }
             }
-            ChoiceRow(title: "Frame Rate", explainer: .frameRate, items: lead.rates, current: lead.camera.fps, id: "pro.fps") {
+            ChoiceRow(
+                title: "Frame Rate", explainer: .frameRate, isLoading: isLoading,
+                items: lead.rates, current: lead.camera.fps, id: "pro.fps"
+            ) {
                 "\(Setup.Camera.formatFPS($0)) fps"
             } onSelect: { fps in
                 lead.update(store, keep: .rate) { $0.fps = fps }
             }
             ChoiceRow(
                 title: "Codec",
-                detail: lead.codecs.count > 1 ? "HEVC saves space. ProRes edits and grades better." : nil,
+                detail: isLoading || lead.codecs.count > 1 ? "HEVC saves space. ProRes edits and grades better." : nil,
+                isLoading: isLoading,
                 items: lead.codecs, current: lead.camera.codec, id: "pro.codec"
             ) {
                 $0.name
@@ -179,13 +189,14 @@ private struct ControlsPageView: View {
     // MARK: Color & Look
 
     private func colorSection(_ lead: LeadFormat) -> some View {
-        Section {
+        let colours: [Setup.Colour] = isLoading ? [.normal, .hlg, .log, .log2] : lead.colours
+        return Section {
             if isColorHelpOpen {
                 ExplainerCard(.logAndLooks)
                     .padding(.vertical, 4)
             }
-            ForEach(lead.colours, id: \.self) { colour in
-                let isOn = lead.camera.colour == colour
+            ForEach(colours, id: \.self) { colour in
+                let isOn = !isLoading && lead.camera.colour == colour
                 Button {
                     guard !isOn else { return }
                     WT.hapticSelect()
@@ -194,9 +205,11 @@ private struct ControlsPageView: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(colour.pickerName)
+                                .loadingBars(isLoading)
                             Text(colour.pickerLine)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
+                                .loadingBars(isLoading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
@@ -210,8 +223,9 @@ private struct ControlsPageView: View {
                 .foregroundStyle(.primary)
                 .accessibilityAddTraits(isOn ? .isSelected : [])
                 .accessibilityIdentifier("pro.color.\(colour.rawValue)")
+                .accessibilityHidden(isLoading)
             }
-            .disabled(store.phase.isBusy)
+            .disabled(store.phase.isBusy || isLoading)
         } header: {
             ExplainedHeader(title: "Color", explainer: .logAndLooks, isOpen: $isColorHelpOpen)
         }
@@ -248,9 +262,12 @@ private struct ControlsPageView: View {
 
     @ViewBuilder
     private func camerasSection(_ lead: LeadFormat) -> some View {
-        if store.gear.supportsMultiCam || lead.canTrack {
+        // While loading, the switches show the saved choice.
+        let canTrack = lead.canTrack || (isLoading && !store.setup.beside && !store.isFront)
+        let isTracking = lead.isTracking || (isLoading && store.effectiveSetup().live)
+        if isLoading || store.gear.supportsMultiCam || canTrack {
             Section("Cameras") {
-                if store.gear.supportsMultiCam {
+                if isLoading || store.gear.supportsMultiCam {
                     ExplainedRow(
                         title: "Record Both Cameras",
                         detail: isPreviz ? "Previz films the back camera only" : nil,
@@ -265,20 +282,20 @@ private struct ControlsPageView: View {
                         .accessibilityIdentifier("pro.both_cameras")
                     }
                 }
-                if lead.canTrack {
+                if canTrack {
                     ExplainedRow(
                         title: "Live ARKit Path",
-                        detail: isPreviz ? "Always on in Previz" : lead.isTracking ? nil : "Back 1× only, one camera",
+                        detail: isPreviz ? "Always on in Previz" : isTracking ? nil : "Back 1× only, one camera",
                         explainer: .tracking
                     ) {
-                        Toggle("Live ARKit Path", isOn: Binding(get: { lead.isTracking }, set: setTracking))
+                        Toggle("Live ARKit Path", isOn: Binding(get: { isTracking }, set: setTracking))
                             .witnessSwitch()
                             .disabled(isPreviz)
                             .accessibilityIdentifier("pro.live_arkit")
                     }
                 }
             }
-            .disabled(store.phase.isBusy)
+            .disabled(store.phase.isBusy || isLoading)
         }
     }
 
@@ -302,8 +319,8 @@ private struct ControlsPageView: View {
             ChoiceRow(
                 title: "Stabilization",
                 detail: isPreviz ? "Always off in Previz"
-                    : lead.stabilisations.count > 1 ? "Best kept off for 3D tracking" : "Not available in this format",
-                explainer: .stabilization,
+                    : isLoading || lead.stabilisations.count > 1 ? "Best kept off for 3D tracking" : "Not available in this format",
+                explainer: .stabilization, isLoading: isLoading,
                 items: lead.stabilisations, current: lead.camera.stabilisation, id: "pro.stabilization"
             ) {
                 WT.stabilizationLabel($0)
@@ -509,7 +526,9 @@ private struct QualityRow: View {
     }
 
     var body: some View {
-        if let previz {
+        if !store.didDiscoverGear {
+            LabeledContent("Quality") { LoadingValue(title: "Quality") }
+        } else if let previz {
             ExplainedRow(title: "Quality", detail: "Previz can’t film \(previz.waiting)") {
                 Text(previz.filming)
                     .foregroundStyle(.secondary)
@@ -641,6 +660,7 @@ private struct ExposurePageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var light: Setup.Light { store.setup.light }
+    private var isLoading: Bool { !store.didDiscoverGear }
 
     var body: some View {
         let lead = LeadFormat(store: store)
@@ -652,6 +672,7 @@ private struct ExposurePageView: View {
                     set: { setManualExposure($0, lead: lead) }
                 ))
                 .witnessSwitch()
+                .modifier(NeedsReading(store: store))
                 .accessibilityIdentifier("pro.manual_exposure")
 
                 // A shutter picked on the strip can hold while ISO stays on auto.
@@ -661,7 +682,7 @@ private struct ExposurePageView: View {
             }
 
             Section {
-                SegmentRow(title: "White Balance", explainer: .whiteBalance, id: "pro.wb_manual", selection: Binding(
+                SegmentRow(store: store, title: "White Balance", explainer: .whiteBalance, id: "pro.wb_manual", selection: Binding(
                     get: { light.whiteByHand },
                     set: { store.setWhiteBalanceAuto(!$0) }
                 ))
@@ -701,6 +722,7 @@ private struct ExposurePageView: View {
         .listSectionSpacing(.compact)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.way)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.whiteByHand)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isLoading)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: light.focus)
     }
 
@@ -725,20 +747,25 @@ private struct ExposurePageView: View {
         case .speed(let denominator): speed = denominator
         }
         return ExplainedRow(title: "Shutter", explainer: .shutter) {
-            Picker("Shutter", selection: Binding(get: { current }, set: { store.setShutter($0, lead: lead) })) {
-                Section("Angle") {
-                    ForEach(ProScale.shutterAngle(lead, current: angle).stops, id: \.value) { stop in
-                        Text(angleLabel(stop.value, fps: lead.fps)).tag(ShutterChoice.angle(stop.value))
+            if isLoading {
+                LoadingValue(title: "Shutter")
+            } else {
+                Picker("Shutter", selection: Binding(get: { current }, set: { store.setShutter($0, lead: lead) })) {
+                    Section("Angle") {
+                        ForEach(ProScale.shutterAngle(lead, current: angle).stops, id: \.value) { stop in
+                            Text(angleLabel(stop.value, fps: lead.fps)).tag(ShutterChoice.angle(stop.value))
+                        }
+                    }
+                    Section("Speed") {
+                        ForEach(ProScale.shutterSpeed(lead, current: speed).stops, id: \.value) { stop in
+                            Text(stop.label ?? "").tag(ShutterChoice.speed(stop.value))
+                        }
                     }
                 }
-                Section("Speed") {
-                    ForEach(ProScale.shutterSpeed(lead, current: speed).stops, id: \.value) { stop in
-                        Text(stop.label ?? "").tag(ShutterChoice.speed(stop.value))
-                    }
-                }
+                .monospacedDigit()
+                .modifier(NeedsReading(store: store))
+                .accessibilityIdentifier("pro.shutter")
             }
-            .monospacedDigit()
-            .accessibilityIdentifier("pro.shutter")
         }
     }
 
@@ -756,7 +783,7 @@ private struct ExposurePageView: View {
         return SliderRow(
             title: "ISO",
             explainer: .iso,
-            valueText: "\(Int(current.rounded()))",
+            valueText: isLoading ? "—" : "\(Int(current.rounded()))",
             // Stops, not numbers, so the slider feels even from end to end.
             value: Binding(
                 get: { log2(current) },
@@ -772,16 +799,21 @@ private struct ExposurePageView: View {
             range: log2(low)...log2(high),
             id: "pro.iso"
         )
+        .disabled(isLoading)
     }
 
     private func apertureRow(_ lead: LeadFormat) -> some View {
         let isFixed = lead.apertures.count < 2
+        // Most lenses are fixed and say so, so that line keeps its room.
+        let waiting: String? = light.aperture > 0 ? nil : " "
         return ExplainedRow(
             title: "Aperture",
-            detail: !isFixed ? nil : lead.isIrisHeldByLiDAR ? "Fixed on the LiDAR camera" : "Fixed on this lens",
+            detail: isLoading ? waiting : !isFixed ? nil : lead.isIrisHeldByLiDAR ? "Fixed on the LiDAR camera" : "Fixed on this lens",
             explainer: .aperture
         ) {
-            if isFixed {
+            if isLoading {
+                LoadingValue(title: "Aperture")
+            } else if isFixed {
                 Text(String(format: "ƒ/%.1f", lead.defaultAperture))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -796,6 +828,7 @@ private struct ExposurePageView: View {
                     }
                 }
                 .monospacedDigit()
+                .modifier(NeedsReading(store: store))
                 .accessibilityIdentifier("pro.aperture")
             }
         }
@@ -837,7 +870,7 @@ private struct FocusRow: View {
     let store: WitnessStore
 
     var body: some View {
-        SegmentRow(title: "Focus", explainer: .focus, id: "pro.focus", selection: Binding(
+        SegmentRow(store: store, title: "Focus", explainer: .focus, id: "pro.focus", selection: Binding(
             get: { store.setup.light.focus == .fixed },
             set: { store.setFocusAuto(!$0) }
         ))
@@ -938,6 +971,37 @@ private extension WitnessStore {
 
 // MARK: - Rows
 
+/// Stands in for a value until this iPhone’s cameras are known.
+private struct LoadingValue: View {
+    let title: String
+
+    var body: some View {
+        Text("—")
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("\(title), loading")
+    }
+}
+
+private extension View {
+    /// Gray bars that take exactly the room of the text. Redacted text is a little wider and can wrap.
+    func loadingBars(_ isLoading: Bool) -> some View {
+        opacity(isLoading ? 0 : 1)
+            .overlay(alignment: .topLeading) {
+                if isLoading { redacted(reason: .placeholder) }
+            }
+    }
+}
+
+/// For switches that copy the camera’s live values, which would copy made-up ones before the first reading.
+/// On its own, so a new reading redraws this and not the whole page.
+private struct NeedsReading: ViewModifier {
+    let store: WitnessStore
+
+    func body(content: Content) -> some View {
+        content.disabled(!store.hasReading)
+    }
+}
+
 private struct SliderRow: View {
     let title: String
     var explainer: Explainer? = nil
@@ -966,6 +1030,7 @@ private struct SliderRow: View {
 }
 
 private struct SegmentRow: View {
+    let store: WitnessStore
     let title: String
     let explainer: Explainer
     let id: String
@@ -980,6 +1045,7 @@ private struct SegmentRow: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
+            .modifier(NeedsReading(store: store))
             .accessibilityIdentifier(id)
         }
     }
@@ -990,6 +1056,7 @@ private struct ChoiceRow<Item: Hashable>: View {
     let title: String
     var detail: String? = nil
     var explainer: Explainer? = nil
+    var isLoading = false
     let items: [Item]
     let current: Item
     let id: String
@@ -999,7 +1066,10 @@ private struct ChoiceRow<Item: Hashable>: View {
     var body: some View {
         let options = items.contains(current) ? items : [current] + items
         ExplainedRow(title: title, detail: detail, explainer: explainer) {
-            if options.count > 1 {
+            if isLoading {
+                LoadingValue(title: title)
+                    .accessibilityIdentifier(id)
+            } else if options.count > 1 {
                 Picker(title, selection: Binding(get: { current }, set: { onSelect($0) })) {
                     ForEach(options, id: \.self) { Text(label($0)).tag($0) }
                 }

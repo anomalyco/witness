@@ -15,15 +15,33 @@ struct AddSheet: View {
         /// Only when it matters.
         var value: String? = nil
         var isWarning = false
+        /// Waits until this iPhone’s cameras are known.
+        var isLoading = false
         let action: @MainActor () -> Void
     }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isLoading: Bool { !store.didDiscoverGear }
+
+    /// Every scan keeps its place until it is known which ones this iPhone can do.
+    private var scans: [ScanSubmode] { isLoading ? [.room, .lidar, .object, .face] : store.scanChoices }
 
     var body: some View {
         NavigationStack {
             List {
-                if !store.scanChoices.isEmpty {
-                    Section("Scan") {
-                        ForEach(store.scanChoices) { row(scan($0)) }
+                if !scans.isEmpty {
+                    Section {
+                        ForEach(scans) { row(scan($0)) }
+                    } header: {
+                        HStack(spacing: 8) {
+                            Text("Scan")
+                            if isLoading {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .accessibilityLabel("Loading")
+                            }
+                        }
                     }
                 }
                 Section("Light") {
@@ -49,6 +67,7 @@ struct AddSheet: View {
             .witnessSheetForm()
             .contentMargins(.top, 0, for: .scrollContent)
             .listSectionSpacing(.compact)
+            .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isLoading)
             .navigationTitle("Add")
             .navigationBarTitleDisplayMode(.inline)
             .containerBackground(.clear, for: .navigation)
@@ -96,7 +115,9 @@ struct AddSheet: View {
                 }
             }
             .contentShape(Rectangle())
+            .opacity(item.isLoading ? 0.4 : 1)
         }
+        .disabled(item.isLoading)
         .listRowInsets(.vertical, 8)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
@@ -115,7 +136,7 @@ struct AddSheet: View {
         case .object: ("Object", "shippingbox")
         case .face: ("Face", "face.dashed")
         }
-        return Item(id: "tools.scan_\(kind.rawValue)", title: title, detail: kind.viewfinderLine, symbol: symbol) {
+        return Item(id: "tools.scan_\(kind.rawValue)", title: title, detail: kind.viewfinderLine, symbol: symbol, isLoading: isLoading) {
             begin(.scan(kind))
         }
     }
@@ -149,8 +170,8 @@ struct AddSheet: View {
         let count = store.survey.points.count
         let hasLiDAR = store.gear.laser || store.isSimulated
         return Item(
-            id: "tools.ruler", title: "Ruler", detail: hasLiDAR ? "" : "Less exact on this iPhone",
-            symbol: "ruler", value: count == 0 ? nil : count == 1 ? "1 point" : "\(count) points"
+            id: "tools.ruler", title: "Ruler", detail: hasLiDAR || isLoading ? "" : "Less exact on this iPhone",
+            symbol: "ruler", value: count == 0 ? nil : count == 1 ? "1 point" : "\(count) points", isLoading: isLoading
         ) {
             router.activeSheet = nil
             router.closeControls()
@@ -220,10 +241,12 @@ struct AddSheet: View {
     }
 
     private var guidedSet: Item {
-        Item(
+        let chosen = store.doItAll.steps.isEmpty ? DoItAllStep.allCases : store.doItAll.steps
+        let steps = isLoading ? chosen : store.doItAll.availableSteps(for: store.gear)
+        return Item(
             id: "tools.guided", title: ToolCapture.guidedSet.title,
-            detail: store.doItAll.availableSteps(for: store.gear).map(\.label).joined(separator: ", "),
-            symbol: "list.bullet.clipboard"
+            detail: steps.map(\.label).joined(separator: ", "),
+            symbol: "list.bullet.clipboard", isLoading: isLoading
         ) { begin(.guidedSet) }
     }
 

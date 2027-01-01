@@ -135,6 +135,9 @@ enum ProScale {
         return DialScale(stops: tidy, spacing: 24)
     }
 
+    /// Plain ticks with the needle on the middle one, for a dial whose stops are not known yet.
+    static let blank = DialScale(stops: (0...40).map { DialStop(value: Double($0)) }, spacing: 24)
+
     static let kelvin = DialScale(
         stops: stride(from: WitnessStore.kelvinRange.lowerBound, through: WitnessStore.kelvinRange.upperBound, by: 50).map { value in
             let isLabelled = kelvinLabels.contains(value)
@@ -284,7 +287,27 @@ struct ProReadout: Equatable {
 
 @MainActor
 extension WitnessStore {
+    /// False only until the camera first reports in a launch. A restart keeps the last reading.
+    /// The locks are left out because they can be set before that.
+    var hasReading: Bool {
+        var first = CameraReading()
+        first.aeLocked = reading.aeLocked
+        first.awbLocked = reading.awbLocked
+        first.afLocked = reading.afLocked
+        return reading != first
+    }
+
+    /// The frame rate comes from the format, every other value from the camera itself.
+    func isLoading(_ value: ProValue) -> Bool {
+        !didDiscoverGear || (value != .frameRate && !hasReading)
+    }
+
     func proReadout(_ value: ProValue, lead: LeadFormat) -> ProReadout {
+        let readout = knownReadout(value, lead: lead)
+        return isLoading(value) ? ProReadout(value: "—", mark: readout.mark, spoken: "Loading") : readout
+    }
+
+    private func knownReadout(_ value: ProValue, lead: LeadFormat) -> ProReadout {
         let live = reading, light = setup.light
         switch value {
         case .frameRate:
@@ -365,12 +388,24 @@ struct ProDial {
     var text: ProText.Measure
     var detail = ""
     var spoken: String
+    var isLoading = false
 }
 
 @MainActor
 extension WitnessStore {
     /// nil when the camera has nothing to choose from.
     func proDial(_ value: ProValue, lead: LeadFormat, draft: Double?) -> ProDial? {
+        let dial = knownDial(value, lead: lead, draft: draft)
+        // Most lenses have a fixed iris and no dial, so one only waits here if a stop was picked before.
+        let mayHaveDial = dial != nil || (!didDiscoverGear && (value != .iris || setup.light.aperture > 0))
+        guard isLoading(value), mayHaveDial else { return dial }
+        return ProDial(
+            scale: ProScale.blank, value: 20, isAuto: dial?.isAuto,
+            text: .init(value: "—"), spoken: "Loading", isLoading: true
+        )
+    }
+
+    private func knownDial(_ value: ProValue, lead: LeadFormat, draft: Double?) -> ProDial? {
         let live = reading, light = setup.light
         switch value {
         case .frameRate:

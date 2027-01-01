@@ -66,6 +66,7 @@ struct ProStripView: View {
         .clipShape(shape)
         .background(.black.opacity(0.36), in: shape)
         .glassEffect(WT.chromeGlass, in: shape)
+        .animation(reduceMotion ? nil : WT.unfold, value: store.didDiscoverGear)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Camera values")
@@ -406,13 +407,16 @@ private struct ValuePanel: View {
 
             HStack(alignment: .top, spacing: 0) {
                 FittingScroll {
-                    if value == .shutter { ShutterOptions(store: store, lead: lead, isWide: isWide) }
+                    if value == .shutter {
+                        ShutterOptions(store: store, lead: lead, isWide: isWide, isLoading: dial?.isLoading == true)
+                    }
 
                     if let line {
                         Text(line)
                             .panelNote()
                             .padding(.top, value == .shutter ? 0 : dial == nil ? 4 : 10)
                             .padding(.horizontal, 10)
+                            .accessibilityHidden(line.allSatisfy(\.isWhitespace))
                             .accessibilityIdentifier("vf.pro.note")
                     }
 
@@ -454,7 +458,9 @@ private struct ValuePanel: View {
             draft = isSettled ? nil : next
             store.setProValue(value, to: next, isSettled: isSettled, lead: lead)
         }
-        .disabled(isBlocked)
+        .disabled(isBlocked || dial.isLoading)
+        // The real dial opens on its value instead of sliding there.
+        .id(dial.isLoading)
     }
 
     private func heading(_ dial: ProDial?) -> some View {
@@ -485,7 +491,8 @@ private struct ValuePanel: View {
 
     @ViewBuilder
     private func autoButton(_ dial: ProDial?, isBlocked: Bool) -> some View {
-        if let isAuto = dial?.isAuto {
+        if let dial, let isAuto = dial.isAuto {
+            let isOff = isBlocked || dial.isLoading || (!isAuto && holdsUntilStop)
             Button {
                 WT.hapticSelect()
                 store.setProAuto(value, !isAuto, lead: lead)
@@ -493,8 +500,8 @@ private struct ValuePanel: View {
                 Text("Auto").stripPill(isOn: isAuto)
             }
             .buttonStyle(WitnessPressStyle())
-            .disabled(isBlocked || (!isAuto && holdsUntilStop))
-            .opacity(isBlocked || (!isAuto && holdsUntilStop) ? 0.4 : 1)
+            .disabled(isOff)
+            .opacity(isOff ? 0.4 : 1)
             .accessibilityLabel("\(value.title) auto")
             .accessibilityValue(isAuto ? "On" : "Off")
             .accessibilityAddTraits(.isToggle)
@@ -520,6 +527,7 @@ private struct ValuePanel: View {
     /// What a value with nothing to choose reads.
     private var still: ProText.Measure {
         let readout = store.proReadout(value, lead: lead)
+        if store.isLoading(value) { return .init(value: readout.value) }
         return value == .iris
             ? .init(value: "ƒ/\(readout.value)")
             : .init(value: readout.value, unit: "fps")
@@ -544,11 +552,16 @@ private struct ValuePanel: View {
 
     private var note: String? {
         let light = store.setup.light
-        if store.proReadout(value, lead: lead).mark == .held, isOnAuto {
+        if !store.isLoading(value), store.proReadout(value, lead: lead).mark == .held, isOnAuto {
             return "Held by Lock for VFX. Drag to set it by hand."
         }
         switch value {
         case .frameRate:
+            // Both of these come with a note, so it keeps its room. Beside the dial, the longer one takes two lines.
+            guard store.didDiscoverGear else {
+                if lead.hasTwoCameras { return isWide ? " \n " : " " }
+                return store.effectiveSetup().live ? " " : nil
+            }
             if lead.isTracking, !lead.rates.isEmpty {
                 return "\(store.filmsPreviz ? "Previz films" : "Live ARKit Path works") at \(ProText.choices(lead.rates)) fps."
             }
@@ -557,12 +570,13 @@ private struct ValuePanel: View {
             }
             return lead.rates.count < 2 ? "This is the only frame rate in this format." : nil
         case .shutter:
-            guard light.mains > 0 else { return nil }
+            guard store.didDiscoverGear, light.mains > 0 else { return nil }
             guard isFlickerAdjusted else { return nil }
             let seconds = light.seconds(lead.fps)
             let angle = ProText.angle((seconds * lead.fps * 3600).rounded() / 10)
             return "Runs at \(ProText.speed(seconds)) (\(angle)), so \(light.mains) Hz lights don’t flicker."
         case .iris:
+            guard store.didDiscoverGear else { return light.aperture > 0 ? nil : " \n " }
             if lead.isIrisHeldByLiDAR { return "The aperture is fixed while LiDAR depth is on. Use shutter, ISO or an ND filter instead." }
             return lead.apertures.count < 2 ? "This lens has a fixed aperture. Use shutter, ISO or an ND filter instead." : nil
         case .iso:
@@ -572,7 +586,7 @@ private struct ValuePanel: View {
         case .whiteBalance:
             return nil
         case .focus:
-            return lead.minFocusMM > 0 ? "Distances are estimates." : nil
+            return lead.minFocusMM > 0 || !store.didDiscoverGear ? "Distances are estimates." : nil
         }
     }
 
@@ -602,11 +616,12 @@ private struct ShutterOptions: View {
     let store: WitnessStore
     let lead: LeadFormat
     let isWide: Bool
+    let isLoading: Bool
 
     private var isSpeed: Bool { store.setup.light.speed > 0 }
 
     var body: some View {
-        let isAuto = store.isShutterAuto
+        let isOff = store.isShutterAuto || isLoading
         let isSafe = store.setup.light.mains > 0
         HStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -620,8 +635,8 @@ private struct ShutterOptions: View {
                 }
             }
             .background { Capsule().fill(.white.opacity(0.1)).frame(height: 30) }
-            .disabled(isAuto)
-            .opacity(isAuto ? 0.4 : 1)
+            .disabled(isOff)
+            .opacity(isOff ? 0.4 : 1)
 
             Spacer(minLength: 8)
 

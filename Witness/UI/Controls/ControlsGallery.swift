@@ -5,19 +5,26 @@ import SwiftUI
 /// - `prostrip[:<value>|lock][+help][+manual][+at<number>][+speed][+24][+one][+lidaroff][+locked][+clash][+wide]`,
 ///   value is fps, shutter, iris, iso, wb, tint or focus
 /// - `looks[:<look>|imports][+end][+ax]`, ax is a large accessibility text size
-/// - `controls[:<page>][+stereo][+look][+clash|+nodepth][+ax]`, page 2 and up scrolls down one screen at a time
+/// - `controls[:<page>][+stereo][+look][+exposure][+add][+clash|+nodepth][+ax]`, page 2 and up scrolls down one screen
+///   at a time, exposure opens Exposure & Focus, add shows the "+" sheet instead
+///
+/// `+loading` stays in the first moments of a launch, before the cameras are known. `+loads` leaves them after 6 seconds.
 struct ControlsGallery: View {
     let kind: String
     let words: [String]
-    let store: WitnessStore
     let router: WitnessRouter
+    private let appStore: WitnessStore
 
     @State private var isReady = false
+    /// A store no camera reports to, so it stays as staged.
+    @State private var stagedStore: WitnessStore?
+
+    private var store: WitnessStore { stagedStore ?? appStore }
 
     init(kind: String, arg: String?, store: WitnessStore, router: WitnessRouter) {
         self.kind = kind
         words = arg?.split(separator: "+").map(String.init) ?? []
-        self.store = store
+        appStore = store
         self.router = router
     }
 
@@ -39,8 +46,10 @@ struct ControlsGallery: View {
         .task {
             // The simulated camera starts first, so its first reading does not undo these.
             try? await Task.sleep(for: .milliseconds(600))
+            if words.contains("loading") || words.contains("loads") { stagedStore = Self.launching(like: appStore) }
             seed()
             isReady = true
+            if words.contains("loads") { await finishLaunch() }
             // The picker reads the real look library as it opens, so samples go in after that.
             guard words.contains("imports") else { return }
             try? await Task.sleep(for: .milliseconds(800))
@@ -108,7 +117,11 @@ struct ControlsGallery: View {
 
     private var controls: some View {
         scrolled(to: words.lazy.compactMap { Int($0) }.first ?? 1) {
-            ProDrawerView(store: store, router: router, pickingLook: words.contains("look"))
+            if words.contains("add") {
+                AddSheet(store: store, router: router)
+            } else {
+                ProDrawerView(store: store, router: router, pickingLook: words.contains("look"))
+            }
         }
     }
 
@@ -125,7 +138,27 @@ struct ControlsGallery: View {
 
     // MARK: State
 
+    private static func launching(like live: WitnessStore) -> WitnessStore {
+        let store = WitnessStore()
+        store.isSimulated = false
+        store.gear = .empty
+        store.didDiscoverGear = false
+        store.setup = live.setup
+        store.mode = live.mode
+        store.isFront = live.isFront
+        return store
+    }
+
+    /// The cameras are known first, and the first reading follows.
+    private func finishLaunch() async {
+        try? await Task.sleep(for: .seconds(6))
+        store.gear = appStore.gear
+        try? await Task.sleep(for: .seconds(2))
+        store.reading = appStore.reading
+    }
+
     private func seed() {
+        if words.contains("exposure") { router.controlsPath = [.pro] }
         if words.contains("one") { store.backend?.setRecordBothCameras(false) }
         if words.contains("stereo") { store.gear.supportsStereoDepth = true }
         if words.contains("lidaroff") { store.updateSetup { $0.lidar = false } }
