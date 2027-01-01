@@ -111,6 +111,7 @@
 		9B2FFD575E2AC769DED326A1 /* ProjectPrompts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81DCCEAFCF167371CE6CA807 /* ProjectPrompts.swift */; };
 		9B8FCDD0B7233F025ACE5740 /* BoundedRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40740F5CDD307EBB4623E28 /* BoundedRingBuffer.swift */; };
 		9B9C0CFE778980396A6D27B4 /* RideOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7852FF4F797A29BE3389587E /* RideOverlayView.swift */; };
+		9D43CC696989FFE9C86DB350 /* CameraStateCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B18CF7D41F005ECF872112B /* CameraStateCard.swift */; };
 		9D7652859F916B6D237C0EE5 /* Onboarding.metal in Sources */ = {isa = PBXBuildFile; fileRef = F71EC886FE84A0B8CFFE602B /* Onboarding.metal */; };
 		9FA33BEB06D5510A5B36CA7A /* ObjectCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 317AEECF5CF86AE2D9DA698E /* ObjectCaptureEngine.swift */; };
 		A0BC10A530036A56AC9EA129 /* ToolsMenuSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2321568E2E254C49B3942099 /* ToolsMenuSheet.swift */; };
@@ -205,6 +206,7 @@
 		38535C518EE088238E7472E0 /* MetalViewfinderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalViewfinderView.swift; sourceTree = "<group>"; };
 		3AE3D893C7399D823D8E0812 /* StreamingWAVWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingWAVWriter.swift; sourceTree = "<group>"; };
 		3AED4E160140D7ACAC610555 /* TrackingMarkersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackingMarkersView.swift; sourceTree = "<group>"; };
+		3B18CF7D41F005ECF872112B /* CameraStateCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraStateCard.swift; sourceTree = "<group>"; };
 		40807A7A08D5A627E575E2DD /* CalibrationSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalibrationSheetView.swift; sourceTree = "<group>"; };
 		41ED8206046F6B44B578D201 /* DebugGalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugGalleryView.swift; sourceTree = "<group>"; };
 		42B929443937366B9C4179E6 /* MainViewfinderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewfinderView.swift; sourceTree = "<group>"; };
@@ -514,6 +516,7 @@
 			isa = PBXGroup;
 			children = (
 				34B5DBA6A5A32DE53F99559F /* AudioModeStageView.swift */,
+				3B18CF7D41F005ECF872112B /* CameraStateCard.swift */,
 				42B929443937366B9C4179E6 /* MainViewfinderView.swift */,
 				807C67A583174EFB416BF991 /* PrevizOverlay.swift */,
 				C11B76E25791079E7D13DFFF /* ProDrawerView.swift */,
@@ -850,6 +853,7 @@
 				68992A2EC99732BCA8D067D4 /* COLMAPExporter.swift in Sources */,
 				D1E5FD107BF679944300C524 /* CalibrationSheetView.swift in Sources */,
 				01F73674F747BCCD6BD85FA4 /* CameraRefusedView.swift in Sources */,
+				9D43CC696989FFE9C86DB350 /* CameraStateCard.swift in Sources */,
 				695171923718F6CDA45D74BB /* CameraStatus.swift in Sources */,
 				94AA525020D63CF3AE4B07A1 /* ClockSync.swift in Sources */,
 				B75C5815842E31CF438E317F /* ColorPipeline.metal in Sources */,

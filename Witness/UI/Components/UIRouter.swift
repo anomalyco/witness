@@ -228,6 +228,10 @@ final class WitnessRouter {
     var debugGallery: String?
     /// `-prodial <control>[:help]` opens the Pro strip on that dial.
     var debugDial: String?
+    /// `-camerastate starting|slow|stalled` holds that wait. Problems are staged in the store.
+    var debugCameraState: CameraState?
+    /// `-camerastate <name>+open` unfolds the explainer too.
+    var debugOpensExplainers = false
     #endif
     var librarySection: LibrarySection = .projects
     var libraryFilter: LibraryFilter = .all

@@ -843,9 +843,44 @@ struct WitnessApp: App {
             UserDefaults.standard.removeObject(forKey: WitnessRouter.proStripKey)
         }
 
+        if let state = launch.cameraState {
+            // The simulated camera starts first, so it does not undo this.
+            try? await Task.sleep(for: .milliseconds(600))
+            stageCameraState(state)
+        }
+
         if launch.startRecording && !store.phase.isActivelyRecording && !router.showOnboarding {
             try? await Task.sleep(for: .milliseconds(250))
             backend.triggerPrimaryAction()
+        }
+    }
+
+    /// `-camerastate <name>`: a state of `CameraState`, `lighter-one-camera`, `lighter-format`, `lighter-heat`,
+    /// `room-starting`, or `tracked-starting`, which waits for real: spinner, line, then the retry card.
+    /// `+open` after the name unfolds its explainer.
+    @MainActor
+    private func stageCameraState(_ words: String) {
+        let name = words.replacingOccurrences(of: "+open", with: "")
+        router.debugOpensExplainers = name != words
+        if let setup = LighterSetup.sample(name) {
+            store.lighterSetup = setup
+        } else if name == "room-starting" {
+            store.scanSubmode = .room
+            store.mode = .scan
+            store.isRoomScanStarting = true
+        } else if name == "tracked-starting" {
+            // Held, because every restart of the simulated camera ends it.
+            Task { @MainActor in
+                while !Task.isCancelled {
+                    if !store.isTrackedPreviewStarting { store.isTrackedPreviewStarting = true }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        } else if case .problem(let problem) = CameraState.sample(name) {
+            store.sessionProblem = problem
+        } else if let wait = CameraState.sample(name) {
+            router.debugCameraState = wait
+            store.isTrackedPreviewStarting = true
         }
     }
 

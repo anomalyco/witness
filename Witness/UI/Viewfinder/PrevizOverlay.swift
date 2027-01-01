@@ -98,6 +98,7 @@ private struct PrevizFloorGrid: View {
 struct PrevizToggle: View {
     let isOn: Bool
     let isStarting: Bool
+    let isAvailable: Bool
     let action: () -> Void
 
     var body: some View {
@@ -119,12 +120,15 @@ struct PrevizToggle: View {
             }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(isOn ? AnyShapeStyle(WT.base) : AnyShapeStyle(.primary))
+            // On the label, because a glass container draws its glass at full strength whatever the button's opacity.
+            .opacity(isAvailable ? 1 : 0.4)
             .frame(minHeight: 36)
             .glassEffect(isOn ? .regular.tint(WT.ink).interactive() : WT.interactiveGlass, in: .capsule)
             .frame(minWidth: WT.hitMin, minHeight: WT.hitMin, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!isAvailable)
         .accessibilityLabel("Previz")
         .accessibilityValue(isStarting ? "Starting" : (isOn ? "On" : "Off"))
         .accessibilityHint("Pins markers in the room, over the picture")

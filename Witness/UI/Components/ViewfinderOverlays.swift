@@ -1374,6 +1374,8 @@ struct LastTakeOnionSkin: View {
 
 struct SurveyOverlayView: View {
     let store: WitnessStore
+    /// Markers and the crosshair belong to the picture, so they go when it does.
+    let isPictureReady: Bool
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1396,19 +1398,21 @@ struct SurveyOverlayView: View {
         let survey = store.survey
 
         ZStack {
-            SurveyMarkersView(
-                survey: survey,
-                imperial: useImperial,
-                filledAspect: store.isSimulated ? nil : store.activePreviewAspect,
-                previewsNextPoint: true
-            )
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-
-            SurveyReticle(survey: survey, imperial: useImperial)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if isPictureReady {
+                SurveyMarkersView(
+                    survey: survey,
+                    imperial: useImperial,
+                    filledAspect: store.isSimulated ? nil : store.activePreviewAspect,
+                    previewsNextPoint: true
+                )
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
+
+                SurveyReticle(survey: survey, imperial: useImperial)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
 
             GeometryReader { geo in
                 let isWide = geo.size.width >= 600

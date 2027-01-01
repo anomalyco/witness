@@ -399,6 +399,8 @@ struct ViewfinderMessage: Equatable {
     var actionID: String? = nil
     /// Goes away by itself, or with a tap.
     var isTemporary = false
+    /// How long it stays when nobody taps it.
+    var seconds: Double = 4
 }
 
 struct MessagePill: View {
@@ -434,7 +436,7 @@ struct MessagePill: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier(id == "retry_session" ? "vf.session_retry" : "vf.message_action")
+                .accessibilityIdentifier("vf.message_action")
             }
         }
         .font(.subheadline.weight(.medium))
@@ -449,7 +451,7 @@ struct MessagePill: View {
         .task(id: message.id) {
             guard message.isTemporary else { return }
             AccessibilityNotification.Announcement(message.text).post()
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: .seconds(message.seconds))
             if !Task.isCancelled { onDismiss() }
         }
     }
@@ -1033,7 +1035,8 @@ struct RecordButton: View {
         case stop
         /// Everything is captured; the next press finishes.
         case finish
-        case wait(label: String)
+        /// Disabled. Without a spinner when nothing is on its way.
+        case wait(label: String, isWorking: Bool = true)
     }
 
     let look: Look
@@ -1060,6 +1063,11 @@ struct RecordButton: View {
         return false
     }
 
+    private var isSpinning: Bool {
+        if case .wait(_, let isWorking) = look { return isWorking }
+        return false
+    }
+
     private var coreColor: Color {
         switch look {
         case .record, .stop: WT.tally
@@ -1074,7 +1082,7 @@ struct RecordButton: View {
         case .photo, .photoProgress: "Take photo"
         case .stop: "Stop"
         case .finish: "Finish"
-        case .wait(let label): label
+        case .wait(let label, _): label
         }
     }
 
@@ -1103,7 +1111,7 @@ struct RecordButton: View {
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.black)
                 }
-                if isWaiting {
+                if isSpinning {
                     ProgressView()
                         .tint(.white)
                 }
@@ -1214,6 +1222,8 @@ struct ShutterDockView: View {
     let store: WitnessStore
     let router: WitnessRouter
     let isVertical: Bool
+    /// A card over the picture says what is wrong.
+    let isCameraDown: Bool
     let onToggleRide: () -> Void
 
     @State private var showPreparingSpinner = false
@@ -1228,8 +1238,18 @@ struct ShutterDockView: View {
     }
 
     private var isSessionPreparing: Bool {
-        store.phase == .idle && !store.isSessionReady && store.sessionError == nil
-            && !store.isSimulated && !isAudioStep
+        guard store.phase == .idle, !isShutterOff, !isAudioStep else { return false }
+        if store.isTrackedPreviewStarting || store.isObjectScanStarting { return true }
+        return !store.isSessionReady && !store.isSimulated
+    }
+
+    /// A scan that is already running can still be stopped and saved.
+    private var isShutterOff: Bool {
+        guard isCameraDown, !isAudioStep, !store.vfIsNativeScanActive else { return false }
+        switch store.phase {
+        case .idle, .between: return true
+        default: return false
+        }
     }
 
     private var isLightComplete: Bool {
@@ -1251,7 +1271,7 @@ struct ShutterDockView: View {
         case .capturingPhoto(let fraction, _):
             return .photoProgress(store.vfIsLightProbe ? store.hdriProgress.coverageFraction : fraction)
         case .between:
-            return .record
+            return isShutterOff ? .wait(label: "Camera not ready", isWorking: false) : .record
         case .idle:
             return idleLook
         }
@@ -1260,6 +1280,7 @@ struct ShutterDockView: View {
     private var idleLook: RecordButton.Look {
         if isAudioStep { return audioLook }
         if isPhotoMode && store.hdriProgress.isStitching { return .wait(label: "Working") }
+        if isShutterOff { return .wait(label: "Camera not ready", isWorking: false) }
         if store.mode == .scan, store.scanSubmode == .room, store.isRoomScanStarting {
             return .wait(label: "Starting the room scan")
         }
@@ -1293,7 +1314,7 @@ struct ShutterDockView: View {
     }
 
     private var isShutterDisabled: Bool {
-        if isSessionPreparing { return true }
+        if isSessionPreparing || isShutterOff { return true }
         guard store.phase == .idle, store.mode == .scan else { return false }
         if !store.gear.supports(store.scanSubmode) { return true }
         return store.scanSubmode == .object
@@ -1383,7 +1404,13 @@ struct ShutterDockView: View {
         case .idle, .preparing, .saving, .processing:
             if store.vfIsNativeScanActive {
                 GlassTextButton(title: "Cancel", id: isRoomScanOpen ? "roomplan.cancel" : "obj.cancel") {
-                    if isRoomScanOpen { store.backend?.roomPlanCancel() } else { store.backend?.objectCaptureCancel() }
+                    if isRoomScanOpen {
+                        store.backend?.roomPlanCancel()
+                        // Room has no picture of its own between scans, so staying would leave a black screen.
+                        if store.toolCapture == .roomScan { store.backend?.endToolCapture() }
+                    } else {
+                        store.backend?.objectCaptureCancel()
+                    }
                 }
             } else if store.vfIsLightSessionOpen {
                 lightCancelButton.disabled(store.phase != .idle)

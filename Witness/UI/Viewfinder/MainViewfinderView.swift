@@ -13,9 +13,15 @@ struct MainViewfinderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var liveFrameAspect: CGFloat?
     @State private var hasPrimaryLiveFrame: Bool = false
-    @State private var showTransitionSpinner: Bool = false
-    @State private var showFrameStallRetry: Bool = false
+    /// How far the wait for a picture has come. nil for the first moment, which shows only the blur.
+    @State private var waiting: CameraState?
     @State private var transitionRetryNonce: Int = 0
+    /// Follows `store.sessionProblem` a moment later, so one that clears at once is never drawn.
+    @State private var shownProblem: SessionProblem?
+    /// News about a lighter setup, until it is read or the next recording starts.
+    @State private var lighterNotice: LighterSetup?
+    @State private var lastLighterLine: String?
+    @State private var explainedLighterSetup: LighterSetup?
     @State private var pipCorner: PiPCorner = .topTrailing
     @GestureState private var pipDragOffset: CGSize = .zero
     @State private var isPhonePiPSwapped: Bool = false
@@ -213,7 +219,7 @@ struct MainViewfinderView: View {
 
                 Group {
                     if isRulerOpen {
-                        SurveyOverlayView(store: store) {
+                        SurveyOverlayView(store: store, isPictureReady: !isPictureCovered) {
                             store.backend?.setSurveyActive(false)
                         }
                     } else if isLandscape {
@@ -279,6 +285,16 @@ struct MainViewfinderView: View {
             .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.postTakeBanner)
         }
         .task(id: autoShot) { await shootWhenAligned(autoShot) }
+        .task(id: store.sessionProblem) { await followProblem(store.sessionProblem) }
+        .onChange(of: cameraState?.name) { _, name in
+            if name != nil { explainedLighterSetup = nil }
+        }
+        .onChange(of: runningLighterLine, initial: true) { _, line in noteLighterSetup(line) }
+        .onChange(of: isCapturing) { _, capturing in
+            guard capturing else { return }
+            lighterNotice = nil
+            explainedLighterSetup = nil
+        }
         .onChange(of: store.previzActive) { _, isOn in
             withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
                 showsPrevizNote = isOn && store.recordsBothCameras
@@ -486,6 +502,7 @@ struct MainViewfinderView: View {
                         store: store,
                         router: router,
                         isVertical: false,
+                        isCameraDown: problem != nil,
                         onToggleRide: toggleRide
                     )
                     .frame(height: Self.dockHeight)
@@ -585,6 +602,7 @@ struct MainViewfinderView: View {
                     store: store,
                     router: router,
                     isVertical: true,
+                    isCameraDown: problem != nil,
                     onToggleRide: toggleRide
                 )
             }
@@ -691,22 +709,12 @@ struct MainViewfinderView: View {
 
     /// One line at a time: errors, then news about what just happened, then warnings, then hints.
     private var message: ViewfinderMessage? {
-        if let error = store.sessionError, !error.isEmpty {
-            return ViewfinderMessage(
-                id: "session",
-                text: error,
-                tone: .error,
-                actionLabel: "Retry",
-                actionID: "retry_session"
-            )
-        }
-        if let error = captureError {
-            return ViewfinderMessage(id: "capture", text: error, tone: .error)
-        }
+        if let captureMessage { return captureMessage }
         // RootView shows toasts over sheets, so this one waits its turn.
         if let toast = store.statusToast, !toast.isEmpty, router.activeSheet == nil, router.activeCover == nil {
             return ViewfinderMessage(id: "toast_\(toast)", text: toast, isTemporary: true)
         }
+        if let lighterMessage { return lighterMessage }
         if let warning { return warning }
         guard !isChromeHidden else { return nil }
         if case .between(let prompt) = store.phase, !prompt.isEmpty {
@@ -724,19 +732,35 @@ struct MainViewfinderView: View {
         return nil
     }
 
-    private var captureError: String? {
+    private var captureMessage: ViewfinderMessage? {
         guard store.mode == .scan else { return nil }
-        let error = switch store.scanSubmode {
-        case .room: store.roomPlan.errorMessage
-        case .object: store.objectCapture.errorMessage
-        case .lidar, .face: String?.none
+        let (text, isSaved): (String?, Bool) = switch store.scanSubmode {
+        case .room: (store.roomPlan.errorMessage, store.roomPlan.stage == .completed)
+        case .object: (store.objectCapture.errorMessage, store.objectCapture.stage == .completed)
+        case .lidar, .face: (nil, false)
         }
-        return error?.isEmpty == false ? error : nil
+        guard let text, !text.isEmpty else { return nil }
+        // A finished scan is saved. What it says then is a note about how.
+        return ViewfinderMessage(id: "capture", text: text, tone: isSaved ? .warning : .error)
+    }
+
+    private var lighterMessage: ViewfinderMessage? {
+        guard let lighterNotice, lighterNotice.line == store.lighterSetup?.line, store.vfIsFilmMode, !isCapturing,
+              problem == nil, explainedLighterSetup == nil,
+              router.activeSheet == nil, router.activeCover == nil else { return nil }
+        return ViewfinderMessage(
+            id: Self.lighterMessageID,
+            text: lighterNotice.line,
+            actionLabel: "Why?",
+            actionID: Self.lighterMessageID,
+            isTemporary: true,
+            seconds: 8
+        )
     }
 
     private var warning: ViewfinderMessage? {
         let telemetry = store.telemetry
-        if telemetry.thermalLevel >= 3 {
+        if telemetry.thermalLevel >= 3, problem?.kind != .tooHot {
             return ViewfinderMessage(id: "hot", text: "iPhone is too hot. Recording may stop.", tone: .warning)
         }
         if store.phase == .recording, telemetry.liveMainDrops > 0 {
@@ -769,7 +793,11 @@ struct MainViewfinderView: View {
             }
             if let message {
                 MessagePill(message: message, onAction: handleMessageAction) {
-                    if store.statusToast == message.text { store.statusToast = nil }
+                    if message.id == Self.lighterMessageID {
+                        lighterNotice = nil
+                    } else if store.statusToast == message.text {
+                        store.statusToast = nil
+                    }
                 }
             } else if let target = store.appendTarget, isIdleChrome {
                 AppendTargetChip(title: target.displayTitle(for: store.setupMode)) {
@@ -801,11 +829,12 @@ struct MainViewfinderView: View {
 
     /// The plain sentence for the current mode, when nothing is running.
     private var quietLine: String? {
-        guard isIdleChrome else { return nil }
+        // A card over the picture already says what matters.
+        guard isIdleChrome, cameraState?.card == nil else { return nil }
         if isPrevizOn { return showsPrevizNote && previzLine == nil ? Self.previzNote : nil }
         if store.mode == .scan {
             if store.scanSubmode == .room {
-                if store.isRoomScanStarting { return nil }
+                if store.isRoomScanStarting { return "Starting the room scan" }
                 if store.roomCaptureView == nil, store.gear.supports(.room) { return "Press record to scan the room" }
             }
             return store.scanSubmode.viewfinderLine
@@ -891,7 +920,11 @@ struct MainViewfinderView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 10) {
                     if showsPrevizToggle {
-                        PrevizToggle(isOn: store.previzActive, isStarting: store.previzStarting) {
+                        PrevizToggle(
+                            isOn: store.previzActive,
+                            isStarting: store.previzStarting,
+                            isAvailable: canTogglePreviz
+                        ) {
                             store.backend?.setPreviz(!store.previzActive)
                         }
                         .layoutPriority(1)
@@ -1020,8 +1053,11 @@ struct MainViewfinderView: View {
         if !scopeActive {
             cfg.scope = .off
         }
-        cfg.holdLastFrame = !store.isSimulated && !isPreviewPaused && store.sessionError == nil && expectsMetalLiveFrame
-        let transitioning = isPreviewTransitioning
+        cfg.holdLastFrame = !store.isSimulated && !isPreviewPaused && expectsMetalLiveFrame
+        let isCovered = isPictureCovered
+        let isExpected = isPictureExpected
+        let state = cameraState
+        let hasCard = state?.card != nil
         let script = prompterInsets(isLandscape: isLandscape)
 
         return ZStack {
@@ -1029,20 +1065,15 @@ struct MainViewfinderView: View {
             ZStack {
                 ZStack {
                     activePreviewSurface(config: cfg, enableScope: scopeActive)
-                        .overlay { Color.black.opacity(transitioning ? 0.24 : 0) }
+                        .overlay { Color.black.opacity(isCovered ? coverDim(for: state) : 0) }
 
-                    if isCleanPlate && !isRulerOpen && !transitioning {
+                    if isCleanPlate && !isRulerOpen && !isCovered {
                         LastTakeOnionSkin(store: store)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
                     }
 
                     edgeScrims(spec.scrim)
-
-                    if transitioning {
-                        waitingForPicture
-                            .transition(.opacity)
-                    }
 
                     if showsCinemaOverlays && store.vfIsFilmMode {
                         let sc = store.setup.screen
@@ -1059,7 +1090,7 @@ struct MainViewfinderView: View {
                         }
                     }
 
-                    if isPrevizOn && !transitioning {
+                    if isPrevizOn && !isCovered {
                         PrevizOverlay(survey: store.survey, showsReticle: isIdleChrome)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
@@ -1067,7 +1098,8 @@ struct MainViewfinderView: View {
                     }
 
                     // The Previz crosshair uses the same spot.
-                    if store.setup.screen.level && !spec.isShrunk && !isRulerOpen && !(isPrevizOn && isIdleChrome) {
+                    if store.setup.screen.level && state == nil && !spec.isShrunk && !isRulerOpen
+                        && !(isPrevizOn && isIdleChrome) {
                         HorizonLevelOverlay(
                             meterHub: store.meterHub,
                             fallbackPitch: store.telemetry.pitchDeg,
@@ -1077,18 +1109,18 @@ struct MainViewfinderView: View {
                         )
                     }
 
-                    if spec.allowFocus && !isUsingNativeARHost && store.phase != .scanning && !showFrameStallRetry {
+                    if spec.allowFocus && !isUsingNativeARHost && store.phase != .scanning && store.isSessionReady && !isCovered {
                         focusOverlay(imageRect: imageRect, visibleSize: fitted.size)
                     }
                 }
                 .frame(width: fitted.width, height: fitted.height)
-                .animation(WT.motion(.easeOut(duration: 0.14), reduce: reduceMotion), value: transitioning)
-                .animation(WT.motion(.easeOut(duration: 0.16), reduce: reduceMotion), value: showTransitionSpinner)
-                .task(id: "\(transitioning)-\(transitionRetryNonce)") {
-                    await watchTransition(transitioning)
+                .animation(WT.motion(.easeOut(duration: 0.14), reduce: reduceMotion), value: isCovered)
+                .animation(WT.motion(.easeOut(duration: 0.16), reduce: reduceMotion), value: state?.name)
+                .task(id: "\(isExpected)-\(transitionRetryNonce)") {
+                    await watchTransition(isExpected)
                 }
 
-                if !spec.isShrunk && !isRulerOpen {
+                if !spec.isShrunk && !isRulerOpen && !hasCard {
                     if store.vfIsLightProbe {
                         // Centred on the picture itself; the insets only mark where dots would hide under a bar.
                         HDRIGuideOverlay(progress: store.hdriProgress, insets: insets)
@@ -1098,7 +1130,7 @@ struct MainViewfinderView: View {
                     }
                 }
 
-                if showsCinemaOverlays && store.setup.screen.scope != .off && !spec.isShrunk {
+                if showsCinemaOverlays && store.setup.screen.scope != .off && !spec.isShrunk && !hasCard {
                     ScopeOverlayView(
                         scopeBox: router.scopeBox,
                         mode: store.setup.screen.scope,
@@ -1113,7 +1145,8 @@ struct MainViewfinderView: View {
                     .padding(insets)
                 }
 
-                if showPiP && !spec.isShrunk && !(showsPrompter && prompterControls.wrappedValue) {
+                if showPiP && !hasCard && state != .slow && !spec.isShrunk
+                    && !(showsPrompter && prompterControls.wrappedValue) {
                     let pip = isLandscape ? CGSize(width: 136, height: 78) : CGSize(width: 96, height: 148)
                     // The transient post-take toast isn't included in bottomStackHeight.
                     let toastHeight: CGFloat = showsPrompter && isIdleChrome && store.postTakeBanner != nil ? 100 : 0
@@ -1150,6 +1183,12 @@ struct MainViewfinderView: View {
             .position(x: fitted.midX, y: fitted.midY)
         }
         .frame(width: container.width, height: container.height)
+        .overlay {
+            let area = stateArea(in: container, picture: fitted, insets: insets, script: script, isLandscape: isLandscape)
+            stateLayer(state, space: area.size)
+                .frame(width: area.width, height: area.height)
+                .position(x: area.midX, y: area.midY)
+        }
     }
 
     /// Soft black at the picture's edges, so white text and clear glass read over a bright window.
@@ -1179,44 +1218,124 @@ struct MainViewfinderView: View {
         .accessibilityHidden(true)
     }
 
-    private var waitingForPicture: some View {
-        VStack(spacing: 14) {
-            if showFrameStallRetry {
-                Text("The camera is taking longer than usual")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                Button("Try Again") {
-                    showFrameStallRetry = false
-                    transitionRetryNonce &+= 1
-                    store.backend?.retrySession()
-                }
-                .buttonStyle(.glass)
-                .controlSize(.large)
-                .accessibilityIdentifier("vf.session_retry")
-            } else if showTransitionSpinner {
-                ProgressView()
-                    .tint(.white)
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(showFrameStallRetry)
+    /// The part of the stage that no bar or panel covers.
+    private func stateArea(
+        in container: CGSize,
+        picture: CGRect,
+        insets: EdgeInsets,
+        script: EdgeInsets,
+        isLandscape: Bool
+    ) -> CGRect {
+        // Without a panel, the black beside a narrow picture is free too.
+        let reach = router.isControlsOpen ? 0 : max(0, picture.minX)
+        let left = picture.minX - reach + insets.leading + script.leading
+        let right = picture.maxX + reach - insets.trailing - script.trailing
+        // Landscape has no height to spare, so the card starts below the message there.
+        let top = picture.minY + insets.top + script.top + (isLandscape && !isMessageSlotEmpty ? WT.hitMin + 8 : 0)
+        var bottom = picture.maxY - insets.bottom
+        // Portrait Controls is a sheet over the lower half.
+        if router.isControlsOpen, !isLandscape { bottom = min(bottom, container.height * 0.5) }
+        return CGRect(x: left, y: top, width: max(160, right - left), height: max(140, bottom - top))
     }
 
-    /// Quick switches show only the blur. A spinner follows, then a way to retry.
-    private func watchTransition(_ transitioning: Bool) async {
-        guard transitioning else {
-            showTransitionSpinner = false
-            showFrameStallRetry = false
+    private func stateLayer(_ state: CameraState?, space: CGSize) -> some View {
+        ZStack {
+            if let card = state?.card {
+                CameraStateCard(content: card, space: space, isExplained: opensExplainers, onAction: retryCamera)
+                    .id(card.name)
+                    .transition(.softReplace(reduceMotion: reduceMotion))
+            } else if let state {
+                CameraWaitingView(state: state, showsLine: !store.isRoomScanStarting)
+                    .transition(.opacity)
+            } else if let explainedLighterSetup {
+                // The picture is live here, so a tap beside the card only closes it.
+                Color.clear
+                    .contentShape(.rect)
+                    .onTapGesture { closeLighterSetup() }
+                    .accessibilityHidden(true)
+                CameraStateCard(content: .init(explainedLighterSetup), space: space, onAction: closeLighterSetup)
+                    // Nothing dims a live picture behind it.
+                    .background(.black.opacity(0.4), in: .rect(cornerRadius: 28))
+                    .transition(.softReplace(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(WT.motion(WT.unfold, reduce: reduceMotion), value: state)
+        .animation(WT.motion(WT.unfold, reduce: reduceMotion), value: explainedLighterSetup)
+    }
+
+    /// Dark enough for white text when there is text, and a light touch for a quick switch.
+    private func coverDim(for state: CameraState?) -> Double {
+        // The system's own scan views cannot be blurred.
+        if isUsingNativeARHost { return 0.7 }
+        return state == nil || state == .starting ? 0.24 : 0.5
+    }
+
+    private func retryCamera() {
+        #if DEBUG || targetEnvironment(simulator)
+        endStagedWait()
+        #endif
+        waiting = .starting
+        transitionRetryNonce &+= 1
+        store.backend?.retrySession()
+    }
+
+    /// Quick switches show only the blur. A spinner follows, then a line of text, then a way to retry.
+    private func watchTransition(_ isExpected: Bool) async {
+        guard isExpected else {
+            // A spinner on screen stays until the card takes its place, and comes back when the card goes.
+            waiting = store.sessionProblem != nil && waiting != nil ? .starting : nil
             return
         }
-        try? await Task.sleep(for: .milliseconds(350))
-        guard !Task.isCancelled, isPreviewTransitioning else { return }
-        showTransitionSpinner = true
-        try? await Task.sleep(for: .seconds(max(1.0, SessionCoordinator.defaultWatchdogTimeoutSeconds - 0.35)))
-        guard !Task.isCancelled, isPreviewTransitioning, store.sessionError == nil else { return }
-        showFrameStallRetry = true
+        let steps: [(pause: Double, next: CameraState)] = [
+            (0.35, .starting),
+            (2.15, .slow),
+            (max(1, SessionCoordinator.defaultWatchdogTimeoutSeconds - 2.5), .stalled),
+        ]
+        for step in steps {
+            try? await Task.sleep(for: .seconds(step.pause))
+            // Also covers a sleep that ends just before its cancellation arrives.
+            guard !Task.isCancelled, isPreviewTransitioning, !isPreviewPaused, store.sessionProblem == nil else { return }
+            waiting = step.next
+        }
+    }
+
+    private func followProblem(_ problem: SessionProblem?) async {
+        if problem != nil, shownProblem == nil {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+        }
+        shownProblem = problem
+    }
+
+    // MARK: - Lighter Setup
+
+    private static let lighterMessageID = "lighter_setup"
+
+    /// What a running camera films with when it is lighter than chosen. Empty when it runs as chosen, and nil
+    /// while it starts or does another job, so coming back to the same setup is not news.
+    private var runningLighterLine: String? {
+        guard store.isSessionReady, store.vfIsFilmMode, !store.previzActive, !store.survey.active else { return nil }
+        return store.lighterSetup?.line ?? ""
+    }
+
+    private func noteLighterSetup(_ line: String?) {
+        guard let line, line != lastLighterLine else { return }
+        lastLighterLine = line
+        lighterNotice = line.isEmpty ? nil : store.lighterSetup
+        explainedLighterSetup = opensExplainers ? lighterNotice : nil
+    }
+
+    /// Only ever true while a screenshot is staged.
+    private var opensExplainers: Bool {
+        #if DEBUG || targetEnvironment(simulator)
+        router.debugOpensExplainers
+        #else
+        false
+        #endif
+    }
+
+    private func closeLighterSetup() {
+        explainedLighterSetup = nil
     }
 
     private func focusOverlay(imageRect: CGRect, visibleSize: CGSize) -> some View {
@@ -1308,12 +1427,48 @@ struct MainViewfinderView: View {
         return true
     }
 
+    /// The camera is meant to run and there is no live picture from it yet.
     private var isPreviewTransitioning: Bool {
-        guard !store.isSimulated, !isAudioStage, !isUsingNativeARHost, store.sessionError == nil else {
-            return false
-        }
+        // These previews are on screen, black, before their first frame.
+        if store.isTrackedPreviewStarting || store.isObjectScanStarting { return true }
+        guard !store.isSimulated, !isAudioStage, !isUsingNativeARHost else { return false }
         if !store.isSessionReady { return true }
         return expectsMetalLiveFrame && !hasPrimaryLiveFrame
+    }
+
+    /// False while a sheet or another app has the camera stopped on purpose, so that time never counts as a stall.
+    private var isPictureExpected: Bool {
+        isPreviewTransitioning && !isPreviewPaused && scenePhase == .active && store.sessionProblem == nil
+    }
+
+    /// Goes the moment the store's problem does.
+    private var problem: SessionProblem? { store.sessionProblem == nil ? nil : shownProblem }
+
+    private var isPictureCovered: Bool { isPreviewTransitioning || problem != nil }
+
+    /// What the picture area says in place of a live picture. nil while the picture is fine, or only blurred.
+    private var cameraState: CameraState? {
+        if let problem { return .problem(problem) }
+        #if DEBUG || targetEnvironment(simulator)
+        if let staged = router.debugCameraState { return staged }
+        #endif
+        guard isPreviewTransitioning, !isPreviewPaused, scenePhase == .active else { return nil }
+        return waiting
+    }
+
+    #if DEBUG || targetEnvironment(simulator)
+    private func endStagedWait() {
+        guard router.debugCameraState != nil else { return }
+        router.debugCameraState = nil
+        store.isTrackedPreviewStarting = false
+    }
+    #endif
+
+    /// The switch does nothing until the camera runs. Once on, it can be turned off over a problem too.
+    private var canTogglePreviz: Bool {
+        if store.previzStarting { return true }
+        guard store.isSessionReady else { return false }
+        return store.previzActive || (problem == nil && !isPreviewTransitioning)
     }
 
     @ViewBuilder
@@ -1341,7 +1496,7 @@ struct MainViewfinderView: View {
                 }
             )
             // While cameras switch, the last frame stays on screen, blurred.
-            .blur(radius: isPreviewTransitioning ? 24 : 0, opaque: true)
+            .blur(radius: isPictureCovered ? 24 : 0, opaque: true)
             .accessibilityHidden(true)
         }
     }
@@ -1457,7 +1612,9 @@ struct MainViewfinderView: View {
 
     private func handleMessageAction(_ id: String) {
         switch id.lowercased() {
-        case "retry_session": store.backend?.retrySession()
+        case Self.lighterMessageID:
+            explainedLighterSetup = lighterNotice
+            lighterNotice = nil
         case "settings", "open_settings": WT.openAppSettings()
         case "audio", "mic": router.openSheet(.audio)
         case "flicker": router.openSheet(.flicker)
