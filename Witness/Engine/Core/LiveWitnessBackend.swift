@@ -2686,9 +2686,11 @@ final class LiveWitnessBackend: WitnessBackend {
         sessionSubmitQueue.append(op)
         guard !isDrainingSessionSubmit else { return }
         isDrainingSessionSubmit = true
-        // Retain self while draining so queued continuations can never be leaked.
-        Task { @MainActor in
+        // Keep the backend alive to submit every waiter. A final stop can outlive its store.
+        Task { @MainActor [weak store] in
             await self.drainSessionSubmitQueue()
+            guard self.inFlightSessionTarget != .none, let store, store.sessionOwner == .none else { return }
+            self.reconcileIfStranded()
         }
     }
 
@@ -2722,7 +2724,6 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         isDrainingSessionSubmit = false
-        if store.sessionOwner == .none, inFlightSessionTarget != .none { reconcileIfStranded() }
     }
 
     // Keep both attempts inside the same cancellable coordinator task and watchdog. This
@@ -4350,6 +4351,10 @@ final class LiveWitnessBackend: WitnessBackend {
                     b.didCompleteSharedSpaceTake = prevSharedSpaceDone
                 }
                 self.activePartKind = nil
+                // Leaving Previz can apply a queued modal pause synchronously. Judge the
+                // recording failure before that pause changes the camera's foreground state.
+                let reportFailure = !isCancel && !Task.isCancelled
+                    && self.backgroundGeneration == backgroundGen && self.sessionIsForeground
                 if self.store.previzActive {
                     // Previz cannot be between scan-first steps. Honor a queued modal before reopening.
                     self.store.phase = .idle
@@ -4374,7 +4379,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     }
                 } else {
                     self.store.phase = (hadExistingBundle && self.isScanFirstFlow) ? .between(prompt: "Ready for take") : .idle
-                    if !isCancel, !Task.isCancelled, self.backgroundGeneration == backgroundGen, self.sessionIsForeground {
+                    if reportFailure {
                         self.store.showToast("Could not start recording: \(error.localizedDescription)")
                     }
                     self.pumpAutoSaveQueue()
@@ -8847,16 +8852,18 @@ final class LiveWitnessBackend: WitnessBackend {
 
         let previous = needsExact ? nil : cached
         isSamplingStorageTelemetry = true
-        Task.detached(priority: .utility) { [weak self] in
+        // A stop requests one last reading. Its cleanup can keep the backend alive past the store.
+        Task.detached(priority: .utility) { [weak self, weak store] in
             let fresh = StorageManager.telemetryCapacity(of: sampleURL, previous: previous, policy: policy)
             let externalMissing = activeExternalURL.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
-            await MainActor.run { [weak self] in
-                guard let self else { return }
+            await MainActor.run { [weak self, weak store] in
+                guard let self, store != nil else { return }
                 self.isSamplingStorageTelemetry = false
                 if externalMissing, let extURL = activeExternalURL,
                    let cur = self.activeBundle, cur.isExternal, Self.sameBundleURL(cur.url, extURL),
                    !self.isStopping {
-                    Task { @MainActor [weak self] in
+                    Task { @MainActor [weak self, weak store] in
+                        guard store != nil else { return }
                         await self?.stopActiveCaptureAndFinalize(reason: "External drive disconnected", forceCloseBundle: true)
                     }
                     return
