@@ -69,6 +69,51 @@ struct ContractSmokeTests {
         #expect(capped.free == 70_250_000_000)
     }
 
+    @Test("Recording accepts coarse capacity steps above 40 GB and preserves the gain cap and guard bands")
+    func recordingKeepReference() throws {
+        let recording = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000, keepReference: true)
+        let idle = StorageManager.CapacityPolicy(bytesPerSecond: 20_000_000, stopBytes: 900_000_000, keepReference: false)
+        let exact = StorageManager.CapacitySample(
+            free: 45_000_000_000, total: 128_000_000_000, source: .exact, sampledAt: 100,
+            reference: ("disk", 43_000_000_000, 45_000_000_000, 100)
+        )
+        let written = try #require(exact.estimateIfSafe(
+            standard: 42_900_000_000, total: exact.total, volume: "disk", now: 700, policy: recording
+        ))
+        #expect(written.free == 44_900_000_000)
+        #expect(exact.estimateIfSafe(
+            standard: 42_900_000_000, total: exact.total, volume: "disk", now: 700, policy: idle
+        ) == nil)
+        let rise = try #require(written.estimateIfSafe(
+            standard: 43_309_600_000, total: exact.total, volume: "disk", now: 701, policy: recording
+        ))
+        #expect(rise.free == 45_250_000_000)
+
+        let boundary = StorageManager.CapacitySample(
+            free: 40_409_600_000, total: exact.total, source: .exact, sampledAt: 100,
+            reference: ("disk", 40_409_600_000, 40_409_600_000, 100)
+        )
+        #expect(boundary.estimateIfSafe(
+            standard: 40_000_000_000, total: exact.total, volume: "disk", now: 700, policy: recording
+        ) == nil)
+
+        let nearWarning = StorageManager.CapacitySample(
+            free: 10_000_000_000, total: exact.total, source: .exact, sampledAt: 100,
+            reference: ("disk", 5_350_000_000, 10_000_000_000, 100)
+        )
+        #expect(nearWarning.estimateIfSafe(
+            standard: 5_250_000_000, total: exact.total, volume: "disk", now: 700, policy: recording
+        ) == nil)
+        let fast = StorageManager.CapacityPolicy(bytesPerSecond: 300_000_000, stopBytes: 6_500_000_000, keepReference: true)
+        let nearStop = StorageManager.CapacitySample(
+            free: 10_000_000_000, total: exact.total, source: .exact, sampledAt: 100,
+            reference: ("disk", 9_600_000_000, 10_000_000_000, 100)
+        )
+        #expect(nearStop.estimateIfSafe(
+            standard: 9_500_000_000, total: exact.total, volume: "disk", now: 700, policy: fast
+        ) == nil)
+    }
+
     @Test("Volume replacement, a missing identifier and abrupt changes require exact capacity")
     func capacityInvalidation() {
         let sample = StorageManager.CapacitySample(
