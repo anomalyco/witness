@@ -534,56 +534,65 @@ private struct QualityRow: View {
     }
 
     var body: some View {
-        if !store.didDiscoverGear {
-            LabeledContent("Quality") { LoadingValue(title: "Quality") }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Quality, loading")
-        } else if let previz {
+        let isLoading = !store.didDiscoverGear
+        if !isLoading, let previz {
             ExplainedRow(title: "Quality", detail: "Previz can’t film \(previz.waiting)") {
                 Text(previz.filming)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Quality, \(previz.filming)")
             }
-        } else if saved.isEmpty {
-            VideoQualityMenu(store: store)
-                .foregroundStyle(.primary)
         } else {
+            // One row from the start, so its name stays put while the value arrives.
             Menu {
-                Section {
-                    ForEach(VideoQualityPreset.allCases) { preset in
-                        Button {
-                            store.selectVideoQuality(preset)
-                        } label: {
-                            if title == preset.label { Image(systemName: "checkmark") }
-                            Text(preset.label)
-                            Text(preset.detail(tracked: !store.setup.beside))
+                // Empty until the cameras are known, so no preset is ever matched to an unknown iPhone.
+                if !isLoading {
+                    Section {
+                        ForEach(VideoQualityPreset.allCases) { preset in
+                            Button {
+                                store.selectVideoQuality(preset)
+                            } label: {
+                                if title == preset.label { Image(systemName: "checkmark") }
+                                Text(preset.label)
+                                Text(preset.detail(tracked: !store.setup.beside))
+                            }
                         }
                     }
-                }
-                Section("Saved") {
-                    ForEach(saved) { way in
-                        Button {
-                            open(way)
-                        } label: {
-                            if way.id == store.ways.chosen, !store.hasProChanges { Image(systemName: "checkmark") }
-                            Text(way.name)
+                    if !saved.isEmpty {
+                        Section("Saved") {
+                            ForEach(saved) { way in
+                                Button {
+                                    open(way)
+                                } label: {
+                                    if way.id == store.ways.chosen, !store.hasProChanges { Image(systemName: "checkmark") }
+                                    Text(way.name)
+                                }
+                            }
                         }
-                    }
-                }
-                Menu("Delete Saved Settings", systemImage: "trash") {
-                    ForEach(saved) { way in
-                        Button(way.name, role: .destructive) { delete(way) }
+                        Menu("Delete Saved Settings", systemImage: "trash") {
+                            ForEach(saved) { way in
+                                Button(way.name, role: .destructive) { delete(way) }
+                            }
+                        }
                     }
                 }
             } label: {
                 LabeledContent("Quality") {
-                    HStack(spacing: 4) {
-                        Text(title).lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                    if isLoading {
+                        LoadingValue(title: "Quality")
+                    } else {
+                        HStack(spacing: 4) {
+                            Text(title).lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down").font(.footnote)
+                        }
                     }
                 }
             }
             .foregroundStyle(.primary)
+            // The system's own style would dim the name while disabled.
+            .menuStyle(.button)
+            .buttonStyle(WitnessPressStyle(pressedScale: 1))
+            .disabled(isLoading)
+            .accessibilityLabel("Quality, \(isLoading ? "loading" : title)")
         }
     }
 
@@ -678,13 +687,15 @@ private struct ExposurePageView: View {
 
         Form {
             Section {
-                Toggle("Manual Exposure", isOn: Binding(
-                    get: { light.way == .hand },
-                    set: { setManualExposure($0, lead: lead) }
-                ))
-                .witnessSwitch()
-                .disabled(!store.hasReading && light.way != .hand)
-                .accessibilityIdentifier("pro.manual_exposure")
+                ExplainedRow(title: "Manual Exposure") {
+                    Toggle("Manual Exposure", isOn: Binding(
+                        get: { light.way == .hand },
+                        set: { setManualExposure($0, lead: lead) }
+                    ))
+                    .witnessSwitch()
+                    .accessibilityIdentifier("pro.manual_exposure")
+                    .easesEnabled(store.hasReading || light.way == .hand)
+                }
 
                 // A shutter picked on the strip can hold while ISO stays on auto.
                 if light.way == .hand || !store.isShutterAuto { shutterRow(lead) }
@@ -1056,8 +1067,8 @@ private struct SegmentRow: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            .disabled(!canHold && !selection)
             .accessibilityIdentifier(id)
+            .easesEnabled(canHold || selection)
         }
     }
 }

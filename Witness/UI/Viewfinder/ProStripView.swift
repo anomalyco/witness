@@ -260,6 +260,7 @@ private struct Readout: View {
                     .foregroundStyle(ink)
                 if !readout.unit.isEmpty { quiet(readout.unit, ink) }
             }
+            .arrives(from: readout.isLoading)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.75)
@@ -467,8 +468,10 @@ private struct ValuePanel: View {
             store.setProValue(value, to: next, isSettled: isSettled, lead: lead)
         }
         .disabled(isBlocked || dial.isLoading)
-        // The real dial opens on its value instead of sliding there.
-        .id(dial.isLoading)
+        // The placeholder stays for the fade and must not take a drag meant for the dial under it.
+        .allowsHitTesting(!dial.isLoading)
+        // The real dial opens on its value instead of sliding there. The needle is in both, so it only brightens.
+        .arrives(from: dial.isLoading, keepsPlaceholder: true)
     }
 
     private func heading(_ dial: ProDial?) -> some View {
@@ -486,12 +489,14 @@ private struct ValuePanel: View {
                     // Holds the widest number, so what follows never moves.
                     number(value.widest).hidden()
                     number(dial?.text ?? still)
+                        .arrives(from: store.isLoading(value))
                 }
                 if let detail = dial?.detail, !detail.isEmpty {
                     Text(detail)
                         .font(.system(size: 14, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1)
+                        .transition(.opacity.animation(WT.arrive))
                 }
             }
         }
@@ -512,6 +517,7 @@ private struct ValuePanel: View {
             .buttonStyle(WitnessPressStyle())
             .disabled(isOff)
             .opacity(isOff ? 0.4 : 1)
+            .animation(WT.arrive, value: dial.isLoading)
             .accessibilityLabel("\(value.title) auto")
             .accessibilityValue(isAuto ? "On" : "Off")
             .accessibilityAddTraits(.isToggle)
@@ -681,6 +687,7 @@ private struct ShutterOptions: View {
             .background { Capsule().fill(.white.opacity(0.1)).frame(height: 30) }
             .disabled(isOff)
             .opacity(isOff ? 0.4 : 1)
+            .animation(WT.arrive, value: isLoading)
 
             Spacer(minLength: 8)
 

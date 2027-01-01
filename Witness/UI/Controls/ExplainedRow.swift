@@ -3,6 +3,66 @@ import SwiftUI
 extension WT {
     /// A panel or card opening in place.
     static let unfold: Animation = .spring(duration: 0.3, bounce: 0)
+    /// A value fading in once it is known.
+    static let arrive: Animation = .easeOut(duration: 0.15)
+}
+
+extension View {
+    /// Swaps the placeholder for the real thing where it belongs: the new view fades in at its final place and never
+    /// slides there. A placeholder that holds nothing of the new view goes at once. Others fade out under it.
+    func arrives(from isLoading: Bool, keepsPlaceholder: Bool = false) -> some View {
+        let fade = AnyTransition.opacity.animation(WT.arrive)
+        return ZStack {
+            id(isLoading)
+                .transition(keepsPlaceholder ? fade : .asymmetric(insertion: fade, removal: .identity))
+        }
+    }
+
+    /// For the system's switches and segments, which snap from dimmed to full. Keep the label outside, or it dips as well.
+    func easesEnabled(_ isEnabled: Bool) -> some View {
+        EasedEnabling(content: self, isEnabled: isEnabled)
+    }
+}
+
+/// System controls ignore transitions in a form, so the full look is added unseen over the dimmed one and fades in.
+/// That happens once. From then on there is one control, which a later change only disables.
+private struct EasedEnabling<Content: View>: View {
+    let content: Content
+    let isEnabled: Bool
+    @State private var shown: Bool
+    @State private var settled: Bool
+
+    init(content: Content, isEnabled: Bool) {
+        self.content = content
+        self.isEnabled = isEnabled
+        _shown = State(initialValue: isEnabled)
+        _settled = State(initialValue: isEnabled)
+    }
+
+    var body: some View {
+        ZStack {
+            if !settled {
+                content
+                    .disabled(true)
+                    .animation(WT.arrive) { $0.opacity(shown ? 0 : 1) }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(isEnabled)
+            }
+            if isEnabled || settled {
+                content
+                    .disabled(!isEnabled)
+                    // Never fully clear, which would hide it from touch and VoiceOver as well.
+                    .animation(WT.arrive) { $0.opacity(shown ? 1 : 0.02) }
+            }
+        }
+        .task(id: isEnabled) {
+            guard !settled else { return }
+            shown = isEnabled
+            guard isEnabled else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { settled = true }
+        }
+    }
 }
 
 /// The quiet "?" beside a control. It folds that control's explainer open in place.

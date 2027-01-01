@@ -283,6 +283,7 @@ struct ProReadout: Equatable {
     var unit = ""
     var mark = Mark.none
     var spoken: String
+    var isLoading = false
 }
 
 @MainActor
@@ -297,7 +298,7 @@ extension WitnessStore {
 
     func proReadout(_ value: ProValue, lead: LeadFormat) -> ProReadout {
         let readout = knownReadout(value, lead: lead)
-        return isLoading(value) ? ProReadout(value: "—", mark: readout.mark, spoken: "Loading") : readout
+        return isLoading(value) ? ProReadout(value: "—", mark: readout.mark, spoken: "Loading", isLoading: true) : readout
     }
 
     private func knownReadout(_ value: ProValue, lead: LeadFormat) -> ProReadout {
