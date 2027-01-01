@@ -245,6 +245,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private let latestRequestSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var lastCompletedRequestSeq: UInt64 = 0
     private var inFlightSessionTarget: SessionOwner = .none
+    private var pendingReconcile: (seq: UInt64, rollback: SessionRollback?)?
     private var lastRequestedAVConfig: (setup: Setup, front: Bool)?
     private var sessionSubmitQueue: [QueuedSessionOp] = []
     private static let modeSwitchDebounceNs: UInt64 = 200_000_000
@@ -2782,6 +2783,7 @@ final class LiveWitnessBackend: WitnessBackend {
         // A watchdog can wake a waiter while still transitioning. Only the actual result
         // settles the request; failures and cancellations arrive through the state handler.
         guard seq == sessionRequestSeq, owner == inFlightSessionTarget else { return }
+        pendingReconcile = nil
         lastCompletedRequestSeq = seq
         store.sessionOwner = owner
         guard owner != .none else { return }
@@ -3364,11 +3366,7 @@ final class LiveWitnessBackend: WitnessBackend {
     }
     #endif
 
-    private func handleReconcileFailure(_ error: Error, seq: UInt64, target: SessionOwner, rollback: SessionRollback?) {
-        if error is SessionSupersededError || error is CancellationError { return }
-        guard isCurrentSessionRequest(seq) else { return }
-        store.isSessionReady = false
-        store.hasSecondaryFeed = false
+    private func handleReconcileFailure(_ problem: SessionProblem, target: SessionOwner, rollback: SessionRollback?) {
         store.frameHub.clearAll()
 
         if let rollback {
@@ -3415,10 +3413,12 @@ final class LiveWitnessBackend: WitnessBackend {
                 default:
                     break
                 }
-                // The camera is still down until the previous rig reopens.
-                reconcileSession(forceRestart: true, preservingProblem: true)
+                // Stay in the waiting state. The previous rig gets its own start and retry.
+                reconcileSession(forceRestart: true)
+                return
             }
         }
+        store.sessionProblem = problem
     }
 
     private func reconcileSession(
@@ -3454,6 +3454,7 @@ final class LiveWitnessBackend: WitnessBackend {
             lastRequestedAVConfig = nil
         }
         let seq = nextSessionRequestSeq()
+        pendingReconcile = (seq, rollback)
         let willChange = effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none || !sessionSubmitQueue.isEmpty
         if willChange {
             store.isSessionReady = false
@@ -3463,15 +3464,9 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         let onComplete: @Sendable (Result<SessionOwner, Error>) -> Void = { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch result {
-                case .success(let owner):
-                    self.sessionDidSettle(owner, seq: seq)
-                case .failure(let error):
-                    self.handleReconcileFailure(error, seq: seq, target: target, rollback: rollback)
-                }
-            }
+            // A same-owner success may have no state event. Failures always have one.
+            guard case .success(let owner) = result else { return }
+            Task { @MainActor [weak self] in self?.sessionDidSettle(owner, seq: seq) }
         }
 
         #if targetEnvironment(simulator)
@@ -9208,29 +9203,37 @@ final class LiveWitnessBackend: WitnessBackend {
                 if problem != nil && !current { self.logIgnoredTrouble() }
                 guard seq == self.sessionRequestSeq else { return }
                 self.store.sessionOwner = owner
+                let reconcile = self.pendingReconcile
                 // A watchdog may have already released the only waiter during teardown.
                 // The actual owner still settles the request when that teardown finally ends.
                 if ready || owner == .none {
+                    self.pendingReconcile = nil
                     self.lastCompletedRequestSeq = seq
                     if ready { self.strandedRestartSeq = nil }
                 }
                 if owner == .none { self.activeStartSeq.withLock { $0 = 0 } }
                 self.store.isSessionReady = ready && current && self.pictureIsAvailable(for: owner, seq: seq)
                 if self.store.isSessionReady { self.retryWhenIdle = false }
-                if owner == .none || (current && problem != nil) { self.clearSessionTrouble() }
-                if current, let problem {
-                    self.store.sessionProblem = problem
-                } else if self.store.isSessionReady || (problem == nil && self.store.sessionProblem?.kind == .timedOut) {
-                    // The stalled teardown has finished or the camera is running again.
-                    self.store.sessionProblem = nil
-                }
                 if owner == .none || (current && problem != nil) {
+                    self.clearSessionTrouble()
                     self.clearCameraFeedback()
                     self.store.hasSecondaryFeed = false
                     self.store.frameHub.clearSecondary()
                     self.clearAudioMeters()
                 }
                 self.resetStaleTelemetryForOwner(owner)
+                if current, let problem {
+                    // The coordinator emits the failure before completion. Decide whether to
+                    // roll back here so a recoverable switch never publishes a problem.
+                    if owner == .none, let reconcile, reconcile.seq == seq {
+                        self.handleReconcileFailure(problem, target: self.inFlightSessionTarget, rollback: reconcile.rollback)
+                    } else {
+                        self.store.sessionProblem = problem
+                    }
+                } else if self.store.isSessionReady || (problem == nil && self.store.sessionProblem?.kind == .timedOut) {
+                    // The stalled teardown has finished or the camera is running again.
+                    self.store.sessionProblem = nil
+                }
                 if current, owner == .none, problem == nil, self.inFlightSessionTarget != .none {
                     self.reconcileIfStranded()
                 }
