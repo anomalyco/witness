@@ -1313,10 +1313,16 @@ struct LiveFrame: @unchecked Sendable {
 
 /// Lock-protected latest-frame mailbox connecting capture queues directly to Metal viewfinder (zero-copy).
 final class LiveFrameHub: @unchecked Sendable {
+    // Clearing a slot also clears the start time of its uninterrupted run of frames.
+    struct FeedSnapshot: Sendable {
+        let frame: LiveFrame
+        let firstArrival: DispatchTime
+    }
+
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private struct State {
-        var primary: LiveFrame?
-        var secondary: LiveFrame?
+        var primary: FeedSnapshot?
+        var secondary: FeedSnapshot?
         var primarySeq: UInt64 = 0
         var secondarySeq: UInt64 = 0
         var onPrimary: (() -> Void)?
@@ -1329,7 +1335,8 @@ final class LiveFrameHub: @unchecked Sendable {
         let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.primarySeq &+= 1
-            s.primary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
+            let frame = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
+            s.primary = FeedSnapshot(frame: frame, firstArrival: s.primary?.firstArrival ?? .now())
             return s.onPrimary
         }
         cb?()
@@ -1339,7 +1346,8 @@ final class LiveFrameHub: @unchecked Sendable {
         let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.secondarySeq &+= 1
-            s.secondary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
+            let frame = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
+            s.secondary = FeedSnapshot(frame: frame, firstArrival: s.secondary?.firstArrival ?? .now())
             return s.onSecondary
         }
         cb?()
@@ -1363,8 +1371,12 @@ final class LiveFrameHub: @unchecked Sendable {
         secondaryCB?()
     }
 
-    func latestPrimary() -> LiveFrame? { lock.withLockUnchecked { $0.primary } }
-    func latestSecondary() -> LiveFrame? { lock.withLockUnchecked { $0.secondary } }
+    func latestFeed(isSecondary: Bool) -> FeedSnapshot? {
+        lock.withLock { isSecondary ? $0.secondary : $0.primary }
+    }
+
+    func latestPrimary() -> LiveFrame? { latestFeed(isSecondary: false)?.frame }
+    func latestSecondary() -> LiveFrame? { latestFeed(isSecondary: true)?.frame }
 
     func setPrimaryListener(_ fn: (() -> Void)?) { lock.withLockUnchecked { $0.onPrimary = fn } }
     func setSecondaryListener(_ fn: (() -> Void)?) { lock.withLockUnchecked { $0.onSecondary = fn } }
