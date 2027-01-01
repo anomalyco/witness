@@ -1661,7 +1661,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 clockSync.configureTimecode(source: eff.files.timecode, fps: newFPS)
             }
         }
-        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: newFront)
+        publishSetupEstimates(eff, front: newFront)
 
         let target = desiredOwner()
         let hadError = (store.sessionError != nil)
@@ -1877,7 +1877,28 @@ final class LiveWitnessBackend: WitnessBackend {
         simulator.updateSecondaryFeedFlag()
         simulator.updateReading()
         #endif
+        publishSetupEstimates(eff, front: front)
+    }
+
+    /// Use the same fitted setup as makeSessionStart. The controls return before the camera opens.
+    private func publishSetupEstimates(_ eff: Setup, front: Bool, opening: Bool = true) {
         store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: front)
+        guard opening, store.mode == .take || store.mode == .dual, eff.what != .scan,
+              !wantsPrevizFilm, !store.survey.active, !store.phase.isActivelyRecording,
+              !isAudioToolActive, !isStartingAudioTool, !isStoppingAudioTool else { return }
+
+        if store.telemetry.isRemainingTimeKnown {
+            // Telemetry already follows the selected drive, even while the cache holds the previous one.
+            updateRemainingSeconds(from: .init(
+                free: store.telemetry.freeBytes, total: store.telemetry.totalBytes, source: .fallback
+            ))
+        }
+
+        let camera = eff.beside && eff.screen.me && eff.face.on
+            ? eff.face : eff[keyPath: eff.lead(front: front)]
+        if camera.width > 0, camera.height > 0 {
+            store.activePreviewAspect = CGFloat(camera.width) / CGFloat(camera.height)
+        }
     }
 
     /// One restart for everything published. While a sheet has the camera paused, closing it does this instead.
@@ -2147,7 +2168,7 @@ final class LiveWitnessBackend: WitnessBackend {
         simulator.updateSecondaryFeedFlag()
         simulator.updateReading()
         #endif
-        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+        publishSetupEstimates(eff, front: effFront)
 
         let rollback = SessionRollback(
             front: prevFront,
@@ -2199,7 +2220,7 @@ final class LiveWitnessBackend: WitnessBackend {
             simulator.updateSecondaryFeedFlag()
             simulator.updateReading()
             #endif
-            store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+            publishSetupEstimates(eff, front: effFront)
             let rollback = SessionRollback(
                 front: wasFront,
                 setup: changedSetup ? old : nil,
@@ -2247,6 +2268,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         applySetupSideEffects(setup, previous: previous, frontOverride: effFront)
 
+        let requestBeforeEdit = sessionRequestSeq
         #if targetEnvironment(simulator)
         simulator.updateSecondaryFeedFlag()
         simulator.updateReading()
@@ -2324,7 +2346,8 @@ final class LiveWitnessBackend: WitnessBackend {
             }
         }
         #endif
-        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+        let opening = isModalPaused || (sessionRequestSeq != requestBeforeEdit && inFlightSessionTarget != .none)
+        publishSetupEstimates(eff, front: effFront, opening: opening)
     }
 
     func selectWay(_ wayID: String) {
@@ -2367,7 +2390,7 @@ final class LiveWitnessBackend: WitnessBackend {
         simulator.updateSecondaryFeedFlag()
         simulator.updateReading()
         #endif
-        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+        publishSetupEstimates(eff, front: effFront)
         reconcileSession(forceRestart: true)
     }
 
@@ -3024,6 +3047,12 @@ final class LiveWitnessBackend: WitnessBackend {
         let matched: HDRIEngine.MatchedExposure?
     }
 
+    private func publishOpenedAspect(_ aspect: CGFloat, for target: SessionOwner) {
+        // A tool can finish opening during selectMode's debounce, before the request number changes.
+        if modeReconcileTask != nil, store.mode == .take || store.mode == .dual, target != desiredOwner() { return }
+        store.activePreviewAspect = aspect
+    }
+
     private func makeSessionStart(
         for target: SessionOwner,
         seq: UInt64,
@@ -3157,7 +3186,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.hasSecondaryFeed = false
                     self.store.frameHub.clearSecondary()
                     if openRes.resolution.width > 0, openRes.resolution.height > 0 {
-                        self.store.activePreviewAspect = openRes.resolution.width / openRes.resolution.height
+                        self.publishOpenedAspect(openRes.resolution.width / openRes.resolution.height, for: target)
                     }
                     self.store.telemetry.activeColor = openRes.colorSpace
                     self.store.telemetry.activeFallbackNote = openRes.fallbackNote
@@ -3197,9 +3226,9 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.frameHub.clearSecondary()
                     if let res = ARFaceTrackingConfiguration.supportedVideoFormats.first?.imageResolution,
                        res.width > 0, res.height > 0 {
-                        self.store.activePreviewAspect = res.width / res.height
+                        self.publishOpenedAspect(res.width / res.height, for: target)
                     } else {
-                        self.store.activePreviewAspect = 4.0 / 3.0
+                        self.publishOpenedAspect(4.0 / 3.0, for: target)
                     }
                     self.store.arPreviewView = nil
                     self.clearAudioMeters()
@@ -3311,7 +3340,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     guard self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return false }
                     self.store.hasSecondaryFeed = false
                     self.store.frameHub.clearSecondary()
-                    self.store.activePreviewAspect = 4.0 / 3.0
+                    self.publishOpenedAspect(4.0 / 3.0, for: target)
                     self.store.arPreviewView = nil
                     self.clearAudioMeters()
                     self.resetLockUIState()
@@ -3411,7 +3440,7 @@ final class LiveWitnessBackend: WitnessBackend {
                     let fps = eff[keyPath: eff.lead(front: effFront)].fps
                     clockSync.configureTimecode(source: eff.files.timecode, fps: fps)
                 }
-                store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: effFront)
+                publishSetupEstimates(eff, front: effFront)
                 switch target {
                 case .avCapture, .avPhoto, .arWorld, .arFace, .objectCapture, .roomPlan:
                     ARKitHandoffGate.markPaused(settleSeconds: ARKitHandoffGate.rollbackSettleSeconds)
@@ -3462,6 +3491,12 @@ final class LiveWitnessBackend: WitnessBackend {
         pendingReconcile = (seq, rollback)
         let willChange = effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none || !sessionSubmitQueue.isEmpty
         if willChange {
+            // Sound can hand back the camera without changing mode or selecting a setup.
+            if target != .none, store.mode == .take || store.mode == .dual,
+               store.sessionOwner == .audioOnly || inFlightSessionTarget == .audioOnly {
+                let eff = lastRequestedAVConfig?.setup ?? effectiveSetup()
+                publishSetupEstimates(eff, front: effectiveIsFront(for: eff))
+            }
             store.isSessionReady = false
             if !keepARSpace && target != .none {
                 resetLockUIState()
@@ -7039,11 +7074,11 @@ final class LiveWitnessBackend: WitnessBackend {
         store.focusPoint = nil
         resetLockUIState()
         clockSync.configureTimecode(source: eff.files.timecode, fps: eff[keyPath: eff.lead(front: front)].fps)
-        store.telemetry.estimatedMBps = store.gear.estimatedMBps(eff, front: front)
         #if targetEnvironment(simulator)
         simulator.updateSecondaryFeedFlag()
         simulator.updateReading()
         #endif
+        publishSetupEstimates(eff, front: front)
         guard resume else { return }
         applyPendingModalPauseIfNeeded()
         guard !isBackgrounded, !isModalPaused, pendingModalPauseAllowPassive == nil,
