@@ -256,6 +256,7 @@ private struct Readout: View {
                 if !readout.prefix.isEmpty { quiet(readout.prefix, ink) }
                 Text(readout.value)
                     .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                    .contentTransition(.identity)
                     .foregroundStyle(ink)
                 if !readout.unit.isEmpty { quiet(readout.unit, ink) }
             }
@@ -270,6 +271,7 @@ private struct Readout: View {
         Text(text)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(ink.opacity(0.7))
+            .transition(.identity)
     }
 }
 
@@ -385,6 +387,8 @@ private struct ValuePanel: View {
         let dial = store.proDial(value, lead: lead, draft: draft)
         let reason = blocked
         let line = reason ?? note
+        let room = reason == nil ? noteRoom : nil
+        let hasNote = line != nil || room != nil
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: isWide ? 12 : 0) {
                 heading(dial)
@@ -411,13 +415,17 @@ private struct ValuePanel: View {
                         ShutterOptions(store: store, lead: lead, isWide: isWide, isLoading: dial?.isLoading == true)
                     }
 
-                    if let line {
-                        Text(line)
-                            .panelNote()
-                            .padding(.top, value == .shutter ? 0 : dial == nil ? 4 : 10)
-                            .padding(.horizontal, 10)
-                            .accessibilityHidden(line.allSatisfy(\.isWhitespace))
-                            .accessibilityIdentifier("vf.pro.note")
+                    if hasNote {
+                        ZStack(alignment: .topLeading) {
+                            if let room { Text(room).panelNote().hidden() }
+                            if let line {
+                                Text(line)
+                                    .panelNote()
+                                    .accessibilityIdentifier("vf.pro.note")
+                            }
+                        }
+                        .padding(.top, value == .shutter ? 0 : dial == nil ? 4 : 10)
+                        .padding(.horizontal, 10)
                     }
 
                     if isHelpOpen {
@@ -428,7 +436,7 @@ private struct ValuePanel: View {
                                 .panelNote()
                                 .accessibilityHidden(true)
                         }
-                        .padding(.top, isWide ? (value == .shutter && line == nil ? 0 : 8) : 12)
+                        .padding(.top, isWide ? (value == .shutter && !hasNote ? 0 : 8) : 12)
                         .padding(.horizontal, 10)
                         .transition(.opacity.animation(.easeOut(duration: 0.18)))
                     }
@@ -446,7 +454,7 @@ private struct ValuePanel: View {
                 }
             }
         }
-        .padding(.bottom, value == .shutter && line == nil && !isHelpOpen ? 0 : 8)
+        .padding(.bottom, value == .shutter && !hasNote && !isHelpOpen ? 0 : 8)
         .accessibilityElement(children: .contain)
     }
 
@@ -492,7 +500,9 @@ private struct ValuePanel: View {
     @ViewBuilder
     private func autoButton(_ dial: ProDial?, isBlocked: Bool) -> some View {
         if let dial, let isAuto = dial.isAuto {
-            let isOff = isBlocked || dial.isLoading || (!isAuto && holdsUntilStop)
+            // Leaving auto copies the live value, so that waits for one. Going back to auto never does.
+            let needsReading = isAuto || (value == .iris && store.irisHoldsExposure)
+            let isOff = isBlocked || (dial.isLoading && needsReading) || (!isAuto && holdsUntilStop)
             Button {
                 WT.hapticSelect()
                 store.setProAuto(value, !isAuto, lead: lead)
@@ -514,10 +524,13 @@ private struct ValuePanel: View {
             Text(text.value)
                 .font(.system(size: 26, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white)
+                .contentTransition(.identity)
+                .accessibilityLabel(store.isLoading(value) ? "Loading" : text.value)
             if !text.unit.isEmpty {
                 Text(text.unit)
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
+                    .transition(.identity)
             }
         }
         .lineLimit(1)
@@ -557,28 +570,16 @@ private struct ValuePanel: View {
         }
         switch value {
         case .frameRate:
-            // Both of these come with a note, so it keeps its room. Beside the dial, the longer one takes two lines.
-            guard store.didDiscoverGear else {
-                if lead.hasTwoCameras { return isWide ? " \n " : " " }
-                return store.effectiveSetup().live ? " " : nil
-            }
-            if lead.isTracking, !lead.rates.isEmpty {
-                return "\(store.filmsPreviz ? "Previz films" : "Live ARKit Path works") at \(ProText.choices(lead.rates)) fps."
-            }
-            if lead.hasTwoCameras, lead.fastestAlone > 30 {
-                return "Two cameras film at up to 30. One camera reaches \(Setup.Camera.formatFPS(lead.fastestAlone))."
-            }
+            guard store.didDiscoverGear else { return nil }
+            if lead.isTracking, !lead.rates.isEmpty { return trackedRates(lead.rates) }
+            if lead.hasTwoCameras, lead.fastestAlone > 30 { return fastestRate(lead.fastestAlone) }
             return lead.rates.count < 2 ? "This is the only frame rate in this format." : nil
         case .shutter:
-            guard store.didDiscoverGear, light.mains > 0 else { return nil }
-            guard isFlickerAdjusted else { return nil }
-            let seconds = light.seconds(lead.fps)
-            let angle = ProText.angle((seconds * lead.fps * 3600).rounded() / 10)
-            return "Runs at \(ProText.speed(seconds)) (\(angle)), so \(light.mains) Hz lights don’t flicker."
+            return store.didDiscoverGear ? flickerNote : nil
         case .iris:
-            guard store.didDiscoverGear else { return light.aperture > 0 ? nil : " \n " }
-            if lead.isIrisHeldByLiDAR { return "The aperture is fixed while LiDAR depth is on. Use shutter, ISO or an ND filter instead." }
-            return lead.apertures.count < 2 ? "This lens has a fixed aperture. Use shutter, ISO or an ND filter instead." : nil
+            guard store.didDiscoverGear else { return nil }
+            if lead.isIrisHeldByLiDAR { return Self.irisHeldByLiDAR }
+            return lead.apertures.count < 2 ? Self.fixedIris : nil
         case .iso:
             return light.way == .hand ? "Holding ISO also holds the shutter." : nil
         case .tint:
@@ -588,6 +589,49 @@ private struct ValuePanel: View {
         case .focus:
             return lead.minFocusMM > 0 || !store.didDiscoverGear ? "Distances are estimates." : nil
         }
+    }
+
+    /// The longest sentence `note` can turn into once the cameras are known, laid out unseen so the panel keeps
+    /// its height. It stays under the note, because a shorter one can take fewer lines.
+    private var noteRoom: String? {
+        guard !store.didDiscoverGear || note != nil else { return nil }
+        switch value {
+        case .frameRate:
+            if lead.hasTwoCameras { return fastestRate(240) }
+            return lead.isTracking || store.effectiveSetup().live ? trackedRates([30, 60]) : nil
+        case .shutter:
+            return flickerNote
+        case .iris:
+            guard lead.apertures.count < 2, store.didDiscoverGear || store.setup.light.aperture <= 0 else { return nil }
+            let mayUseLiDAR = store.setup.lidar && !store.isFront && lead.camera.lens == "wide"
+            return mayUseLiDAR ? Self.irisHeldByLiDAR : Self.fixedIris
+        case .iso, .whiteBalance, .tint, .focus:
+            return nil
+        }
+    }
+
+    private static let irisHeldByLiDAR = "The aperture is fixed while LiDAR depth is on. Use shutter, ISO or an ND filter instead."
+    private static let fixedIris = "This lens has a fixed aperture. Use shutter, ISO or an ND filter instead."
+
+    private func trackedRates(_ rates: [Double]) -> String {
+        "\(store.filmsPreviz ? "Previz films" : "Live ARKit Path works") at \(ProText.choices(rates)) fps."
+    }
+
+    private func fastestRate(_ fps: Double) -> String {
+        "Two cameras film at up to 30. One camera reaches \(Setup.Camera.formatFPS(fps))."
+    }
+
+    private var flickerNote: String? {
+        let light = store.setup.light
+        guard light.mains > 0, isFlickerAdjusted else { return nil }
+        let seconds = light.seconds(fps)
+        let angle = ProText.angle((seconds * fps * 3600).rounded() / 10)
+        return "Runs at \(ProText.speed(seconds)) (\(angle)), so \(light.mains) Hz lights don’t flicker."
+    }
+
+    /// The saved rate is only held to what two cameras can film once the cameras are known.
+    private var fps: Double {
+        !store.didDiscoverGear && lead.hasTwoCameras ? min(lead.fps, 30) : lead.fps
     }
 
     private var isOnAuto: Bool {
@@ -607,7 +651,7 @@ private struct ValuePanel: View {
         guard !store.isShutterAuto else { return false }
         var exact = light
         exact.mains = 0
-        return abs(light.seconds(lead.fps) / exact.seconds(lead.fps) - 1) > 0.02
+        return abs(light.seconds(fps) / exact.seconds(fps) - 1) > 0.02
     }
 }
 

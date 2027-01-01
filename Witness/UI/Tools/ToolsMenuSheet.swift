@@ -117,13 +117,13 @@ struct AddSheet: View {
             .contentShape(Rectangle())
             .opacity(item.isLoading ? 0.4 : 1)
         }
-        .disabled(item.isLoading)
         .listRowInsets(.vertical, 8)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(item.title)
-        .accessibilityValue(item.value ?? "")
+        .accessibilityValue(item.isLoading ? "Loading" : item.value ?? "")
         .accessibilityHint(item.detail)
+        .disabled(item.isLoading)
         .accessibilityIdentifier(item.id)
     }
 

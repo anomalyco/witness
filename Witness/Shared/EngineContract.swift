@@ -333,8 +333,17 @@ final class WitnessStore {
         didSet {
             let locks = reading.locks
             if locks != readingLocks { readingLocks = locks }
+            guard !hasReading else { return }
+            // The locks can be set before the camera reports.
+            var untouched = CameraReading()
+            untouched.aeLocked = reading.aeLocked
+            untouched.awbLocked = reading.awbLocked
+            untouched.afLocked = reading.afLocked
+            if reading != untouched { hasReading = true }
         }
     }
+    /// Turns true at the first real reading of a launch and stays true, so a restart keeps the last values.
+    private(set) var hasReading = false
     /// The lock flags of `reading`, for views that must not be rebuilt by every reading.
     private(set) var readingLocks = CameraReading.Locks()
     let telemetry = LiveTelemetry()

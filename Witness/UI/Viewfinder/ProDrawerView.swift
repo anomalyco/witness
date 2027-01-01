@@ -100,7 +100,7 @@ private struct ControlsPageView: View {
                 if store.gear.supportsStereoDepth { depthSection }
                 exposureSection
                 timerSection
-                if !isLoading, store.hasProChanges { changesSection }
+                if !isLoading, store.hasProChanges || store.hasFocusChange { changesSection }
             } else {
                 Section {
                     BrightnessRow(store: store)
@@ -117,6 +117,7 @@ private struct ControlsPageView: View {
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isCapture)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isLoading)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.hasProChanges)
+        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.hasFocusChange)
         .onAppear { store.backend?.refreshLUTs() }
         .alert("Save these settings", isPresented: $isNaming) {
             TextField("Name", text: $newName)
@@ -224,6 +225,11 @@ private struct ControlsPageView: View {
                 .accessibilityAddTraits(isOn ? .isSelected : [])
                 .accessibilityIdentifier("pro.color.\(colour.rawValue)")
                 .accessibilityHidden(isLoading)
+                .overlay {
+                    if isLoading, colour == colours.first {
+                        Color.clear.accessibilityElement().accessibilityLabel("Color, loading")
+                    }
+                }
             }
             .disabled(store.phase.isBusy || isLoading)
         } header: {
@@ -457,11 +463,13 @@ private struct ControlsPageView: View {
 
     private var changesSection: some View {
         Section {
-            Button("Save These Settings…") {
-                newName = store.ways.now.own ? store.ways.now.name : ""
-                isNaming = true
+            if store.hasProChanges {
+                Button("Save These Settings…") {
+                    newName = store.ways.now.own ? store.ways.now.name : ""
+                    isNaming = true
+                }
+                .accessibilityIdentifier("pro.changed.save")
             }
-            .accessibilityIdentifier("pro.changed.save")
             Button("Reset") {
                 WT.hapticLight()
                 store.resetProChanges()
@@ -528,6 +536,8 @@ private struct QualityRow: View {
     var body: some View {
         if !store.didDiscoverGear {
             LabeledContent("Quality") { LoadingValue(title: "Quality") }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Quality, loading")
         } else if let previz {
             ExplainedRow(title: "Quality", detail: "Previz can’t film \(previz.waiting)") {
                 Text(previz.filming)
@@ -662,6 +672,7 @@ private struct ExposurePageView: View {
     private var light: Setup.Light { store.setup.light }
     private var isLoading: Bool { !store.didDiscoverGear }
 
+    // Turning a value to manual copies the live one, so that waits for a reading. Going back to auto never does.
     var body: some View {
         let lead = LeadFormat(store: store)
 
@@ -672,7 +683,7 @@ private struct ExposurePageView: View {
                     set: { setManualExposure($0, lead: lead) }
                 ))
                 .witnessSwitch()
-                .modifier(NeedsReading(store: store))
+                .disabled(!store.hasReading && light.way != .hand)
                 .accessibilityIdentifier("pro.manual_exposure")
 
                 // A shutter picked on the strip can hold while ISO stays on auto.
@@ -682,7 +693,7 @@ private struct ExposurePageView: View {
             }
 
             Section {
-                SegmentRow(store: store, title: "White Balance", explainer: .whiteBalance, id: "pro.wb_manual", selection: Binding(
+                SegmentRow(title: "White Balance", explainer: .whiteBalance, id: "pro.wb_manual", canHold: store.hasReading, selection: Binding(
                     get: { light.whiteByHand },
                     set: { store.setWhiteBalanceAuto(!$0) }
                 ))
@@ -763,7 +774,7 @@ private struct ExposurePageView: View {
                     }
                 }
                 .monospacedDigit()
-                .modifier(NeedsReading(store: store))
+                .disabled(!store.hasReading && (light.way == .held || store.irisHoldsExposure))
                 .accessibilityIdentifier("pro.shutter")
             }
         }
@@ -784,9 +795,10 @@ private struct ExposurePageView: View {
             title: "ISO",
             explainer: .iso,
             valueText: isLoading ? "—" : "\(Int(current.rounded()))",
+            spokenValue: isLoading ? "Loading" : nil,
             // Stops, not numbers, so the slider feels even from end to end.
             value: Binding(
-                get: { log2(current) },
+                get: { isLoading ? log2(low) : log2(current) },
                 set: { next in
                     let raw = pow(2, next)
                     let step: Double = raw < 100 ? 5 : 25
@@ -800,6 +812,7 @@ private struct ExposurePageView: View {
             id: "pro.iso"
         )
         .disabled(isLoading)
+        .sliderThumbVisibility(isLoading ? .hidden : .automatic)
     }
 
     private func apertureRow(_ lead: LeadFormat) -> some View {
@@ -828,7 +841,7 @@ private struct ExposurePageView: View {
                     }
                 }
                 .monospacedDigit()
-                .modifier(NeedsReading(store: store))
+                .disabled(!store.hasReading && store.irisHoldsExposure)
                 .accessibilityIdentifier("pro.aperture")
             }
         }
@@ -870,7 +883,7 @@ private struct FocusRow: View {
     let store: WitnessStore
 
     var body: some View {
-        SegmentRow(store: store, title: "Focus", explainer: .focus, id: "pro.focus", selection: Binding(
+        SegmentRow(title: "Focus", explainer: .focus, id: "pro.focus", canHold: store.hasReading, selection: Binding(
             get: { store.setup.light.focus == .fixed },
             set: { store.setFocusAuto(!$0) }
         ))
@@ -959,6 +972,12 @@ private extension WitnessStore {
         return baseline != fittingFormats(setup)
     }
 
+    /// Reset puts focus back as well, even when nothing else changed.
+    var hasFocusChange: Bool {
+        let light = setup.light, made = ways.now.made.light
+        return light.focus != made.focus || (light.focus == .fixed && light.distance != made.distance)
+    }
+
     func resetProChanges() {
         guard !phase.isBusy else { return }
         let next = proBaseline
@@ -979,6 +998,7 @@ private struct LoadingValue: View {
         Text("—")
             .foregroundStyle(.secondary)
             .accessibilityLabel("\(title), loading")
+            .transition(.identity)
     }
 }
 
@@ -992,20 +1012,11 @@ private extension View {
     }
 }
 
-/// For switches that copy the camera’s live values, which would copy made-up ones before the first reading.
-/// On its own, so a new reading redraws this and not the whole page.
-private struct NeedsReading: ViewModifier {
-    let store: WitnessStore
-
-    func body(content: Content) -> some View {
-        content.disabled(!store.hasReading)
-    }
-}
-
 private struct SliderRow: View {
     let title: String
     var explainer: Explainer? = nil
     let valueText: String
+    var spokenValue: String? = nil
     @Binding var value: Double
     let range: ClosedRange<Double>
     var neutral: Double? = nil
@@ -1023,17 +1034,17 @@ private struct SliderRow: View {
                 Text(title)
             }
             .labelsHidden()
-            .accessibilityValue(valueText)
+            .accessibilityValue(spokenValue ?? valueText)
             .accessibilityIdentifier(id)
         }
     }
 }
 
 private struct SegmentRow: View {
-    let store: WitnessStore
     let title: String
     let explainer: Explainer
     let id: String
+    let canHold: Bool
     /// True is Manual.
     @Binding var selection: Bool
 
@@ -1045,7 +1056,7 @@ private struct SegmentRow: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            .modifier(NeedsReading(store: store))
+            .disabled(!canHold && !selection)
             .accessibilityIdentifier(id)
         }
     }

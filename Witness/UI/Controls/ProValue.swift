@@ -287,15 +287,8 @@ struct ProReadout: Equatable {
 
 @MainActor
 extension WitnessStore {
-    /// False only until the camera first reports in a launch. A restart keeps the last reading.
-    /// The locks are left out because they can be set before that.
-    var hasReading: Bool {
-        var first = CameraReading()
-        first.aeLocked = reading.aeLocked
-        first.awbLocked = reading.awbLocked
-        first.afLocked = reading.afLocked
-        return reading != first
-    }
+    /// Changing the iris then also saves the live shutter and ISO.
+    var irisHoldsExposure: Bool { readingLocks.exposure && setup.light.way != .hand }
 
     /// The frame rate comes from the format, every other value from the camera itself.
     func isLoading(_ value: ProValue) -> Bool {
@@ -396,11 +389,11 @@ extension WitnessStore {
     /// nil when the camera has nothing to choose from.
     func proDial(_ value: ProValue, lead: LeadFormat, draft: Double?) -> ProDial? {
         let dial = knownDial(value, lead: lead, draft: draft)
-        // Most lenses have a fixed iris and no dial, so one only waits here if a stop was picked before.
+        // Most lenses have a fixed iris and no dial, so one only waits here if a stop was picked before, by hand.
         let mayHaveDial = dial != nil || (!didDiscoverGear && (value != .iris || setup.light.aperture > 0))
         guard isLoading(value), mayHaveDial else { return dial }
         return ProDial(
-            scale: ProScale.blank, value: 20, isAuto: dial?.isAuto,
+            scale: ProScale.blank, value: 20, isAuto: dial?.isAuto ?? (value == .iris ? false : nil),
             text: .init(value: "—"), spoken: "Loading", isLoading: true
         )
     }

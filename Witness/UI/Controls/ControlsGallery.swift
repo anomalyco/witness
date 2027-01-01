@@ -2,13 +2,14 @@
 import SwiftUI
 
 /// The camera controls for simulator screenshots. Words after the colon combine with "+":
-/// - `prostrip[:<value>|lock][+help][+manual][+at<number>][+speed][+24][+one][+lidaroff][+locked][+clash][+wide]`,
+/// - `prostrip[:<value>|lock][+help][+manual][+at<number>][+speed][+24][+one][+lidaroff][+locked][+clash][+wide|+narrow]`,
 ///   value is fps, shutter, iris, iso, wb, tint or focus
 /// - `looks[:<look>|imports][+end][+ax]`, ax is a large accessibility text size
 /// - `controls[:<page>][+stereo][+look][+exposure][+add][+clash|+nodepth][+ax]`, page 2 and up scrolls down one screen
 ///   at a time, exposure opens Exposure & Focus, add shows the "+" sheet instead
 ///
 /// `+loading` stays in the first moments of a launch, before the cameras are known. `+loads` leaves them after 6 seconds.
+/// `+waiting` knows the cameras, but none has reported yet. Every view also takes a text size: `+xl`, `+ax` or `+ax5`.
 struct ControlsGallery: View {
     let kind: String
     let words: [String]
@@ -30,6 +31,10 @@ struct ControlsGallery: View {
 
     private var value: ProValue? { words.lazy.compactMap(ProValue.init(rawValue:)).first }
 
+    private var typeSize: DynamicTypeSize {
+        words.contains("ax5") ? .accessibility5 : words.contains("ax") ? .accessibility2 : words.contains("xl") ? .xLarge : .large
+    }
+
     var body: some View {
         ZStack {
             WT.canvas.ignoresSafeArea()
@@ -42,11 +47,12 @@ struct ControlsGallery: View {
             }
         }
         .tint(WT.ink)
-        .dynamicTypeSize(words.contains("ax") ? .accessibility2 : .large)
+        .dynamicTypeSize(typeSize)
         .task {
             // The simulated camera starts first, so its first reading does not undo these.
             try? await Task.sleep(for: .milliseconds(600))
-            if words.contains("loading") || words.contains("loads") { stagedStore = Self.launching(like: appStore) }
+            if !Set(words).isDisjoint(with: ["loading", "loads", "waiting"]) { stagedStore = Self.launching(like: appStore) }
+            if words.contains("waiting") { store.gear = appStore.gear }
             seed()
             isReady = true
             if words.contains("loads") { await finishLaunch() }
@@ -85,7 +91,7 @@ struct ControlsGallery: View {
 
     private var strip: some View {
         ProStripView(store: store, router: router, opened: value, help: isTall)
-            .frame(width: words.contains("wide") ? 760 : nil)
+            .frame(width: words.contains("wide") ? 760 : words.contains("narrow") ? 355 : nil)
             .padding(.horizontal, 10)
             .scaleEffect(words.contains("wide") ? 0.5 : 1)
     }
