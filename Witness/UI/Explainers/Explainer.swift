@@ -50,7 +50,7 @@ enum Explainer: String, CaseIterable, Identifiable, Sendable {
         case .previz: "Pins markers to the floor to plan shots and measure distances."
         case .cleanPlate: "The same shot with nobody in it, for erasing people or things later."
         case .lensCalibration: "Measures how your lens bends straight lines, so 3D fits the picture."
-        case .cameraInUse: "One app at a time gets the camera. It comes back when the other one lets go."
+        case .cameraInUse: "One app at a time gets the camera. It comes back when the other app lets go."
         case .heat: "A hot iPhone turns things off to cool down, then brings them back."
         case .lighterSetup: "When the chosen setup won’t run, Witness films with a lighter one."
         }

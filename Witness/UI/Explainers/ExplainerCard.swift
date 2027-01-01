@@ -148,9 +148,9 @@ extension Explainer {
         case .lensCalibration: .lensCalibration
 
         // Camera states
-        case .cameraInUse: .placeholder(.cameraInUse)
-        case .heat: .placeholder(.heat)
-        case .lighterSetup: .placeholder(.lighterSetup)
+        case .cameraInUse: .cameraInUse
+        case .heat: .heat
+        case .lighterSetup: .lighterSetup
         }
     }
 }

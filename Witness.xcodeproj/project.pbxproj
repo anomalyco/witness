@@ -150,6 +150,7 @@
 		E8999673494A2E0D1E984DD5 /* TakeRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57EB581038FCCA6A773070F /* TakeRecovery.swift */; };
 		E905FE360AA1CB8AB9917523 /* ProjectPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73A5CD64B5F3A85CECBFB9A8 /* ProjectPreview.swift */; };
 		EC579CE948A1C5895288B05F /* AudioMeterViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC73C207C5093770CF998852 /* AudioMeterViews.swift */; };
+		EEB756D7D6673EA4285C08FD /* ExplainerScenesD.swift in Sources */ = {isa = PBXBuildFile; fileRef = 476B7BD3ECEBF55ACE31AAC1 /* ExplainerScenesD.swift */; };
 		F0101132A5F2F80F658DF41C /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F64B640E8E92D62E19E30F6 /* ProjectStore.swift */; };
 		F30FE462A0AFF0D6F365226A /* PCMConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E635C608F9BD2757CC06D8BD /* PCMConverter.swift */; };
 		F57BBE167DD467905F55C93C /* SimulatorEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E795EEFA8EF359B78B7BF09 /* SimulatorEngine.swift */; };
@@ -210,6 +211,7 @@
 		43163FD5F777DA53D87684F4 /* SessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCoordinator.swift; sourceTree = "<group>"; };
 		43E34942A415F58C958B96FD /* LensCalibrationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LensCalibrationEngine.swift; sourceTree = "<group>"; };
 		45D564B5C9C06E008FA587CE /* ExplainerKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplainerKit.swift; sourceTree = "<group>"; };
+		476B7BD3ECEBF55ACE31AAC1 /* ExplainerScenesD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplainerScenesD.swift; sourceTree = "<group>"; };
 		48E216270B5031493195D9C3 /* SunPosition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunPosition.swift; sourceTree = "<group>"; };
 		498B4BF551793AE4792A5246 /* LUTLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LUTLibrary.swift; sourceTree = "<group>"; };
 		49C486AADC97068A857DCF75 /* ColorScience.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColorScience.swift; sourceTree = "<group>"; };
@@ -389,6 +391,7 @@
 				1961E038D3A95389E6C06CD2 /* ExplainerScenesA.swift */,
 				80C136FAD7A9ED92F1112F5D /* ExplainerScenesB.swift */,
 				31E5E79888E6E6A353059786 /* ExplainerScenesC.swift */,
+				476B7BD3ECEBF55ACE31AAC1 /* ExplainerScenesD.swift */,
 			);
 			path = Explainers;
 			sourceTree = "<group>";
@@ -867,6 +870,7 @@
 				AE3C4664386AD0B7C6913C25 /* ExplainerScenesA.swift in Sources */,
 				3E80CC6E0737B933E46B7E51 /* ExplainerScenesB.swift in Sources */,
 				7EC14CD3F901F75418C74759 /* ExplainerScenesC.swift in Sources */,
+				EEB756D7D6673EA4285C08FD /* ExplainerScenesD.swift in Sources */,
 				A35F3A10D5A38E1199D9D22C /* ExportSheetView.swift in Sources */,
 				678504BB35DB2006C427382B /* ExposureController.swift in Sources */,
 				A80F1182D19D13070B23100B /* ExposureEditing.swift in Sources */,
