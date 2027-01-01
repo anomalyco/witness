@@ -146,6 +146,11 @@ extension Explainer {
         case .previz: .previz
         case .cleanPlate: .cleanPlate
         case .lensCalibration: .lensCalibration
+
+        // Camera states
+        case .cameraInUse: .placeholder(.cameraInUse)
+        case .heat: .placeholder(.heat)
+        case .lighterSetup: .placeholder(.lighterSetup)
         }
     }
 }

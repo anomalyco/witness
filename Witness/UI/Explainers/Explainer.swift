@@ -4,6 +4,7 @@ import Foundation
 enum Explainer: String, CaseIterable, Identifiable, Sendable {
     case vfxLock, shutter, iso, whiteBalance, focus, aperture, frameRate, logAndLooks
     case bothCameras, stabilization, tracking, hdri, scan3D, previz, cleanPlate, lensCalibration
+    case cameraInUse, heat, lighterSetup
 
     var id: String { rawValue }
 
@@ -25,6 +26,9 @@ enum Explainer: String, CaseIterable, Identifiable, Sendable {
         case .previz: "Previz"
         case .cleanPlate: "Clean Plate"
         case .lensCalibration: "Lens Calibration"
+        case .cameraInUse: "Camera in Use"
+        case .heat: "Heat"
+        case .lighterSetup: "Lighter Setup"
         }
     }
 
@@ -46,6 +50,9 @@ enum Explainer: String, CaseIterable, Identifiable, Sendable {
         case .previz: "Pins markers to the floor to plan shots and measure distances."
         case .cleanPlate: "The same shot with nobody in it, for erasing people or things later."
         case .lensCalibration: "Measures how your lens bends straight lines, so 3D fits the picture."
+        case .cameraInUse: "One app at a time gets the camera. It comes back when the other one lets go."
+        case .heat: "A hot iPhone turns things off to cool down, then brings them back."
+        case .lighterSetup: "When the chosen setup won’t run, Witness films with a lighter one."
         }
     }
 }

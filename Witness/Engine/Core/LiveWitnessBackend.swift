@@ -9026,9 +9026,10 @@ final class LiveWitnessBackend: WitnessBackend {
             Task { @MainActor [weak self] in self?.store.reading = r }
         }
         let captureTokenBox = self.activeCaptureToken
-        avCapture.onTrouble = { [weak self] msg in
+        avCapture.onTrouble = { [weak self] trouble in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let msg = trouble.text
                 if case .avCapture = self.store.sessionOwner {
                     self.handleEngineTrouble(msg)
                 } else if case .transitioning = self.store.sessionOwner,

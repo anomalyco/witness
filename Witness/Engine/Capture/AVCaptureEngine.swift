@@ -654,7 +654,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private struct Callbacks {
         var onReading: (@Sendable (CameraReading) -> Void)?
-        var onTrouble: (@Sendable (String) -> Void)?
+        var onTrouble: (@Sendable (CaptureTrouble) -> Void)?
         var onInterruptionEnded: (@Sendable () -> Void)?
         var onAudioSample: (@Sendable (CMSampleBuffer, Double) -> Void)?
         var onDrop: (@Sendable (DropEvent) -> Void)?
@@ -741,7 +741,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         get { callbackLock.withLockUnchecked { $0.onReading } }
         set { callbackLock.withLockUnchecked { $0.onReading = newValue } }
     }
-    var onTrouble: (@Sendable (String) -> Void)? {
+    var onTrouble: (@Sendable (CaptureTrouble) -> Void)? {
         get { callbackLock.withLockUnchecked { $0.onTrouble } }
         set { callbackLock.withLockUnchecked { $0.onTrouble = newValue } }
     }
@@ -2502,7 +2502,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             AppLogger.warn("capture", "stepped down: \(fallbackNote)")
         }
         if finalInterrupted {
-            onTrouble?(Self.interruptionMessage(for: postProbe.interruptionReason))
+            onTrouble?(.interrupted(Self.interruption(for: postProbe.interruptionReason)))
         }
 
         return .opened(makeOpenResult(session: builtSession, effectiveSetup: effectiveSetup))
@@ -4297,7 +4297,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.error("capture", "runtime error: \(err?.localizedDescription ?? "unknown") (\(err?.code ?? 0))")
-                self.onTrouble?("The camera stopped")
+                self.onTrouble?(.stopped(detail: nil))
                 self.sessionQueue.async { [weak self, weak s] in
                     guard let self, let s, self.session === s else { return }
                     let runningNow = s.isRunning
@@ -4330,7 +4330,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                                 // openOnQueue already tried the last-resort single camera.
                                 AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
                                 self.built = nil
-                                self.onTrouble?("The camera stopped")
+                                self.onTrouble?(.stopped(detail: nil))
                                 return
                             }
                             AppLogger.warn("capture", "attempting last-resort single-camera recovery after \(failureDesc)")
@@ -4359,7 +4359,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                             }
                             AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
                             self.built = nil
-                            self.onTrouble?("The camera stopped")
+                            self.onTrouble?(.stopped(detail: nil))
                             return
                         }
                         AppLogger.error("capture", "skipping blind restart for non-retryable runtime error (\(err?.code ?? 0))")
@@ -4385,7 +4385,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.warn("capture", "interrupted: reason=\(raw ?? -1)")
-                self.onTrouble?(Self.interruptionMessage(for: reason))
+                self.onTrouble?(.interrupted(Self.interruption(for: reason)))
             }
         )
 
@@ -4412,7 +4412,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     }
                     guard running, !interrupted else {
                         if !running {
-                            self.onTrouble?("The camera stopped")
+                            self.onTrouble?(.stopped(detail: nil))
                         }
                         return
                     }
@@ -4631,22 +4631,22 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         isNonRetryableRuntimeError(domain: error?.domain, code: error?.code)
     }
 
-    private static func interruptionMessage(for reason: AVCaptureSession.InterruptionReason?) -> String {
+    private static func interruption(for reason: AVCaptureSession.InterruptionReason?) -> CaptureInterruption {
         switch reason {
         case .videoDeviceNotAvailableInBackground:
-            return "You left the app"
+            return .background
         case .audioDeviceInUseByAnotherClient:
-            return "A call came in"
+            return .microphoneInUse
         case .videoDeviceInUseByAnotherClient:
-            return "Another app took the camera"
+            return .cameraInUse
         case .videoDeviceNotAvailableWithMultipleForegroundApps:
-            return "Camera unavailable in split view"
+            return .multipleApps
         case .videoDeviceNotAvailableDueToSystemPressure:
-            return "The phone got too hot"
+            return .systemPressure
         case .sensitiveContentMitigationActivated:
-            return "Camera paused by system"
+            return .pausedBySystem
         default:
-            return "Interrupted"
+            return .unknown
         }
     }
 
@@ -4699,7 +4699,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 self.onSessionReopened?(result)
             } catch {
                 AppLogger.error("capture", "audio route rebuild failed: \(error.localizedDescription)")
-                self.onTrouble?(error.localizedDescription)
+                self.onTrouble?(.stopped(detail: error.localizedDescription))
             }
         }
         pendingRouteRebuild = work
@@ -5937,7 +5937,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         let detail = movie.lastError?.localizedDescription ?? msg
                         if take.latchTerminalMovieFailure(role: role, message: detail) {
                             AppLogger.error("capture", "terminal writer failure on \(role.rawValue).mov: \(detail)")
-                            onTrouble?("Recording failed (\(role.rawValue).mov): \(detail)")
+                            onTrouble?(.recordingFailed(detail: "Recording failed (\(role.rawValue).mov): \(detail)"))
                         }
                     }
                 }

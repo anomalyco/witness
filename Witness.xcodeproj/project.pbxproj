@@ -70,6 +70,7 @@
 		68992A2EC99732BCA8D067D4 /* COLMAPExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D57C9FA9860A4B22D74AABC /* COLMAPExporter.swift */; };
 		69344ED27C6F541E24CBDCA4 /* FlickerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 802761EE7CB9B7FA445DB522 /* FlickerSheetView.swift */; };
 		693B2C3600F344ED8290FE01 /* MetalViewfinderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38535C518EE088238E7472E0 /* MetalViewfinderView.swift */; };
+		695171923718F6CDA45D74BB /* CameraStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 230C2FB84B5928DFAADEC869 /* CameraStatus.swift */; };
 		6A46C217E47E08AE6DA421DA /* PrevizOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 807C67A583174EFB416BF991 /* PrevizOverlay.swift */; };
 		6A8BAD063547C2B880D1A051 /* LensCalibrationEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43E34942A415F58C958B96FD /* LensCalibrationEngine.swift */; };
 		6BE4FD82B57A99D61E214CD5 /* LiveWitnessBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF9C747528C7868E60CCAB6 /* LiveWitnessBackend.swift */; };
@@ -189,6 +190,7 @@
 		1F013092DE73F29EA93DC6F8 /* EXRExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EXRExporter.swift; sourceTree = "<group>"; };
 		20C4C85ACC866606DB86391C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		21793A0F454CE29EA3B499B1 /* BuiltInLooks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuiltInLooks.swift; sourceTree = "<group>"; };
+		230C2FB84B5928DFAADEC869 /* CameraStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraStatus.swift; sourceTree = "<group>"; };
 		2321568E2E254C49B3942099 /* ToolsMenuSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsMenuSheet.swift; sourceTree = "<group>"; };
 		245FF0632197D30B7302744D /* MovieWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieWriter.swift; sourceTree = "<group>"; };
 		2B5D1A201E4E31254951305B /* PrompterOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrompterOverlay.swift; sourceTree = "<group>"; };
@@ -554,6 +556,7 @@
 			children = (
 				672FF525461EA0FF54427F76 /* AppSetup.swift */,
 				6B884AE19554EC440F279EEF /* BundleFiles.swift */,
+				230C2FB84B5928DFAADEC869 /* CameraStatus.swift */,
 				49C486AADC97068A857DCF75 /* ColorScience.swift */,
 				6FFCD3BB827627378D139750 /* EngineContract.swift */,
 				E9A830D74D6E0BCEE140A0F0 /* Gear.swift */,
@@ -844,6 +847,7 @@
 				68992A2EC99732BCA8D067D4 /* COLMAPExporter.swift in Sources */,
 				D1E5FD107BF679944300C524 /* CalibrationSheetView.swift in Sources */,
 				01F73674F747BCCD6BD85FA4 /* CameraRefusedView.swift in Sources */,
+				695171923718F6CDA45D74BB /* CameraStatus.swift in Sources */,
 				94AA525020D63CF3AE4B07A1 /* ClockSync.swift in Sources */,
 				B75C5815842E31CF438E317F /* ColorPipeline.metal in Sources */,
 				304B67C59C5CD1C9547ED96F /* ColorScience.swift in Sources */,

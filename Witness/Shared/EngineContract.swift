@@ -299,7 +299,27 @@ final class WitnessStore {
     var isFront: Bool = false
     var sessionOwner: SessionOwner = .none
     var isSessionReady: Bool = false
-    var sessionError: String?
+    /// What is wrong with the camera, or nil. Expected pauses (a sheet, the background) are never problems.
+    var sessionProblem: SessionProblem?
+    /// The plain text of `sessionProblem`. Setting a string stores it as a problem with no kind of its own.
+    var sessionError: String? {
+        get { sessionProblem?.text }
+        set {
+            guard let newValue else {
+                sessionProblem = nil
+                return
+            }
+            if sessionProblem?.text != newValue {
+                sessionProblem = SessionProblem(.other, detail: newValue)
+            }
+        }
+    }
+    /// What the running camera lacks compared with the chosen setup, or nil when it runs as chosen.
+    var lighterSetup: LighterSetup?
+    /// An object scan is opening its camera.
+    var isObjectScanStarting: Bool = false
+    /// A tracked (ARKit) preview is on screen and has not drawn its first frame yet.
+    var isTrackedPreviewStarting: Bool = false
     var phase: CapturePhase = .idle
     var elapsedSeconds: Double = 0
     var activeBundleName: String?
