@@ -46,16 +46,16 @@ extension CameraStateCard.Content {
                 name: name,
                 symbol: "mic.slash",
                 title: "Another app is using the microphone",
-                text: "The camera comes back when it’s done.",
-                explainer: .cameraInUse
+                text: "The camera comes back when it’s done."
             )
         case .cameraInUse:
             self.init(
                 name: name,
                 symbol: "camera.badge.clock",
                 title: "Another app is using the camera",
-                text: "It comes back when that app lets go.",
+                text: "It comes back when that app lets\u{00A0}go.",
                 action: .retry,
+                isActionQuiet: true,
                 explainer: .cameraInUse
             )
         case .multipleApps:
@@ -78,15 +78,16 @@ extension CameraStateCard.Content {
                 symbol: "pause.circle",
                 title: "The camera is paused",
                 text: "It usually comes back in a moment.",
-                action: .retry
+                action: .retry,
+                isActionQuiet: true
             )
         case .startFailed, .timedOut:
             self.init(
                 name: name,
                 symbol: "exclamationmark.triangle",
                 title: "The camera didn’t start",
+                // No detail: it is written by the engines, with their own names in it.
                 text: "If it keeps happening, restart your iPhone.",
-                detail: problem.detail,
                 action: .retry
             )
         case .stopped:
@@ -94,8 +95,7 @@ extension CameraStateCard.Content {
                 name: name,
                 symbol: "exclamationmark.triangle",
                 title: "The camera stopped",
-                // The engine's own words are sometimes just the title again.
-                detail: problem.detail == problem.text ? nil : problem.detail,
+                detail: Self.systemText(problem.detail == problem.text ? nil : problem.detail),
                 action: .retry
             )
         case .other:
@@ -103,11 +103,19 @@ extension CameraStateCard.Content {
         }
     }
 
+    /// The system's own words for why it stopped. Engines put theirs before or instead of them, and those stay in the log.
+    private static func systemText(_ detail: String?) -> String? {
+        guard let words = detail?.components(separatedBy: " stopped: ").last,
+              !["(", "session"].contains(where: words.localizedCaseInsensitiveContains) else { return nil }
+        return words
+    }
+
     /// Opened by "Why?" on the lighter setup notice, so the drawing is there from the start.
     init(_ setup: LighterSetup) {
         self.init(
             name: "lighterSetup",
             title: setup.line,
+            text: setup.reason,
             action: .done,
             explainer: setup.becauseOfHeat ? .heat : .lighterSetup,
             isAlwaysExplained: true
@@ -123,6 +131,15 @@ extension LighterSetup {
         case (true, nil): "Filming with one camera"
         case (false, let format?): "Filming in \(format)"
         case (false, nil): ""
+        }
+    }
+
+    var reason: String {
+        if becauseOfHeat { return Explainer.heat.caption }
+        return switch (secondCameraOff, format != nil) {
+        case (true, true): "This iPhone couldn’t run both cameras at this quality, so it films with one in a lighter\u{00A0}format."
+        case (true, false): "This iPhone couldn’t run both cameras at this quality, so it films with\u{00A0}one."
+        case (false, _): "This iPhone couldn’t run the chosen format just now, so it films in a lighter\u{00A0}one."
         }
     }
 }
@@ -157,6 +174,8 @@ struct CameraStateCard: View {
         /// Technical text, kept small.
         var detail: String? = nil
         var action: Action? = nil
+        /// For what ends by itself, where trying again is only an extra.
+        var isActionQuiet = false
         var explainer: Explainer? = nil
         var isAlwaysExplained = false
     }
@@ -189,15 +208,15 @@ struct CameraStateCard: View {
     private var isSideBySide: Bool { isShort && space.width >= 540 && openExplainer != nil }
 
     /// Lying down there is width to spare, and large text needs it to keep the button in view.
-    private var wordsWidth: CGFloat { typeSize > .xLarge && !isSideBySide ? 440 : 304 }
+    private var wordsWidth: CGFloat { typeSize > .xLarge && !isSideBySide ? 440 : 330 }
 
     private var maxWidth: CGFloat {
         guard isShort else { return 320 }
-        return isSideBySide ? 620 : wordsWidth + Self.padding * 2
+        return isSideBySide ? 650 : wordsWidth + Self.padding * 2
     }
 
-    /// The explainer's caption says the same and more, so it takes the line's place.
-    private var text: String? { openExplainer?.caption ?? content.text }
+    /// An unfolded explainer's caption says the same and more, so it takes the line's place.
+    private var text: String? { hasToggle ? openExplainer?.caption ?? content.text : content.text }
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -245,7 +264,7 @@ struct CameraStateCard: View {
                     .padding(.top, 18)
                     .padding(.bottom, hasToggle ? 2 : 0)
             }
-            if hasToggle { toggle }
+            if hasToggle { toggle() }
         }
         .frame(maxWidth: .infinity)
     }
@@ -260,19 +279,23 @@ struct CameraStateCard: View {
                             .foregroundStyle(.white.opacity(0.75))
                             .accessibilityHidden(true)
                     }
-                    words(.leading)
+                    VStack(alignment: .leading, spacing: 0) {
+                        words(.leading)
+                        // Without a button beside it, it lines up with the words.
+                        if content.action == nil, hasToggle { toggle(.leading) }
+                    }
                 }
                 if let explainer = openExplainer, !isSideBySide {
                     drawing(explainer)
                         .padding(.top, 12)
                 }
-                if content.action != nil || hasToggle {
+                if let action = content.action {
                     HStack(spacing: 16) {
-                        if let action = content.action { button(action) }
-                        if hasToggle { toggle }
+                        button(action)
+                        if hasToggle { toggle() }
                     }
-                    .padding(.top, content.action == nil ? 2 : 14)
-                    .padding(.bottom, content.action != nil && hasToggle ? 14 : 0)
+                    .padding(.top, 14)
+                    .padding(.bottom, hasToggle ? 14 : 0)
                 }
             }
             // The same width with and without the drawing beside it, so opening it never rewraps the title.
@@ -327,18 +350,26 @@ struct CameraStateCard: View {
     }
 
     private func button(_ action: Action) -> some View {
-        Button(action: onAction) {
+        let button = Button(action: onAction) {
             Text(action.title)
+                .fontWeight(.semibold)
                 .lineLimit(1)
                 .padding(.horizontal, 8)
         }
-        .witnessProminent()
+        return Group {
+            if content.isActionQuiet {
+                // Flat, because glass on the card's own glass turns muddy.
+                button.buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large).tint(.white)
+            } else {
+                button.witnessProminent()
+            }
+        }
         .accessibilityIdentifier(action.id)
     }
 
     private var hasToggle: Bool { content.explainer != nil && !content.isAlwaysExplained }
 
-    private var toggle: some View {
+    private func toggle(_ alignment: Alignment = .center) -> some View {
         Button {
             withAnimation(WT.motion(WT.unfold, reduce: reduceMotion)) { isExplained.toggle() }
         } label: {
@@ -350,7 +381,7 @@ struct CameraStateCard: View {
             }
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(.white.opacity(0.8))
-            .frame(minWidth: 64, minHeight: WT.hitMin)
+            .frame(minWidth: 64, minHeight: WT.hitMin, alignment: alignment)
             .contentShape(.rect)
         }
         .buttonStyle(WitnessPressStyle())
@@ -427,9 +458,9 @@ extension CameraState {
         SessionProblem(.multipleApps),
         SessionProblem(.tooHot),
         SessionProblem(.pausedBySystem),
-        SessionProblem(.startFailed, detail: "Cannot Complete Action (-11819)"),
-        SessionProblem(.timedOut, detail: "No picture after 15 seconds"),
-        SessionProblem(.stopped, detail: "Media services were reset (-11819)"),
+        SessionProblem(.startFailed, detail: "The camera didn't start (multi-cam unsupported)."),
+        SessionProblem(.timedOut, detail: "Camera timed out starting ARKit (film)."),
+        SessionProblem(.stopped, detail: "Tracking camera stopped: Required sensor failed."),
         SessionProblem(.other, detail: "The camera needs a moment"),
     ].map(CameraState.problem)
 

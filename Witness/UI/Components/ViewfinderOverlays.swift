@@ -1376,6 +1376,7 @@ struct SurveyOverlayView: View {
     let store: WitnessStore
     /// Markers and the crosshair belong to the picture, so they go when it does.
     let isPictureReady: Bool
+    @Binding var bottomBarHeight: CGFloat
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1420,6 +1421,7 @@ struct SurveyOverlayView: View {
                     topBar(survey: survey)
                     Spacer(minLength: 0)
                     bottomBar(survey: survey, isWide: isWide)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomBarHeight = $0 }
                 }
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -1538,6 +1540,7 @@ struct SurveyOverlayView: View {
             WT.hapticLight()
             store.backend?.setSurveyFloorFromReticle()
         }
+        .disabled(!isPictureReady)
         .accessibilityHint("Uses the surface under the crosshair")
         GlassTextButton(title: useImperial ? "Feet" : "Meters", id: "survey.units") {
             WT.hapticSelect()
@@ -1569,6 +1572,7 @@ struct SurveyOverlayView: View {
                 .lineLimit(1)
         }
         .witnessProminent()
+        .disabled(!isPictureReady)
         .accessibilityLabel("Add \(selectedKind.label) point")
         .accessibilityIdentifier("survey.add_point")
 

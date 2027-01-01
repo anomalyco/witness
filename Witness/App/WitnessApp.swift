@@ -846,7 +846,7 @@ struct WitnessApp: App {
         if let state = launch.cameraState {
             // The simulated camera starts first, so it does not undo this.
             try? await Task.sleep(for: .milliseconds(600))
-            stageCameraState(state)
+            await stageCameraState(state)
         }
 
         if launch.startRecording && !store.phase.isActivelyRecording && !router.showOnboarding {
@@ -857,26 +857,48 @@ struct WitnessApp: App {
 
     /// `-camerastate <name>`: a state of `CameraState`, `lighter-one-camera`, `lighter-format`, `lighter-heat`,
     /// `room-starting`, or `tracked-starting`, which waits for real: spinner, line, then the retry card.
-    /// `+open` after the name unfolds its explainer.
+    /// `lighter-back` runs lighter with the back camera only. `quick-switch` ends a problem with the picture live,
+    /// then switches once for a moment. After the name, `+open` unfolds its explainer, `+take` adds the message
+    /// after a take, and `+late` waits 6 seconds first.
     @MainActor
-    private func stageCameraState(_ words: String) {
-        let name = words.replacingOccurrences(of: "+open", with: "")
-        router.debugOpensExplainers = name != words
+    private func stageCameraState(_ words: String) async {
+        let parts = words.split(separator: "+").map(String.init)
+        let name = parts.first ?? ""
+        router.debugOpensExplainers = parts.contains("open")
+        if parts.contains("late") { try? await Task.sleep(for: .seconds(6)) }
+        if parts.contains("take"), let take = store.recordings.first {
+            store.postTakeBanner = PostTakeBanner(
+                recording: take,
+                health: TakeHealth(grade: .warn, summary: "The camera stopped during this take", issues: []),
+                expiresAt: Date().addingTimeInterval(30)
+            )
+        }
         if let setup = LighterSetup.sample(name) {
             store.lighterSetup = setup
+        } else if name == "lighter-back" {
+            hold {
+                let setup = store.isFront ? nil : LighterSetup.sample("lighter-one-camera")
+                if store.lighterSetup != setup { store.lighterSetup = setup }
+            }
+        } else if name == "quick-switch" {
+            store.isTrackedPreviewStarting = true
+            try? await Task.sleep(for: .seconds(1))
+            store.sessionProblem = SessionProblem(.cameraInUse)
+            store.isTrackedPreviewStarting = false
+            try? await Task.sleep(for: .seconds(2))
+            store.sessionProblem = nil
+            try? await Task.sleep(for: .seconds(1))
+            store.isTrackedPreviewStarting = true
+            try? await Task.sleep(for: .milliseconds(300))
+            store.isTrackedPreviewStarting = false
         } else if name == "room-starting" {
             store.scanSubmode = .room
             store.mode = .scan
             store.isRoomScanStarting = true
         } else if name == "tracked-starting" {
-            // Held, because every restart of the simulated camera ends it.
-            Task { @MainActor in
-                while !Task.isCancelled {
-                    if !store.isTrackedPreviewStarting { store.isTrackedPreviewStarting = true }
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-            }
-        } else if case .problem(let problem) = CameraState.sample(name) {
+            hold {
+                if !store.isTrackedPreviewStarting { store.isTrackedPreviewStarting = true }
+            }        } else if case .problem(let problem) = CameraState.sample(name) {
             store.sessionProblem = problem
         } else if let wait = CameraState.sample(name) {
             router.debugCameraState = wait
@@ -884,6 +906,16 @@ struct WitnessApp: App {
         }
     }
 
+    /// Keeps a staged value, because every restart of the simulated camera undoes it.
+    @MainActor
+    private func hold(_ set: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            while !Task.isCancelled {
+                set()
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
     /// The Library refreshes as it opens, so a staged state goes in after that.
     @MainActor
     private func stageProjects(_ words: String?) async {

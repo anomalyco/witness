@@ -432,7 +432,13 @@ struct MessagePill: View {
                     Text(label)
                         .fontWeight(.semibold)
                         .foregroundStyle(.primary)
+                        .padding(.leading, 11)
                         .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(WT.hairlineStrong)
+                                .frame(width: 1, height: 18)
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -668,7 +674,8 @@ struct PostTakeToast: View {
             dragX = 0
             // Someone using VoiceOver needs time to reach it, so it waits for them.
             guard !UIAccessibility.isVoiceOverRunning else { return }
-            try? await Task.sleep(for: .seconds(max(2, banner.expiresAt.timeIntervalSinceNow)))
+            // The floor is for one that waited behind a card.
+            try? await Task.sleep(for: .seconds(max(4, banner.expiresAt.timeIntervalSinceNow)))
             if !Task.isCancelled { onDismiss() }
         }
         .accessibilityElement(children: .contain)
