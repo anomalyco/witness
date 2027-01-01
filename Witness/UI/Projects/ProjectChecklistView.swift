@@ -201,6 +201,7 @@ struct ProjectChecklist: View {
                         WitnessDivider(leading: 48)
                             .padding(.trailing, 16)
                     }
+                    let scanLoading = row.kind == .scan && !store.didDiscoverGear
                     ProjectChecklistRowView(
                         row: row,
                         isOpen: open == row.kind,
@@ -209,6 +210,8 @@ struct ProjectChecklist: View {
                         onStart: { capture.start(row.kind) },
                         onSkip: { skip(row.kind, $0) }
                     )
+                    .opacity(scanLoading ? 0.4 : 1)
+                    .disabled(scanLoading)
                     .id(row.kind)
                 }
             }

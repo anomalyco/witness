@@ -560,11 +560,11 @@ actor SessionCoordinator {
         // Unblock old waiters without reporting the outgoing owner's timeout.
         defer { resumeWaiters(upTo: gen, owner: currentOwner, advanceSettled: false) }
         if !isTeardown { inFlightStartTask?.cancel() }
+        AppLogger.error("session", "WATCHDOG: stuck \(String(format: "%.1f", seconds))s in \(stage)")
+        AppLogger.shared.flushAsync()
         guard gen == generation else { return }
         cur.stalled = true
         activeStage = cur
-        AppLogger.error("session", "WATCHDOG: stuck \(String(format: "%.1f", seconds))s in \(stage)")
-        AppLogger.shared.flushAsync()
         let message = isTeardown
             ? "Camera is slow to release (\(shortLabel))."
             : "Camera timed out starting \(shortLabel)."
