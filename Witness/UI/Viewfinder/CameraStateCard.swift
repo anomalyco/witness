@@ -72,7 +72,7 @@ extension CameraStateCard.Content {
                 title: "iPhone needs to cool down",
                 text: "The camera comes back by itself.",
                 explainer: .heat,
-                explanation: "Witness keeps filming while warm and stops only when iOS needs to cool down."
+                explanation: "Witness keeps filming while warm and stops only when iOS needs to cool\u{00A0}down."
             )
         case .pausedBySystem:
             self.init(
@@ -119,7 +119,7 @@ extension CameraStateCard.Content {
             title: setup.line,
             text: setup.reason,
             action: .done,
-            explainer: setup.becauseOfHeat ? .heat : .lighterSetup,
+            explainer: .lighterSetup,
             lighterDrawing: .init(setup: setup, hasTwoCameras: hasTwoCameras || setup.secondCameraOff, frontLeads: frontLeads),
             isAlwaysExplained: true
         )
