@@ -106,6 +106,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var activeConfiguration: ARFaceTrackingConfiguration?
     private var openAskedHost: Double = 0
     private var loggedFirstFrame = false
+    private var lastLoggedTrackingKey = ""
 
     var onProgress: (@Sendable (ScanProgress) -> Void)?
     var onTrouble: (@Sendable (String) -> Void)?
@@ -169,6 +170,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     activeConfiguration = cfg
                     openAskedHost = t0
                     loggedFirstFrame = false
+                    lastLoggedTrackingKey = ""
                     session.delegate = self
                     session.delegateQueue = queue
                     session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
@@ -418,6 +420,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 lastFaceSeenHost = 0
                 let hadFirstFrame = loggedFirstFrame
                 loggedFirstFrame = false
+                lastLoggedTrackingKey = ""
                 let openBefore = stateLock.withLock { s -> Bool in
                     let prev = s.isOpen
                     s.isOpen = false
@@ -551,12 +554,21 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             lastProgressEmitHost = tHost
             let sees = trackedAnchor != nil || (lastFaceSeenHost > 0 && tHost - lastFaceSeenHost < 0.5)
             let light = frame.lightEstimate
-            let trackingLabel: String = switch frame.camera.trackingState {
-            case .normal: sees ? "Tracking face" : "No face"
-            case .notAvailable: "Starting"
-            case .limited(.excessiveMotion): "Hold still"
-            case .limited(.insufficientFeatures): "More light"
-            case .limited: "Initializing"
+            let ambient = light.map { Double($0.ambientIntensity) }
+            let trackingLabel = Self.trackingLabel(
+                for: frame.camera.trackingState,
+                seesFace: sees,
+                ambientIntensity: ambient
+            )
+            let stateCode = Self.trackingStateCode(frame.camera.trackingState)
+            let logKey = "\(trackingLabel)|\(stateCode)|\(sees)"
+            if logKey != lastLoggedTrackingKey {
+                lastLoggedTrackingKey = logKey
+                let lumensText = ambient.flatMap { $0.isFinite ? String(format: "%.0f", $0) : nil } ?? "nil"
+                AppLogger.info(
+                    "facescan",
+                    "tracking=\(trackingLabel) state=\(stateCode) seesFace=\(sees) lumens=\(lumensText) depth=\(frame.capturedDepthData != nil)"
+                )
             }
             let elapsed: Double = run.flatMap { r in r.firstTHost.map { max(0, tHost - $0) } } ?? 0
             let vCount = latestTracked?.vertices.count ?? run?.vertexCount ?? 0
@@ -573,7 +585,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 s.progress.elapsedSeconds = elapsed
                 s.progress.trackingLabel = trackingLabel
                 s.progress.cameraGrainIntensity = frame.cameraGrainIntensity
-                s.progress.ambientLumens = Double(light?.ambientIntensity ?? 1000)
+                s.progress.ambientLumens = ambient.flatMap { $0.isFinite ? $0 : nil } ?? 1000
                 s.progress.ambientKelvin = Double(light?.ambientColorTemperature ?? 5600)
                 s.progress.statusNote = sees ? lastStatusNote : "Center your face in frame"
                 return s.progress
@@ -624,6 +636,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             let options: ARSession.RunOptions = run == nil ? [.resetTracking, .removeExistingAnchors] : []
             session.run(cfg, options: options)
         }
+        lastLoggedTrackingKey = ""
         lastStatusNote = run != nil ? "Recording face" : "Center your face"
         let p = stateLock.withLock { s -> ScanProgress in
             s.progress.trackingLabel = "Starting"
@@ -632,6 +645,58 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
         onProgress?(p)
         onInterruptionEnded?()
+    }
+
+    /// Maps ARKit's camera tracking state and face-anchor lock to a short status label.
+    /// With `isWorldTrackingEnabled`, `frame.camera.trackingState` reflects the rear camera's
+    /// world tracking, so `.limited(.insufficientFeatures)` must not mask a tracked face or
+    /// blame low light in normal, bright, or unmeasured scenes.
+    static func trackingLabel(
+        for state: ARCamera.TrackingState,
+        seesFace: Bool,
+        ambientIntensity: Double?
+    ) -> String {
+        switch state {
+        case .notAvailable:
+            return "Starting"
+        case .normal:
+            return seesFace ? "Tracking face" : "No face"
+        case .limited(let reason):
+            switch reason {
+            case .excessiveMotion:
+                return "Hold still"
+            case .insufficientFeatures:
+                if seesFace { return "Tracking face" }
+                if let lumens = ambientIntensity, lumens.isFinite {
+                    // ARLightEstimate.ambientIntensity: 1000 is neutral, typically 0 (very dark) to ~2000 (very bright).
+                    // Ignore 0 so an uninitialized estimate without a face probe is not treated as darkness.
+                    if lumens > 0, lumens < 250 { return "Low light" }
+                    if lumens >= 1800 { return "Avoid direct sun" }
+                }
+                return "No face"
+            case .initializing, .relocalizing:
+                return seesFace ? "Tracking face" : "Initializing"
+            @unknown default:
+                return seesFace ? "Tracking face" : "Initializing"
+            }
+        }
+    }
+
+    private static func trackingStateCode(_ state: ARCamera.TrackingState) -> String {
+        switch state {
+        case .normal:
+            return "normal"
+        case .notAvailable:
+            return "notAvailable"
+        case .limited(let reason):
+            switch reason {
+            case .initializing: return "limited.initializing"
+            case .excessiveMotion: return "limited.excessiveMotion"
+            case .insufficientFeatures: return "limited.insufficientFeatures"
+            case .relocalizing: return "limited.relocalizing"
+            @unknown default: return "limited.other"
+            }
+        }
     }
 
     // MARK: - OBJ Writer (with UVs, smooth normals, guaranteed trailing newline)

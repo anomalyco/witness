@@ -503,6 +503,7 @@ final class LiveWitnessBackend: WitnessBackend {
         if nextCaptureToken == 0 { nextCaptureToken = 1 }
         let tok = nextCaptureToken
         activeCaptureToken.withLock { $0 = tok }
+        lastCoachSignal = nil
         return tok
     }
 
@@ -3631,6 +3632,7 @@ final class LiveWitnessBackend: WitnessBackend {
     func triggerPrimaryAction() {
         pendingToolOpen = nil
         guard previz.opening == nil else { return }
+        lastCoachSignal = nil
         coach.userPressedRecord()
         store.coachHint = nil
         store.postTakeBanner = nil
@@ -8922,6 +8924,14 @@ final class LiveWitnessBackend: WitnessBackend {
             store.coachHint = nil
         }
         guard store.isSessionReady, store.phase == .idle || store.phase == .recording else { return }
+        let allowsEngineCoach: Bool = switch store.sessionOwner {
+        case .avCapture: store.phase == .recording || store.isFront
+        case .arWorld(let purpose): purpose == "film" && store.phase == .recording
+        default: false
+        }
+        if !allowsEngineCoach {
+            lastCoachSignal = nil
+        }
         let signal: CoachEngine.Signal? = {
             if store.phase == .recording, store.telemetry.exposureShifted { return .exposureShifted }
             if store.telemetry.lensSmudged { return .lensSmudged }

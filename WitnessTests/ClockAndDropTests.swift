@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import ARKit
 import CoreMedia
 @testable import Witness
 
@@ -175,6 +176,24 @@ struct ClockAndDropTests {
         }
         #expect(!coach.isLearned(.slower))
         #expect(!coach.isLearned(.moreLight))
+    }
+
+    @Test("FaceScanEngine trackingLabel does not blame low light when tracked, bright, or unmeasured")
+    func faceScanTrackingLabel() {
+        #expect(FaceScanEngine.trackingLabel(for: .notAvailable, seesFace: false, ambientIntensity: nil) == "Starting")
+        #expect(FaceScanEngine.trackingLabel(for: .normal, seesFace: true, ambientIntensity: 1000) == "Tracking face")
+        #expect(FaceScanEngine.trackingLabel(for: .normal, seesFace: false, ambientIntensity: 1000) == "No face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.excessiveMotion), seesFace: true, ambientIntensity: 1000) == "Hold still")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.initializing), seesFace: false, ambientIntensity: nil) == "Initializing")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.initializing), seesFace: true, ambientIntensity: 1000) == "Tracking face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: true, ambientIntensity: 120) == "Tracking face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: true, ambientIntensity: 2000) == "Tracking face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: nil) == "No face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: 0) == "No face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: .nan) == "No face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: 1000) == "No face")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: 120) == "Low light")
+        #expect(FaceScanEngine.trackingLabel(for: .limited(.insufficientFeatures), seesFace: false, ambientIntensity: 1950) == "Avoid direct sun")
     }
 
     @Test("A take without the requested room depth warns even without a depth writer")

@@ -6720,13 +6720,23 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         // Idle framing/lighting coach hint.
         var isDark = false
-        if let eye = snap.leadEye, !eye.device.isAdjustingExposure {
+        if let eye = snap.leadEye, eye.role == .face, !eye.device.isAdjustingExposure {
             let d = eye.device
             let expS = d.exposureDuration.isNumeric ? d.exposureDuration.seconds : 0
+            let iso = Double(d.iso)
+            let maxISO = Double(d.activeFormat.maxISO)
             let target = max(1e-6, snap.setup.light.seconds(eye.want.fps))
-            let off = min(0.0, Double(d.exposureTargetOffset.isFinite ? d.exposureTargetOffset : 0))
-            let needed = Double(d.iso) * expS / target * pow(2.0, -off)
-            isDark = needed > min(1600.0, Double(d.activeFormat.maxISO))
+            let rawOff = Double(d.exposureTargetOffset)
+            let off = rawOff.isFinite ? min(8.0, max(-8.0, rawOff)) : 0.0
+            if expS.isFinite, expS > 0, iso.isFinite, iso > 0, maxISO.isFinite, maxISO > 0 {
+                // Keep positive offsets so overexposed locked/manual high-ISO frames are not called dark.
+                // While auto/follow steers exposure, only extrapolate negative offsets near maxISO
+                // (matching JudgeEngine during recording; isAdjustingExposure stays false in .custom).
+                let isAutoSteered = snap.setup.light.way != .hand && !snap.aeafLocked && !eye.follow.isHolding
+                let effectiveOff = (off < 0 && isAutoSteered && iso < maxISO * 0.98) ? 0.0 : off
+                let needed = iso * expS / target * pow(2.0, -effectiveOff)
+                isDark = needed > min(1600.0, maxISO)
+            }
         }
         let sig: CoachEngine.Signal?
         if snap.smudged {
