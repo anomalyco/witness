@@ -13,7 +13,6 @@ struct RootView: View {
     @State private var showStopAudioCloseConfirm = false
     @State private var setupBeforeOnboarding: AppSetupMode?
     @State private var welcomeExit = WelcomeExit.none
-    @Namespace private var libraryZoom
 
     private var shouldPresentPortraitControls: Bool {
         router.isControlsOpen &&
@@ -347,7 +346,6 @@ struct RootView: View {
                     libraryDestination(route)
                 }
         }
-        .environment(\.libraryZoom, libraryZoom)
         .sheet(item: $router.librarySheet) { sheet in
             librarySheetContent(sheet)
                 .preferredColorScheme(.dark)
@@ -359,6 +357,7 @@ struct RootView: View {
     private func libraryDestination(_ route: LibraryRoute) -> some View {
         switch route {
         case .take(let bundle):
+            // The standard push. A zoom transition inside this sheet blanks the whole sheet on iOS 27.
             InspectorView(
                 store: store,
                 router: router,
@@ -366,7 +365,6 @@ struct RootView: View {
                 initialTab: router.requestedInspectorTab,
                 onClose: { leaveTake(bundle) }
             )
-            .navigationTransition(.zoom(sourceID: bundle.id, in: libraryZoom))
         case .files(let bundle):
             BrowseFilesView(store: store, bundle: latest(bundle))
         case .script(let id):

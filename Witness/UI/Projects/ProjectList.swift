@@ -128,7 +128,5 @@ private struct ProjectCard: View {
             }
         }
         .frame(height: pictureHeight * (summary.isImplicit ? 0.7 : 1) * (isSingleShot ? 1.35 : 1))
-        // A take zooms out of its own tile, never out of a card.
-        .environment(\.libraryZoom, nil)
     }
 }

@@ -1125,7 +1125,6 @@ struct RecordingPicture<Marks: View>: View {
     let cornerRadius: CGFloat
     @ViewBuilder let marks: () -> Marks
 
-    @Environment(\.libraryZoom) private var zoom
     @State private var loaded: (key: String, image: UIImage)?
 
     private var key: String { PosterCache.key(for: bundle) }
@@ -1165,7 +1164,6 @@ struct RecordingPicture<Marks: View>: View {
             .overlay { marks() }
             .clipShape(shape)
             .overlay { shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1) }
-            .modifier(ZoomSource(id: bundle.id, namespace: zoom, cornerRadius: cornerRadius))
             .accessibilityHidden(true)
             .task(id: key) { await load() }
     }
@@ -1183,23 +1181,6 @@ struct RecordingPicture<Marks: View>: View {
         guard !Task.isCancelled, let picture else { return }
         PosterCache.shared.setImage(picture, forKey: key)
         loaded = (key, picture)
-    }
-}
-
-/// Lets a take zoom out of its own poster. Does nothing outside the Library's stack.
-private struct ZoomSource: ViewModifier {
-    let id: String
-    let namespace: Namespace.ID?
-    let cornerRadius: CGFloat
-
-    func body(content: Content) -> some View {
-        if let namespace {
-            content.matchedTransitionSource(id: id, in: namespace) {
-                $0.clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
-            }
-        } else {
-            content
-        }
     }
 }
 

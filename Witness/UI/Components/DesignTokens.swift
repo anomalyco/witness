@@ -1295,18 +1295,6 @@ struct WitnessProminentButtonStyle: PrimitiveButtonStyle {
     }
 }
 
-private struct LibraryZoomKey: EnvironmentKey {
-    static let defaultValue: Namespace.ID? = nil
-}
-
-extension EnvironmentValues {
-    /// Set by `RootView`. Library posters use it with `.matchedTransitionSource(id: bundle.id, in:)`.
-    var libraryZoom: Namespace.ID? {
-        get { self[LibraryZoomKey.self] }
-        set { self[LibraryZoomKey.self] = newValue }
-    }
-}
-
 extension View {
     /// The one main action on a screen. Add `.frame(maxWidth: .infinity)` to the label for a full-width button.
     func witnessProminent() -> some View {

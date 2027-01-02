@@ -91,6 +91,10 @@ struct InspectorView: View {
 
     var body: some View {
         screen
+            .background {
+                ContentSwipeBackBlocker(isBlocking: selectedTab != .info)
+                    .accessibilityHidden(true)
+            }
             .task(id: bundle.id) { await loadBundle() }
             .onAppear { reopenIfNeeded() }
             .onDisappear { closePlayback() }
@@ -2197,5 +2201,59 @@ private struct ZoomableImageView: View {
             width: min(max(raw.width, -maxX), maxX),
             height: min(max(raw.height, -maxY), maxY)
         )
+    }
+}
+
+// MARK: - Swipe Back
+
+/// Turns off the swipe back that starts anywhere on the screen, so scrubbing, probing depth and turning
+/// a model never leave the take. The Back button and the swipe from the screen's edge still work.
+private struct ContentSwipeBackBlocker: UIViewControllerRepresentable {
+    let isBlocking: Bool
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        controller.view.isUserInteractionEnabled = false
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.isBlocking = isBlocking
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.release()
+    }
+
+    final class Controller: UIViewController {
+        var isBlocking = false {
+            didSet { apply() }
+        }
+        private var isShown = false
+        private weak var blocked: UIGestureRecognizer?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            isShown = true
+            apply()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            isShown = false
+            release()
+        }
+
+        func release() {
+            blocked?.isEnabled = true
+            blocked = nil
+        }
+
+        private func apply() {
+            guard isShown, isBlocking else { return release() }
+            guard let gesture = navigationController?.interactiveContentPopGestureRecognizer else { return }
+            gesture.isEnabled = false
+            blocked = gesture
+        }
     }
 }
