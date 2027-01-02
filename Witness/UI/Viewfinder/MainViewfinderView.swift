@@ -22,11 +22,6 @@ struct MainViewfinderView: View {
     @State private var transitionRetryNonce: Int = 0
     /// Follows `store.sessionProblem` a moment later, so one that clears at once is never drawn.
     @State private var shownProblem: SessionProblem?
-    /// News about a lighter setup, until it is read or the next recording starts.
-    @State private var lighterNotice: LighterSetup?
-    /// Lines already shown for the chosen setup, so flipping back to a camera says nothing twice.
-    @State private var shownLighterLines: Set<String> = []
-    @State private var explainedLighterSetup: LighterSetup?
     /// Still true while a closed card fades away.
     @State private var isCardOnScreen = false
     /// Still true while a message fades away.
@@ -331,16 +326,6 @@ struct MainViewfinderView: View {
         .task(id: isCardOpen) { await followCard(isOpen: isCardOpen) }
         .task(id: isCameraBackFromTool) { await trustLiveAspect() }
         .task(id: message != nil) { await followMessage(isShown: message != nil) }
-        .onChange(of: cameraState?.name) { _, name in
-            if name != nil { explainedLighterSetup = nil }
-        }
-        .onChange(of: chosenSetup) { shownLighterLines = [] }
-        .onChange(of: runningLighterLine, initial: true) { _, line in noteLighterSetup(line) }
-        .onChange(of: isCapturing) { _, capturing in
-            guard capturing else { return }
-            lighterNotice = nil
-            explainedLighterSetup = nil
-        }
         .onChange(of: store.previzActive) { _, isOn in
             withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
                 showsPrevizNote = isOn && store.recordsBothCameras
@@ -729,7 +714,7 @@ struct MainViewfinderView: View {
         } else if showsFormatPill {
             if store.permissions.microphone == .denied, isIdleChrome, !router.isControlsOpen {
                 // Only the symbol, so the project keeps its name.
-                GlassCircleButton(symbol: "mic.slash.fill", label: "Microphone off", id: "vf.mic_off", badge: WT.warn) {
+                GlassCircleButton(symbol: "mic.slash.fill", label: "Microphone off", id: "vf.mic_off") {
                     WT.hapticLight()
                     router.openSheet(.audio)
                 }
@@ -776,75 +761,40 @@ struct MainViewfinderView: View {
 
     // MARK: - Message Slot
 
-    /// One line at a time: errors, then news about what just happened, then warnings, then hints.
+    /// One line at a time: errors, then news about what just happened, then warnings.
     private var message: ViewfinderMessage? {
         if let captureMessage { return captureMessage }
         // RootView shows toasts over sheets, so this one waits its turn.
         if let toast = store.statusToast, !toast.isEmpty, router.activeSheet == nil, router.activeCover == nil {
             return ViewfinderMessage(id: "toast_\(toast)", text: toast, isTemporary: true)
         }
-        if let lighterMessage { return lighterMessage }
         if let warning { return warning }
         guard !isChromeHidden else { return nil }
         if case .between(let prompt) = store.phase, !prompt.isEmpty {
             return ViewfinderMessage(id: "between", text: prompt)
-        }
-        if let hint = store.coachHint, !router.isControlsOpen, store.appendTarget == nil {
-            return ViewfinderMessage(
-                id: "hint_\(hint.id)",
-                text: hint.text,
-                tone: hint.tone == .warn || hint.tone == .alert ? .warning : .plain,
-                actionLabel: hint.actionLabel,
-                actionID: hint.actionID
-            )
         }
         return nil
     }
 
     private var captureMessage: ViewfinderMessage? {
         guard store.mode == .scan else { return nil }
-        let (text, isSaved): (String?, Bool) = switch store.scanSubmode {
-        case .room: (store.roomPlan.errorMessage, store.roomPlan.stage == .completed)
-        case .object: (store.objectCapture.errorMessage, store.objectCapture.stage == .completed)
-        case .lidar, .face: (nil, false)
+        // A finished scan is saved, so nothing it says is an error.
+        let text: String? = switch store.scanSubmode {
+        case .room: store.roomPlan.stage == .completed ? nil : store.roomPlan.errorMessage
+        case .object: store.objectCapture.stage == .completed ? nil : store.objectCapture.errorMessage
+        case .lidar, .face: nil
         }
         guard let text, !text.isEmpty else { return nil }
-        // A finished scan is saved. What it says then is a note about how.
-        return ViewfinderMessage(id: "capture", text: text, tone: isSaved ? .warning : .error)
-    }
-
-    private var lighterMessage: ViewfinderMessage? {
-        guard let lighterNotice, lighterNotice.line == store.lighterSetup?.line, store.vfIsFilmMode, !isCapturing,
-              problem == nil, explainedLighterSetup == nil,
-              router.activeSheet == nil, router.activeCover == nil else { return nil }
-        return ViewfinderMessage(
-            id: Self.lighterMessageID,
-            text: lighterNotice.line,
-            actionLabel: "Why?",
-            actionID: Self.lighterMessageID,
-            isTemporary: true,
-            seconds: 8
-        )
+        return ViewfinderMessage(id: "capture", text: text, tone: .error)
     }
 
     private var warning: ViewfinderMessage? {
         let telemetry = store.telemetry
         let isCriticalHeat = telemetry.thermalLevel >= 3 || telemetry.pressureLevel.lowercased() == "shutdown"
-        if isCriticalHeat, problem?.kind != .tooHot {
-            return ViewfinderMessage(id: "hot", text: "iPhone is too hot. Recording may stop.", tone: .warning)
-        }
-        let drops = store.phase == .recording ? telemetry.liveDropsTotal : 0
-        if drops > 0 {
-            return ViewfinderMessage(
-                id: "drops",
-                text: drops == 1 ? "1 frame was dropped" : "\(drops) frames were dropped",
-                tone: .warning
-            )
-        }
-        if telemetry.exposureShifted, store.setup.light.warnOnShift {
-            return ViewfinderMessage(id: "exposure", text: "Exposure changed while locked", tone: .warning)
-        }
-        return nil
+        guard isCriticalHeat, problem?.kind != .tooHot else { return nil }
+        let text = store.phase.isActivelyRecording
+            ? "iPhone is too hot. Recording is about to stop." : "iPhone is too hot to record."
+        return ViewfinderMessage(id: "hot", text: text, tone: .warning)
     }
 
     private var isMessageSlotEmpty: Bool {
@@ -864,9 +814,7 @@ struct MainViewfinderView: View {
             }
             if let message {
                 MessagePill(message: message, onAction: handleMessageAction) {
-                    if message.id == Self.lighterMessageID {
-                        lighterNotice = nil
-                    } else if store.statusToast == message.text {
+                    if store.statusToast == message.text {
                         store.statusToast = nil
                     }
                 }
@@ -1386,25 +1334,9 @@ struct MainViewfinderView: View {
             } else if let state {
                 CameraWaitingView(state: state, showsLine: !store.isRoomScanStarting)
                     .transition(.opacity)
-            } else if let explainedLighterSetup {
-                // The picture is live here, so a tap beside the card only closes it.
-                Color.clear
-                    .contentShape(.rect)
-                    .onTapGesture { closeLighterSetup() }
-                    .accessibilityHidden(true)
-                let content = CameraStateCard.Content(
-                    explainedLighterSetup,
-                    hasTwoCameras: store.captureCameras == .both,
-                    frontLeads: store.effectiveIsFront(for: store.setup)
-                )
-                CameraStateCard(content: content, space: space, onAction: closeLighterSetup)
-                    // Nothing dims a live picture behind it.
-                    .background(.black.opacity(0.55), in: .rect(cornerRadius: 28))
-                    .transition(.softReplace(reduceMotion: reduceMotion))
             }
         }
         .animation(WT.motion(WT.unfold, reduce: reduceMotion), value: state)
-        .animation(WT.motion(WT.unfold, reduce: reduceMotion), value: explainedLighterSetup)
     }
 
     /// Dark enough for white text when there is text, and a light touch for a quick switch.
@@ -1491,8 +1423,7 @@ struct MainViewfinderView: View {
         shownProblem = problem
     }
 
-    /// A state's card, or the one a lighter setup's notice opens.
-    private var isCardOpen: Bool { cameraState?.card != nil || explainedLighterSetup != nil }
+    private var isCardOpen: Bool { cameraState?.card != nil }
 
     /// The second picture comes back once the card has faded, so the two never overlap.
     private func followCard(isOpen: Bool) async {
@@ -1517,33 +1448,6 @@ struct MainViewfinderView: View {
         }
     }
 
-    // MARK: - Lighter Setup
-
-    private static let lighterMessageID = "lighter_setup"
-
-    /// What a running camera films with when it is lighter than chosen. Empty when it runs as chosen, and nil
-    /// while it starts or does another job, so coming back to the same setup is not news.
-    private var runningLighterLine: String? {
-        guard store.isSessionReady, store.vfIsFilmMode, !store.previzActive, !store.survey.active else { return nil }
-        return store.lighterSetup?.line ?? ""
-    }
-
-    /// What decides whether a setup runs as chosen. Changing it makes an old notice news again.
-    private var chosenSetup: [String] {
-        let setup = store.setup
-        return [setup.back.picture, setup.back.codec.name, setup.face.picture, setup.face.codec.name, "\(store.recordsBothCameras)"]
-    }
-
-    private func noteLighterSetup(_ line: String?) {
-        // An open card goes with the setup it explains.
-        explainedLighterSetup = nil
-        guard let line else { return }
-        if lighterNotice?.line != line { lighterNotice = nil }
-        guard !line.isEmpty, shownLighterLines.insert(line).inserted else { return }
-        lighterNotice = store.lighterSetup
-        if opensExplainers { explainedLighterSetup = lighterNotice }
-    }
-
     /// Only ever true while a screenshot is staged.
     private var opensExplainers: Bool {
         #if DEBUG || targetEnvironment(simulator)
@@ -1551,10 +1455,6 @@ struct MainViewfinderView: View {
         #else
         false
         #endif
-    }
-
-    private func closeLighterSetup() {
-        explainedLighterSetup = nil
     }
 
     private func focusOverlay(imageRect: CGRect, visibleSize: CGSize) -> some View {
@@ -1983,9 +1883,6 @@ struct MainViewfinderView: View {
 
     private func handleMessageAction(_ id: String) {
         switch id.lowercased() {
-        case Self.lighterMessageID:
-            explainedLighterSetup = lighterNotice
-            lighterNotice = nil
         case "settings", "open_settings": WT.openAppSettings()
         case "audio", "mic": router.openSheet(.audio)
         case "flicker": router.openSheet(.flicker)

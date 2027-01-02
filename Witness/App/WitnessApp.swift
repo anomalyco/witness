@@ -868,17 +868,23 @@ struct WitnessApp: App {
     /// `room-starting`, or `tracked-starting`, which waits for real: spinner, line, then the retry card.
     /// `lighter-back` runs lighter with the back camera only. `quick-switch` ends a problem with the picture live,
     /// then switches once for a moment. After the name, `+open` unfolds its explainer, `+take` adds the message
-    /// after a take, and `+late` waits 6 seconds first.
+    /// after a broken take, `+take-warn` the one after a take with only notes, and `+late` waits 6 seconds first.
     @MainActor
     private func stageCameraState(_ words: String) async {
         let parts = words.split(separator: "+").map(String.init)
         let name = parts.first ?? ""
         router.debugOpensExplainers = parts.contains("open")
         if parts.contains("late") { try? await Task.sleep(for: .seconds(6)) }
-        if parts.contains("take"), let take = store.recordings.first {
+        let isAdvisory = parts.contains("take-warn")
+        if parts.contains("take") || isAdvisory, var take = store.recordings.first {
+            let issues = isAdvisory ? [
+                HealthIssue(code: "dropped_frames", severity: .error, title: "Back camera missed 3 frames", detail: ""),
+                HealthIssue(code: "depth_slow", severity: .warn, title: "Depth ran slower than expected", detail: ""),
+            ] : [HealthIssue(code: "finalize_failed", severity: .error, title: "Video didn’t finish saving", detail: "")]
+            take.unfinished = false
             store.postTakeBanner = PostTakeBanner(
                 recording: take,
-                health: TakeHealth(grade: .warn, summary: "The camera stopped during this take", issues: []),
+                health: TakeHealth(grade: .drops, summary: issues[0].title, issues: issues),
                 expiresAt: Date().addingTimeInterval(30)
             )
         }

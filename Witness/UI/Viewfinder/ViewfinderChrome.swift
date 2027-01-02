@@ -342,24 +342,16 @@ struct FormatPill: View {
     var body: some View {
         let isFormatKnown = store.vfKnowsLenses
         let camera = isFormatKnown ? store.vfLeadCamera : store.vfExpectedCamera
-        let needsAttention = store.controlsNeedAttention
         Button {
             WT.hapticSelect()
             action()
         } label: {
             VStack(spacing: 0) {
-                HStack(spacing: 5) {
-                    if needsAttention {
-                        Circle()
-                            .fill(WT.warn)
-                            .frame(width: 6, height: 6)
-                    }
-                    Text("\(camera.picture) · \(camera.colour.name)")
-                        .font(.footnote.weight(.semibold))
-                        // The primary style on glass would skip the fade.
-                        .foregroundStyle(.white)
-                        .appears(when: isFormatKnown)
-                }
+                Text("\(camera.picture) · \(camera.colour.name)")
+                    .font(.footnote.weight(.semibold))
+                    // The primary style on glass would skip the fade.
+                    .foregroundStyle(.white)
+                    .appears(when: isFormatKnown)
                 if let remaining {
                     Text(remaining.short)
                         .font(.caption2.weight(.medium))
@@ -388,10 +380,7 @@ struct FormatPill: View {
         // With hours of room the second line goes, and the first one settles in the middle.
         .animation(reduceMotion ? nil : WT.quick, value: remaining == nil)
         .accessibilityLabel(isFormatKnown ? "Video format \(camera.picture), \(camera.colour.name)" : "Video format")
-        .accessibilityValue(
-            [store.vfKnowsTimeLeft ? remaining?.spoken : nil, needsAttention ? "Settings need attention" : nil]
-                .compactMap { $0 }.joined(separator: ", ")
-        )
+        .accessibilityValue(store.vfKnowsTimeLeft ? remaining?.spoken ?? "" : "")
         .accessibilityHint(isOn ? "Hides the pro controls" : "Shows the pro controls")
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier("vf.status_pill")
@@ -685,11 +674,14 @@ struct PostTakeToast: View {
     @State private var dragX: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// Only something the person may need to act on. A good take says nothing more.
+    /// Only a take that is broken or may be incomplete. Everything else waits in its details.
     private var problem: String? {
-        if banner.health.grade != .clean, !banner.health.summary.isEmpty { return banner.health.summary }
-        if banner.verdict?.grade == .hard { return banner.verdict?.why ?? "This take may be hard to use" }
-        return nil
+        let fatal = banner.health.issues.filter(\.isFatal)
+        let order = ["finalize_failed", "zero_frames", "write_error", "manifest_mismatch", "recovered_orphan"]
+        if let issue = order.lazy.compactMap({ code in fatal.first { $0.code == code } }).first ?? fatal.first {
+            return PlainHealth.title(issue, stats: [])
+        }
+        return banner.recording.unfinished ? "Recording ended early and may be incomplete" : nil
     }
 
     var body: some View {
@@ -990,7 +982,9 @@ struct ScanProgressCard: View {
         let p = store.scanProgress
         let title: String
         if store.telemetry.trackingState < 2 {
-            title = "Move slowly"
+            // ARScanEngine's reason for too few features.
+            title = store.telemetry.trackingReason == "Too little to see here"
+                ? "Point at a textured surface to track" : "Move slowly to keep tracking"
         } else if p.coverageFraction >= 0.999 {
             title = "All covered"
         } else if !p.azimuthBins.allSatisfy({ $0 }) {
@@ -1000,7 +994,7 @@ struct ScanProgressCard: View {
         } else if !p.lookedDown {
             title = "Tilt down to the floor"
         } else {
-            title = "Walk closer to add detail"
+            title = "All covered"
         }
         return Content(title: title, showsCoverage: true)
     }
@@ -1040,7 +1034,7 @@ struct ScanProgressCard: View {
             )
         case .passDone:
             return Content(
-                title: "Turn the object over to scan the bottom",
+                title: "Flip to scan the bottom, or tap Done",
                 detail: photos,
                 action: ("Flip", "obj.flip", { store.backend?.objectCaptureBeginNewPass(flipped: true) })
             )
@@ -1222,7 +1216,6 @@ struct LibraryThumbButton: View {
     let thumbnail: UIImage?
     let count: Int
     let autoSaveProgress: Double?
-    let hasRecovery: Bool
     /// Another device is copying takes off this one.
     let isSharing: Bool
     let action: () -> Void
@@ -1260,9 +1253,9 @@ struct LibraryThumbButton: View {
             .clipShape(shape)
             .overlay { shape.strokeBorder(.white.opacity(0.15), lineWidth: 1) }
             .overlay(alignment: .topTrailing) {
-                if hasRecovery || isSharing {
+                if isSharing {
                     Circle()
-                        .fill(hasRecovery ? WT.warn : WT.ok)
+                        .fill(WT.ok)
                         .frame(width: 10, height: 10)
                         .offset(x: 3, y: -3)
                 }
@@ -1531,7 +1524,6 @@ struct ShutterDockView: View {
                     thumbnail: store.latestThumbnail,
                     count: store.recordings.count,
                     autoSaveProgress: store.autoSaveProgress,
-                    hasRecovery: !store.recoveries.isEmpty,
                     isSharing: store.offload.isRunning
                 ) { router.openLibrary() }
             }

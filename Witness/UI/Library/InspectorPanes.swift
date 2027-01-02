@@ -2015,6 +2015,10 @@ struct InspectorTechnicalView: View {
             row("Location", detail.bundle.isExternal ? "External drive" : "This iPhone")
             row("Recorded On", detail.deviceModel, note: detail.osVersion.isEmpty ? nil : "iOS \(detail.osVersion)")
             row("File Version", detail.schemaVersion)
+            row("Adjusted Setup", detail.lighterThanChosen.map { $0.prefix(1).uppercased() + $0.dropFirst() })
+            row("Stopped By", detail.endedBy.map {
+                $0.hasPrefix("iPhone") ? $0 : $0.prefix(1).uppercased() + $0.dropFirst()
+            })
             row("Source", detail.bundle.isSimulated ? "Demo recording" : nil)
         }
     }

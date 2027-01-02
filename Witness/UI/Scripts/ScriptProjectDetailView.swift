@@ -461,7 +461,7 @@ private struct ScriptTakeRow: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var needsAttention: Bool { take.health != .clean || take.unfinished }
+    private var needsAttention: Bool { RecordingFacts.needsAttention(take) }
 
     private var length: String? {
         guard take.durationSeconds.isFinite, take.durationSeconds > 0 else { return nil }

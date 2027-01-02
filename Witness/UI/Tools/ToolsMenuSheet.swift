@@ -168,9 +168,8 @@ struct AddSheet: View {
 
     private var ruler: Item {
         let count = store.survey.points.count
-        let hasLiDAR = store.gear.laser || store.isSimulated
         return Item(
-            id: "tools.ruler", title: "Ruler", detail: hasLiDAR || isLoading ? "" : "Less exact on this iPhone",
+            id: "tools.ruler", title: "Ruler",
             symbol: "ruler", value: count == 0 ? nil : count == 1 ? "1 point" : "\(count) points", isLoading: isLoading
         ) {
             router.activeSheet = nil
@@ -187,12 +186,7 @@ struct AddSheet: View {
     }
 
     private var flicker: Item {
-        let reading = store.flicker
-        let flickers = reading.systemFlickerSignal || ["moderate", "severe"].contains(reading.severity)
-        return Item(
-            id: "tools.flicker", title: "Flicker Check",
-            symbol: "lightbulb.led", value: flickers ? "Flicker found" : nil, isWarning: true
-        ) { router.openSheet(.flicker) }
+        Item(id: "tools.flicker", title: "Flicker Check", symbol: "lightbulb.led") { router.openSheet(.flicker) }
     }
 
     // MARK: - On set

@@ -629,12 +629,6 @@ private struct QualityRow: View {
     }
 }
 
-extension WitnessStore {
-    /// True when Controls opens with a warning at the top: a settings clash, or depth the cameras had to drop.
-    /// A clash is between settings Previz does not film with, so it waits until Previz ends.
-    var controlsNeedAttention: Bool { (!filmsPreviz && currentClash != nil) || hasActiveDepthStepDown }
-}
-
 private struct WarningLabel: View {
     let line: String
 

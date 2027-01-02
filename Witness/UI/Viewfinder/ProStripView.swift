@@ -47,7 +47,7 @@ struct ProStripView: View {
                 HStack(spacing: 0) {
                     readouts(lead)
                     lockButton
-                    MoreButton(store: store, router: router)
+                    MoreButton(router: router)
                 }
                 .padding(.vertical, 2)
             } else {
@@ -56,7 +56,7 @@ struct ProStripView: View {
                 HStack(spacing: 0) {
                     lockButton
                     Spacer(minLength: 0)
-                    MoreButton(store: store, router: router)
+                    MoreButton(router: router)
                 }
                 .padding(.bottom, 3)
             }
@@ -115,20 +115,12 @@ extension ProStripView {
 }
 #endif
 
-/// Carries the format pill's yellow dot, so the way to the explanation stays marked.
 private struct MoreButton: View {
-    let store: WitnessStore
     let router: WitnessRouter
 
     var body: some View {
-        let needsAttention = store.controlsNeedAttention
         Button { router.openControls() } label: {
             HStack(spacing: 6) {
-                if needsAttention {
-                    Circle()
-                        .fill(WT.warn)
-                        .frame(width: 7, height: 7)
-                }
                 Text("More")
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 12, weight: .semibold))
@@ -137,7 +129,6 @@ private struct MoreButton: View {
         }
         .buttonStyle(WitnessPressStyle())
         .accessibilityLabel("More controls")
-        .accessibilityValue(needsAttention ? "Settings need attention" : "")
         .accessibilityHint("Opens Controls")
         .accessibilityIdentifier("vf.pro.more")
         .padding(.trailing, 6)

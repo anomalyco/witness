@@ -646,7 +646,7 @@ struct LibraryView: View {
     private var storageWarning: String? {
         guard let target = store.activeStorageTarget else { return nil }
         if !target.isConnected { return "\(target.name) isn’t connected." }
-        let lowSpace: Int64 = 5_000_000_000
+        let lowSpace: Int64 = 1_000_000_000
         guard target.totalBytes > 0, target.freeBytes < lowSpace else { return nil }
         let place = target.kind == .internalDisk ? "this iPhone" : target.name
         return "Only \(Formatters.bytes(target.freeBytes)) left on \(place)."
@@ -795,7 +795,8 @@ private enum LibraryRefinement: String, CaseIterable, Identifiable {
         case .none: true
         case .sound: bundle.hasRoomTone || bundle.hasIR || LibraryView.hasAudioStems(in: bundle)
         case .circled: bundle.flagged
-        case .attention: RecordingFacts.needsAttention(bundle)
+        // Wider than the mark on a take, so anyone looking can still find missed frames and other notes.
+        case .attention: bundle.health != .clean || bundle.unfinished
         }
     }
 }
@@ -847,7 +848,7 @@ struct RecordingFacts {
     }
 
     static func needsAttention(_ bundle: RecordingBundle) -> Bool {
-        bundle.health != .clean || bundle.unfinished
+        bundle.unfinished || bundle.hasFatalIssue
     }
 
     /// Keeps "Take 2" in view when a long script title is cut.
