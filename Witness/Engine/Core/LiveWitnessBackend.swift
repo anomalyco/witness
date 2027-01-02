@@ -6158,7 +6158,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #else
         if !isBackgrounded, !isModalPaused, store.roomCaptureView != nil,
            store.hasRoomPlanFrame || store.previewTransitionSnapshot != nil {
-            store.capturePreviewSnapshot(from: .room, to: store.toolCapture == .roomScan ? .metal : .room)
+            store.capturePreviewSnapshot(from: .room, to: .room)
         }
         store.hasRoomPlanFrame = false
         store.roomCaptureView = nil

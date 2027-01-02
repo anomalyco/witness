@@ -105,18 +105,23 @@ final class RoomPlanEngine {
             let clock = ContinuousClock()
             let deadline = clock.now + .milliseconds(4500)
             while !Task.isCancelled, clock.now < deadline {
-                guard let self, let captureView,
-                      self.generation == gen,
-                      self.isARSessionRunning,
-                      !self.isCancelled, !self.isFinishing,
-                      self.view === captureView else { return }
-                if let frame = captureView.captureSession.arSession.currentFrame,
-                   frame.timestamp != baselineTimestamp {
-                    self.firstFrameTask = nil
-                    self.onFirstFrame?()
-                    return
+                do {
+                    guard let self, let captureView,
+                          self.generation == gen,
+                          self.isARSessionRunning,
+                          !self.isCancelled, !self.isFinishing,
+                          self.view === captureView else { return }
+                    if let timestamp = captureView.captureSession.arSession.currentFrame?.timestamp,
+                       timestamp != baselineTimestamp {
+                        self.firstFrameTask = nil
+                        self.onFirstFrame?()
+                        return
+                    }
                 }
                 try? await clock.sleep(for: .milliseconds(40))
+            }
+            if let self, self.generation == gen {
+                self.firstFrameTask = nil
             }
         }
     }

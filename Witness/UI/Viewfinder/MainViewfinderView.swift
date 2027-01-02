@@ -2077,7 +2077,9 @@ private struct TransitionSnapshotView: UIViewRepresentable {
         }
 
         func clear() {
-            snapshotView?.removeFromSuperview()
+            if snapshotView?.superview === self {
+                snapshotView?.removeFromSuperview()
+            }
             snapshotView = nil
         }
 
