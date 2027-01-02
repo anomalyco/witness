@@ -263,6 +263,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     private var session = ARSession()
     private var needsSessionRecreation = false
+    /// Whether `session` has run a `.film` configuration; `close()` replaces it so a later `.film`
+    /// open does not reuse a paused film session (which fails with `com.apple.arkit.error` 150).
+    private var sessionRanFilm = false
     private var sessionRunningUnpaused = false
     private var spaceWasResetOrPaused = true
     private var providesAudio = false
@@ -852,7 +855,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Detach ARView first so RealityKit stops rendering/polling our ARSession before we pause it.
         await detachPreviewViewOnMain()
 
-        let (wasRunning, wasStarting, sessionToPause, shouldRecreate): (Bool, Bool, ARSession, Bool) = await withCheckedContinuation { cont in
+        let (wasRunning, wasStarting, sessionToPause, shouldRecreate, recreateReason): (Bool, Bool, ARSession, Bool, String) = await withCheckedContinuation { cont in
             queue.async { [self] in
                 openGeneration &+= 1
                 cancelScheduledWorkOnQueue()
@@ -864,7 +867,14 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 }
                 exposure.stopFollow()
                 exposure.clearShiftBaseline()
+                let hadFailure = needsSessionRecreation
+                if sessionRanFilm {
+                    // Closing already discards world space; replace a paused film session so
+                    // reopening `.film` starts from a clean ARKit capture configuration.
+                    needsSessionRecreation = true
+                }
                 let detached = detachSessionOnQueue()
+                let reason = hadFailure ? "failure" : "film close"
                 providesAudio = false
                 currentPurpose = nil
                 formatDesc = nil
@@ -907,12 +917,18 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.fallbackNote = nil
                 }
                 if closingFilmSurvey { onSurveySnapshot?(latestSurvey) }
-                cont.resume(returning: detached)
+                cont.resume(returning: (detached.wasRunning, detached.wasStarting, detached.sessionToPause, detached.shouldRecreate, reason))
             }
         }
 
         let pauseT0 = ClockSync.hostTimeNow()
-        await pauseSession(sessionToPause, wasRunning: wasRunning, wasStarting: wasStarting, shouldRecreate: shouldRecreate)
+        await pauseSession(
+            sessionToPause,
+            wasRunning: wasRunning,
+            wasStarting: wasStarting,
+            shouldRecreate: shouldRecreate,
+            recreateReason: recreateReason
+        )
         let pauseMs = Int(((ClockSync.hostTimeNow() - pauseT0) * 1000).rounded())
 
         frameHub.clearAll()
@@ -933,7 +949,13 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     @discardableResult
-    private func pauseSession(_ sessionToPause: ARSession, wasRunning: Bool, wasStarting: Bool, shouldRecreate: Bool) async -> ARSession {
+    private func pauseSession(
+        _ sessionToPause: ARSession,
+        wasRunning: Bool,
+        wasStarting: Bool,
+        shouldRecreate: Bool,
+        recreateReason: String = "failure"
+    ) async -> ARSession {
         // Pause off the delegate queue so ARKit can synchronously drain in-flight callbacks.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             if wasRunning { ARKitHandoffGate.beginPause(wasStarting: wasStarting) }
@@ -944,16 +966,23 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
 
         guard shouldRecreate else { return sessionToPause }
-        return await withCheckedContinuation { cont in
+        let pausedID = ObjectIdentifier(sessionToPause)
+        let next: ARSession = await withCheckedContinuation { cont in
             queue.async { [self] in
-                if session === sessionToPause, needsSessionRecreation {
+                if ObjectIdentifier(session) == pausedID, needsSessionRecreation {
                     session = ARSession()
                     needsSessionRecreation = false
-                    AppLogger.info("arscan", "recreated ARSession after failure")
+                    sessionRanFilm = false
+                    AppLogger.info("arscan", "recreated ARSession after \(recreateReason)")
                 }
                 cont.resume(returning: session)
             }
         }
+        // Release the retired session off `queue` (its former delegate queue).
+        pauseQueue.async {
+            withExtendedLifetime(sessionToPause) {}
+        }
+        return next
     }
 
     @MainActor
@@ -1164,6 +1193,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             : [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction]
         session.run(cfg, options: options)
 
+        if purpose == .film { sessionRanFilm = true }
         sessionRunningUnpaused = true
         spaceWasResetOrPaused = false
         primaryLens = primaryCamera
