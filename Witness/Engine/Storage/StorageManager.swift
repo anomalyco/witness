@@ -154,6 +154,8 @@ final class StorageManager: NSObject, @unchecked Sendable {
     struct CapacityPolicy: Sendable {
         static let refreshInterval = 10.0
         static let jumpBytes: Int64 = 250_000_000
+        /// Plain free space must clear this floor (plus margin) to keep an internal reference outside recording.
+        static let idleKeepFloorBytes: Int64 = 10_000_000_000
         let bytesPerSecond: Double
         let stopBytes: Double
         var keepReference = false
@@ -303,7 +305,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
         return sample
     }
 
-    /// Always exact. Recording preflight and the storage list must never use an estimate.
+    /// Always exact. The storage list, external drives, and low-space preflight must never use an estimate.
     static func capacity(of url: URL) -> CapacitySample {
         capacityOrNil(of: url) ?? CapacitySample(free: 0, total: 0, source: .fallback)
     }

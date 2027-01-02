@@ -222,7 +222,24 @@ final class LiveWitnessBackend: WitnessBackend {
     private var isStopping = false {
         didSet {
             if oldValue && !isStopping {
-                updateStorageTelemetry(force: true)
+                let keepOnStop: Bool = {
+                    let active = cachedActiveStorageInfo()
+                    guard !active.isExternal,
+                          activeBundle?.isExternal != true,
+                          let entry = cachedStorageCapacity,
+                          entry.sample.sampledAt >= storageInvalidatedAt,
+                          Self.isSamePathTree(entry.path, Self.normalizedPath(active.url)),
+                          let std = entry.sample.estimatedStandard ?? entry.sample.reference?.standard else { return false }
+                    let rate = storageGuardBytesPerSecond
+                    let base = Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate
+                    let wide = StorageManager.CapacityPolicy(
+                        bytesPerSecond: rate,
+                        stopBytes: max(Double(StorageManager.CapacityPolicy.idleKeepFloorBytes), base),
+                        keepReference: true
+                    )
+                    return wide.allowsEstimate(free: entry.sample.free, standard: std)
+                }()
+                updateStorageTelemetry(force: !keepOnStop)
                 if !store.phase.isActivelyRecording {
                     refreshIdleRemainingSeconds()
                 }
@@ -4100,7 +4117,32 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("External drive unplugged · recording to iPhone")
         }
         let capacityURL = targetURLOverride ?? activeBundle?.url ?? append?.url ?? resolved.url
-        let cap = StorageManager.capacity(of: capacityURL)
+        let eff = effectiveSetup()
+        let estMBps = estimatedMBpsOverride ?? store.gear.estimatedMBps(eff, front: effectiveIsFront(for: eff))
+        let rateBytes = Int64(max(estimatedMBpsOverride != nil ? 0.25 : 1.0, estMBps) * 1_000_000.0)
+        let needed = Self.storageFloorBytes + Int64(Self.storageFloorSeconds) * rateBytes
+        let isInternalTarget = targetURLOverride == nil
+            && activeBundle?.isExternal != true
+            && append?.isExternal != true
+            && !resolved.isExternal
+        let normCap = Self.normalizedPath(capacityURL)
+        let internalRootPath = Self.normalizedPath(storage.internalRoot)
+        let cap: StorageManager.CapacitySample
+        if isInternalTarget,
+           let entry = cachedStorageCapacity,
+           entry.sample.sampledAt >= storageInvalidatedAt,
+           Self.isPath(entry.path, insideFolder: internalRootPath),
+           Self.isPath(normCap, insideFolder: internalRootPath),
+           Self.isSamePathTree(entry.path, normCap) {
+            let preflightPolicy = StorageManager.CapacityPolicy(
+                bytesPerSecond: Double(rateBytes),
+                stopBytes: max(Double(StorageManager.CapacityPolicy.idleKeepFloorBytes), Double(needed)),
+                keepReference: true
+            )
+            cap = StorageManager.telemetryCapacity(of: capacityURL, previous: entry.sample, policy: preflightPolicy)
+        } else {
+            cap = StorageManager.capacity(of: capacityURL)
+        }
         if cap.total <= 0 {
             let mustExist = targetURLOverride != nil
                 || activeBundle?.isExternal == true
@@ -4111,17 +4153,26 @@ final class LiveWitnessBackend: WitnessBackend {
                 return false
             }
         }
-        let eff = effectiveSetup()
-        let estMBps = estimatedMBpsOverride ?? store.gear.estimatedMBps(eff, front: effectiveIsFront(for: eff))
-        let rateBytes = Int64(max(estimatedMBpsOverride != nil ? 0.25 : 1.0, estMBps) * 1_000_000.0)
-        let needed = Self.storageFloorBytes + Int64(Self.storageFloorSeconds) * rateBytes
         if cap.total > 0 && cap.free < needed {
             store.showToast("Not enough free storage to record")
             return false
         }
-        // An attachment or pending append can preflight a take while telemetry still samples the root.
-        if cap.total > 0, capacityURL == (activeBundle?.url ?? cachedActiveStorageInfo().url) {
-            cachedStorageCapacity = (Self.normalizedPath(capacityURL), cap)
+        // Cache the active target, or a pending internal append bundle inside the active internal root,
+        // without letting an older reference overwrite a fresher one on the same tree.
+        let activeInfo = cachedActiveStorageInfo()
+        let activePath = Self.normalizedPath(activeBundle?.url ?? activeInfo.url)
+        let canCache = normCap == activePath
+            || (isInternalTarget && !activeInfo.isExternal && Self.isPath(normCap, insideFolder: activePath))
+        if cap.total > 0, canCache, cap.sampledAt >= storageInvalidatedAt,
+           !hasFresherCachedReference(than: cap, forPath: normCap) {
+            let isOlderSamePath = cachedStorageCapacity.map { cached in
+                cached.path == normCap
+                    && !Self.hasFresherReference(cap, than: cached.sample)
+                    && cached.sample.sampledAt > cap.sampledAt
+            } ?? false
+            if !isOlderSamePath {
+                cachedStorageCapacity = (normCap, cap)
+            }
         }
         return true
     }
@@ -4131,7 +4182,7 @@ final class LiveWitnessBackend: WitnessBackend {
         let baseSecs = store.setup.screen.countdown
         let secs = baseSecs > 0 ? baseSecs : ((store.setup.script.on && store.setup.script.countdown && store.vfIsFilmMode) ? 3 : 0)
         guard secs > 0 else {
-            startTakeNow()
+            startTakeNow(skipPreflight: true)
             return
         }
         countdownTask?.cancel()
@@ -4155,7 +4206,7 @@ final class LiveWitnessBackend: WitnessBackend {
         return false
     }
 
-    private func startTakeNow() {
+    private func startTakeNow(skipPreflight: Bool = false) {
         guard !isBackgrounded, !isModalPaused, !isFinalizingBundle, !isFinishingDoItAll,
               !isAudioToolActive, !isObjectOrRoomPlanActive, !isHDRICaptureInFlight else {
             store.phase = (activeBundle != nil && isScanFirstFlow) ? .between(prompt: "Ready for take") : .idle
@@ -4167,7 +4218,7 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         #endif
-        guard preflightCanRecord() else {
+        guard skipPreflight || preflightCanRecord() else {
             store.phase = (activeBundle != nil && isScanFirstFlow) ? .between(prompt: "Ready for take") : .idle
             leavePreviz(resumeCamera: true)
             return
@@ -8561,6 +8612,10 @@ final class LiveWitnessBackend: WitnessBackend {
         return path.hasPrefix(prefix)
     }
 
+    nonisolated private static func isSamePathTree(_ a: String, _ b: String) -> Bool {
+        isPath(a, insideFolder: b) || isPath(b, insideFolder: a)
+    }
+
     func removeExternalStorageFolder(id: String) {
         if exportTargetID == id {
             store.showToast("Wait for the copy to finish before removing this drive")
@@ -8958,9 +9013,17 @@ final class LiveWitnessBackend: WitnessBackend {
                     }
                     return
                 }
-                let currentURL = self.activeBundle?.url ?? self.cachedActiveStorageInfo().url
-                if requestedAt < self.storageInvalidatedAt || Self.normalizedPath(currentURL) != samplePath {
+                let currentActive = self.cachedActiveStorageInfo()
+                let currentURL = self.activeBundle?.url ?? currentActive.url
+                let currentPath = Self.normalizedPath(currentURL)
+                if requestedAt < self.storageInvalidatedAt {
                     self.updateStorageTelemetry(force: true)
+                    return
+                }
+                if currentPath != samplePath {
+                    let currentExternal = self.activeBundle?.isExternal ?? currentActive.isExternal
+                    let sameInternalTree = !external && !currentExternal && Self.isSamePathTree(currentPath, samplePath)
+                    self.updateStorageTelemetry(force: !sameInternalTree)
                     return
                 }
                 self.publishStorageCapacity(fresh, path: samplePath)
@@ -8969,9 +9032,34 @@ final class LiveWitnessBackend: WitnessBackend {
         return cap
     }
 
+    nonisolated private static func hasFresherReference(
+        _ candidate: StorageManager.CapacitySample,
+        than existing: StorageManager.CapacitySample
+    ) -> Bool {
+        guard let ct = candidate.reference?.time, let et = existing.reference?.time else { return false }
+        return ct > et
+    }
+
+    private func hasFresherCachedReference(than sample: StorageManager.CapacitySample, forPath path: String) -> Bool {
+        guard let cached = cachedStorageCapacity,
+              cached.sample.sampledAt >= storageInvalidatedAt,
+              Self.hasFresherReference(cached.sample, than: sample) else { return false }
+        let internalRootPath = Self.normalizedPath(storage.internalRoot)
+        let bothInternal = Self.isPath(cached.path, insideFolder: internalRootPath)
+            && Self.isPath(path, insideFolder: internalRootPath)
+        return bothInternal || cached.path == path
+    }
+
     private func publishStorageCapacity(_ sample: StorageManager.CapacitySample, path: String) {
         guard sample.sampledAt >= storageInvalidatedAt else { return }
-        if let cached = cachedStorageCapacity, cached.path == path, cached.sample.sampledAt > sample.sampledAt { return }
+        if let cached = cachedStorageCapacity {
+            if hasFresherCachedReference(than: sample, forPath: path) { return }
+            if cached.path == path,
+               !Self.hasFresherReference(sample, than: cached.sample),
+               cached.sample.sampledAt > sample.sampledAt {
+                return
+            }
+        }
         // The throughput task can raise the stop threshold while the volume read is in flight.
         if let standard = sample.estimatedStandard, !storageCapacityPolicy.allowsEstimate(free: sample.free, standard: standard) {
             updateStorageTelemetry(force: true)
@@ -9177,12 +9265,34 @@ final class LiveWitnessBackend: WitnessBackend {
         return rate * 1_000_000.0
     }
 
+    private var storageGuardBytesPerSecond: Double {
+        max(storageBytesPerSecond, max(0.5, store.telemetry.estimatedMBps) * 1_000_000.0)
+    }
+
     private var storageCapacityPolicy: StorageManager.CapacityPolicy {
-        let rate = storageBytesPerSecond
-        // While recording internally, keep the last exact reading as long as plain free space is safe.
+        let rate = storageGuardBytesPerSecond
+        let baseStopBytes = Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate
+        // Keep the last exact internal reading while plain free space stays comfortably above the guard band.
         // Exact reads trigger a multi-second CPU burst to recompute purgeable space about once per GB written.
-        return .init(bytesPerSecond: rate, stopBytes: Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate,
-                     keepReference: store.phase == .recording && !isStopping && activeBundle?.isExternal == false)
+        if store.phase == .recording && !isStopping && activeBundle?.isExternal == false {
+            return .init(bytesPerSecond: rate, stopBytes: baseStopBytes, keepReference: true)
+        }
+        let isInternal = activeBundle.map { !$0.isExternal } ?? !cachedActiveStorageInfo().isExternal
+        if isInternal,
+           let entry = cachedStorageCapacity,
+           entry.sample.sampledAt >= storageInvalidatedAt,
+           Self.isPath(entry.path, insideFolder: Self.normalizedPath(storage.internalRoot)),
+           let std = entry.sample.estimatedStandard ?? entry.sample.reference?.standard {
+            let wide = StorageManager.CapacityPolicy(
+                bytesPerSecond: rate,
+                stopBytes: max(Double(StorageManager.CapacityPolicy.idleKeepFloorBytes), baseStopBytes),
+                keepReference: true
+            )
+            if wide.allowsEstimate(free: entry.sample.free, standard: std) {
+                return wide
+            }
+        }
+        return .init(bytesPerSecond: rate, stopBytes: baseStopBytes, keepReference: false)
     }
 
     private func refreshIdleRemainingSeconds() {
