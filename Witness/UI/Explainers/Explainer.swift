@@ -51,7 +51,7 @@ enum Explainer: String, CaseIterable, Identifiable, Sendable {
         case .cleanPlate: "The same shot with nobody in it, for erasing people or things later."
         case .lensCalibration: "Measures how your lens bends straight lines, so 3D fits the picture."
         case .cameraInUse: "One app at a time gets the camera. It comes back when the other app lets\u{00A0}go."
-        case .heat: "A hot iPhone turns things off to cool down, then brings them back."
+        case .heat: "Witness keeps filming while warm. It stops only at critical heat, then comes back once\u{00A0}cool."
         case .lighterSetup: "When the chosen setup won’t run, Witness films with a lighter one."
         }
     }

@@ -242,7 +242,6 @@ final class LiveWitnessBackend: WitnessBackend {
     private var hdriCaptureTaskID: UInt64 = 0
     private var preservedARProbe: (hasProbe: Bool, preview: UIImage?)?
     private var preservedHDRIPreview: UIImage?
-    private var lastAppliedThermalShedLevel: Int = 0
     private var didAttemptPassiveCalibration = false
     private var launchRefused = false
     private var launchGearPath: String?
@@ -2876,7 +2875,6 @@ final class LiveWitnessBackend: WitnessBackend {
         pendingReconcile = nil
         lastCompletedRequestSeq = seq
         store.sessionOwner = owner
-        syncSecondCameraShed()
         guard owner != .none else { return }
         strandedRestartSeq = nil
         // The coordinator may have reused an owner that finished opening just before enqueue.
@@ -3175,8 +3173,6 @@ final class LiveWitnessBackend: WitnessBackend {
                     await MainActor.run { [weak self] in
                         guard let self else { return }
                         self.clearCameraFeedback()
-                        self.lastAppliedThermalShedLevel = 0
-                        self.syncSecondCameraShed()
                         self.store.cameraControlFullscreen = false
                         self.clearAudioMeters()
                     }
@@ -3189,15 +3185,11 @@ final class LiveWitnessBackend: WitnessBackend {
                     }
                     guard self.sessionRequestSeq == seq, !self.isBackgrounded, !self.isModalPaused else { return false }
                     self.store.arPreviewView = nil
-                    self.lastAppliedThermalShedLevel = 0
                     self.applyAVCaptureOpenResult(res, openSeq: seq, requested: snap.eff)
                     let latestEff = self.effectiveSetup()
                     let latestFront = self.effectiveIsFront(for: latestEff)
                     if latestEff != snap.eff && !avCapture.needsRebuild(for: latestEff, front: latestFront) {
                         avCapture.updateSetup(latestEff, front: latestFront)
-                    }
-                    if self.store.phase.isActivelyRecording {
-                        self.syncThermalShedForActiveCapture()
                     }
                     return true
                 }
@@ -3226,7 +3218,6 @@ final class LiveWitnessBackend: WitnessBackend {
                         self.store.arPreviewView = nil
                         self.clearCameraFeedback()
                         self.lastARSessionActive = false
-                        self.lastAppliedThermalShedLevel = 0
                     }
                     await arScan.close()
                     await MainActor.run { [weak self] in
@@ -3255,8 +3246,6 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.telemetry.activeColor = openRes.colorSpace
                     self.store.telemetry.activeFallbackNote = openRes.fallbackNote
                     self.store.arPreviewView = purpose == "scan" ? arScan.previewView : nil
-                    self.lastAppliedThermalShedLevel = 0
-                    self.syncSecondCameraShed()
                     if p != .film { self.clearAudioMeters() }
                     if !keepARSpace { self.resetLockUIState() }
                     let latestEff = self.effectiveSetup()
@@ -3264,9 +3253,6 @@ final class LiveWitnessBackend: WitnessBackend {
                         arScan.updateSetup(latestEff)
                     } else if latestEff.scan.showConfidence != snap.eff.scan.showConfidence {
                         arScan.setShowConfidencePreview(latestEff.scan.showConfidence)
-                    }
-                    if self.store.phase.isActivelyRecording {
-                        self.syncThermalShedForActiveCapture()
                     }
                     return true
                 }
@@ -4094,7 +4080,7 @@ final class LiveWitnessBackend: WitnessBackend {
             store.showToast("Wait for lens calibration to finish")
             return false
         }
-        if ProcessInfo.processInfo.thermalState == .critical {
+        if isCurrentlyCriticalHeat {
             store.showToast("iPhone is too hot to record")
             return false
         }
@@ -4415,7 +4401,6 @@ final class LiveWitnessBackend: WitnessBackend {
 
                 self.store.phase = .recording
                 self.store.activeBundleName = bundle.url.deletingPathExtension().lastPathComponent
-                self.syncThermalShedForActiveCapture()
                 self.flushPendingLiveDrops()
                 AppLogger.info("backend", "take started in \(bundle.url.lastPathComponent) (\(self.activePartKind ?? ""))")
             } catch {
@@ -4656,7 +4641,6 @@ final class LiveWitnessBackend: WitnessBackend {
                 bundle.scanStartHost = ClockSync.hostTimeNow()
                 self.store.phase = .scanning
                 self.store.activeBundleName = bundle.url.deletingPathExtension().lastPathComponent
-                self.syncThermalShedForActiveCapture()
                 self.flushPendingLiveDrops()
             } catch {
                 self.endCaptureToken()
@@ -4886,7 +4870,6 @@ final class LiveWitnessBackend: WitnessBackend {
         endCaptureToken()
         let stopHost = ClockSync.hostTimeNow()
         store.phase = .saving(label: "Saving")
-        syncSecondCameraShed()
         if let reason {
             activeBundle?.endedBy = reason
             if showStopToast, !store.previzActive || !previz.spaceReset { store.showToast("Stopped: \(reason)") }
@@ -5103,7 +5086,7 @@ final class LiveWitnessBackend: WitnessBackend {
         isScanFirstFlow = false
         await finalizeActiveBundle(showBanner: !isBackgrounded, finishedTake: finishedTake)
         if store.previzActive && (shouldForceClose || reason != nil || previz.useAVFallback
-            || lastAppliedThermalShedLevel > 0 || bundle?.finalizeFailed == true) {
+            || bundle?.finalizeFailed == true) {
             leavePreviz(resumeCamera: true)
         }
     }
@@ -5727,7 +5710,6 @@ final class LiveWitnessBackend: WitnessBackend {
         store.phase = .saving(label: "Saving")
         endCaptureToken()
         activeBundle = nil
-        syncSecondCameraShed()
         store.activeBundleName = nil
         store.appendTarget = nil
         defer {
@@ -6367,7 +6349,6 @@ final class LiveWitnessBackend: WitnessBackend {
                             await MainActor.run { [weak self] in
                                 self?.store.arPreviewView = nil
                                 self?.lastARSessionActive = false
-                                self?.lastAppliedThermalShedLevel = 0
                             }
                             await arScan.close()
                             await MainActor.run { [weak self] in self?.clearAudioMeters() }
@@ -6381,7 +6362,6 @@ final class LiveWitnessBackend: WitnessBackend {
                             }
                             self.lastARSessionActive = true
                             self.arSessionStartTrueHeadingDeg = self.currentValidTrueHeadingDeg()
-                            self.lastAppliedThermalShedLevel = 0
                             return true
                         }
                         guard stillCurrent, !Task.isCancelled else {
@@ -7133,7 +7113,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #if !targetEnvironment(simulator)
         guard canAutoReconcile else { return }
         #endif
-        if isCurrentlySeriousHeat(thermal: ProcessInfo.processInfo.thermalState.rawValue) {
+        if isCurrentlyCriticalHeat {
             store.showToast("iPhone is too hot for tracking")
             return
         }
@@ -8877,23 +8857,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func syncSecondCameraShed() {
-        // Use the same cutoff as the AV writer, and only for a real two-camera take.
-        let shed: Bool
-        if store.phase == .recording, activePartKind == "take_av", !wantsPrevizFilm,
-           lastAppliedThermalShedLevel >= 2, case .avCapture = store.sessionOwner,
-           store.hasSecondaryFeed, avCapture.isRecording, avCapture.hasSecondaryFeed {
-            shed = true
-        } else {
-            shed = false
-        }
-        if store.telemetry.isSecondCameraShed != shed {
-            store.telemetry.isSecondCameraShed = shed
-        }
-    }
-
     private func updateCoach(at now: Double) {
-        syncSecondCameraShed()
         let canWelcome = store.isSessionReady && store.phase == .idle
             && (store.mode == .take || store.mode == .dual) && store.setup.what == .take
             && store.toolCapture == nil && !store.survey.active && !wantsPrevizFilm
@@ -9122,7 +9086,6 @@ final class LiveWitnessBackend: WitnessBackend {
         if openSeq == nil { resetCoaching() }
         store.hasSecondaryFeed = res.hasSecondaryFeed
         if !res.hasSecondaryFeed { store.frameHub.clearSecondary() }
-        syncSecondCameraShed()
         // Compare the lead with the gear-fitted request, including the two-camera limits.
         let front = res.leadRole == "face"
         let lead = requested.lead(front: front)
@@ -9241,36 +9204,30 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func isCurrentlySeriousHeat(thermal: Int) -> Bool {
-        let pLevel = store.telemetry.pressureLevel.lowercased()
-        return thermal >= ProcessInfo.ThermalState.serious.rawValue
-            || pLevel == "serious" || pLevel == "critical" || pLevel == "shutdown"
+    /// Only the highest OS thermal state (critical) or imminent capture-hardware shutdown
+    /// stops or blocks capture. Serious heat keeps every camera and full-rate depth recording.
+    nonisolated static func isCriticalHeat(thermal: Int, pressureLevel: String) -> Bool {
+        thermal >= ProcessInfo.ThermalState.critical.rawValue
+            || pressureLevel.lowercased() == "shutdown"
     }
 
-    private func syncThermalShedForActiveCapture() {
-        let thermal = ProcessInfo.processInfo.thermalState.rawValue
-        let targetShed = isCurrentlySeriousHeat(thermal: thermal) ? 2 : 0
-        lastAppliedThermalShedLevel = targetShed
-        #if !targetEnvironment(simulator)
-        avCapture.applyThermalShed(level: targetShed)
-        arScan.applyThermalShed(level: targetShed)
-        #endif
-        syncSecondCameraShed()
+    private var isCurrentlyCriticalHeat: Bool {
+        Self.isCriticalHeat(
+            thermal: ProcessInfo.processInfo.thermalState.rawValue,
+            pressureLevel: store.telemetry.pressureLevel
+        )
     }
 
     private func evaluateThermalAndStorageAutoStop(thermal: Int, capacity: StorageManager.CapacitySample) {
         // The target list can be stale while the first reading for a new path is in flight.
         let hasExactCapacity = capacity.canTriggerStorageStop
         let lowDisk = hasExactCapacity && capacity.free < Self.storageFloorBytes
-        let pLevel = store.telemetry.pressureLevel.lowercased()
-        let isCriticalHeat = thermal >= ProcessInfo.ThermalState.critical.rawValue
-            || pLevel == "critical" || pLevel == "shutdown"
-        let isSeriousHeat = isCurrentlySeriousHeat(thermal: thermal)
-        if store.previzActive && (isSeriousHeat || lowDisk) {
-            if isSeriousHeat { previz.useAVFallback = true }
+        let isCriticalHeat = Self.isCriticalHeat(thermal: thermal, pressureLevel: store.telemetry.pressureLevel)
+        if store.previzActive && (isCriticalHeat || lowDisk) {
+            if isCriticalHeat { previz.useAVFallback = true }
             if canTransitionSession(allowCancelCountdown: true) {
                 leavePreviz(resumeCamera: true)
-                store.showToast(isSeriousHeat ? "iPhone is too hot for tracking" : "Storage nearly full")
+                store.showToast(isCriticalHeat ? "iPhone is too hot for tracking" : "Storage nearly full")
             }
         }
         if store.phase.isActivelyRecording && !isStopping {
@@ -9282,25 +9239,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 Task { @MainActor [weak self] in
                     await self?.stopActiveCaptureAndFinalize(reason: "Storage nearly full", forceCloseBundle: true)
                 }
-            } else {
-                let targetShed = isSeriousHeat ? 2 : 0
-                if targetShed != lastAppliedThermalShedLevel {
-                    lastAppliedThermalShedLevel = targetShed
-                    #if !targetEnvironment(simulator)
-                    avCapture.applyThermalShed(level: targetShed)
-                    arScan.applyThermalShed(level: targetShed)
-                    #endif
-                    syncSecondCameraShed()
-                    if targetShed < 2 { updateCoach(at: ClockSync.hostTimeNow()) }
-                }
             }
-        } else if !isSeriousHeat && lastAppliedThermalShedLevel != 0 {
-            lastAppliedThermalShedLevel = 0
-            #if !targetEnvironment(simulator)
-            avCapture.applyThermalShed(level: 0)
-            arScan.applyThermalShed(level: 0)
-            #endif
-            syncSecondCameraShed()
         }
 
         // Also protect audio tools, Object Capture, and RoomPlan (which leave `store.phase == .idle`).
@@ -9383,7 +9322,6 @@ final class LiveWitnessBackend: WitnessBackend {
                     self.store.frameHub.clearSecondary()
                     self.clearAudioMeters()
                 }
-                self.syncSecondCameraShed()
                 self.resetStaleTelemetryForOwner(owner)
                 if current, let problem {
                     // The coordinator emits the failure before completion. Decide whether to
@@ -9586,6 +9524,9 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.telemetry.pressureFactors = p.factors
                 if self.acceptsEngineEvent(from: .avCapture, seq: seq) {
                     self.store.telemetry.lensSmudged = p.lensSmudged
+                }
+                if p.level.lowercased() == "shutdown" {
+                    self.updateSlowTelemetry()
                 }
             }
         }

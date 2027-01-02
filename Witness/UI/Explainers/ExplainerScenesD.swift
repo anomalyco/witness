@@ -106,9 +106,9 @@ private enum Interview {
 // MARK: - Heat
 
 extension ExplainerScene {
-    /// The phone warms up past two lines and cools again. At the first the second camera goes off, at the
-    /// second the picture stops; on the way down both come back. The curve is its heat so far.
-    static let heat = ExplainerScene(seconds: 12, still: .phase(0.66)) { stage, phase in
+    /// The phone warms up and cools again. Both cameras keep running while warm; only past the
+    /// critical line does the picture stop until the phone cools back down.
+    static let heat = ExplainerScene(seconds: 12, still: .phase(0.5)) { stage, phase in
         let y = ExplainerStage.labelY, top = ExplainerStage.pictureRow.lowerBound
         let phone = CGRect(x: 142, y: top, width: 36, height: 74)
         let level = Warmth.level(at: phase)
@@ -118,27 +118,25 @@ extension ExplainerScene {
         stage.plot(graph, .line, steps: 80) { Warmth.level(at: phase - Warmth.memory * (1 - $0)) }
         stage.gauge(phone) { screen in
             let screen = screen.clipped(to: Path(roundedRect: scale, cornerRadius: 2.5, style: .continuous))
-            let surface = scale.maxY - scale.height * level, limit = scale.maxY - scale.height * Warmth.limits[0]
+            let surface = scale.maxY - scale.height * level, warm = scale.maxY - scale.height * Warmth.warm
             screen.fill(CGRect(x: scale.minX, y: surface, width: scale.width, height: scale.maxY - surface), Ink.tone(0.34))
-            screen.fill(CGRect(x: scale.minX, y: surface, width: scale.width, height: max(0, limit - surface)), Ink.warm)
+            screen.fill(CGRect(x: scale.minX, y: surface, width: scale.width, height: max(0, warm - surface)), Ink.warm)
         }
-        for limit in Warmth.limits {
-            let y = stage.snap(scale.maxY - scale.height * limit, .hair)
-            stage.line(CGPoint(x: graph.minX, y: y), CGPoint(x: phone.maxX + 6, y: y), .hair, Ink.line.opacity(0.4))
-        }
+        let stopY = stage.snap(scale.maxY - scale.height * Warmth.stop, .hair)
+        stage.line(CGPoint(x: graph.minX, y: stopY), CGPoint(x: phone.maxX + 6, y: stopY), .hair, Ink.line.opacity(0.4))
         stage.dot(CGPoint(x: graph.maxX, y: graph.maxY - graph.height * level), radius: 2.5)
         stage.label("Heat", at: CGPoint(x: graph.minX, y: y), Ink.line)
         stage.label("iPhone", at: CGPoint(x: phone.midX, y: y), anchor: .center)
 
         let frame = CGRect(x: 204, y: top, width: 140, height: 74)
-        let films = Warmth.isOn(phase, below: Warmth.limits[1]), hasFront = Warmth.isOn(phase, below: Warmth.limits[0])
+        let films = Warmth.isOn(phase, below: Warmth.stop)
         let pose = Warmth.pose(phase)
         stage.picture(frame) { picture in
             Houseplant.draw(picture, size: frame.size, center: 46, sway: Houseplant.sway(pose), light: ExplainerEase.mix(0.3, 1, films))
         }
         let inset = CGRect(x: frame.maxX - 44, y: frame.minY + 6, width: 38, height: 28)
-        stage.picture(inset, border: Ink.line.opacity(0.3 + 0.4 * hasFront)) { SelfView.draw($0, size: inset.size, light: hasFront) }
-        for (words, amount) in [("Both cameras", hasFront), ("One camera", min(films, 1 - hasFront)), ("Cooling down", 1 - films)] {
+        stage.picture(inset, border: Ink.line.opacity(0.3 + 0.4 * films)) { SelfView.draw($0, size: inset.size, light: films) }
+        for (words, amount) in [("Both cameras", films), ("Cooling down", 1 - films)] {
             // One is gone before the next appears.
             stage.faded(max(0, 2 * amount - 1)).label(words, at: CGPoint(x: frame.minX, y: y), Ink.line)
         }
@@ -147,7 +145,8 @@ extension ExplainerScene {
 }
 
 private enum Warmth {
-    static let limits = [0.44, 0.78]
+    static let warm = 0.44
+    static let stop = 0.78
     /// How much of the loop the curve looks back over.
     static let memory = 0.62
     private static let rest = 0.2, rise = 0.7, bend = 1.5
@@ -169,7 +168,7 @@ private enum Warmth {
 
     /// The moment the picture shows: it holds while the camera is off, and the loop is the same both ways.
     static func pose(_ phase: Double) -> Double {
-        let stopped = crossing(limits[1])
+        let stopped = crossing(stop)
         return phase > stopped && phase < 1 - stopped ? stopped : phase
     }
 }

@@ -676,9 +676,25 @@ struct ContractSmokeTests {
         backend.setPreviz(true)
         #expect(!store.previzActive && store.isFront && store.statusToast == "Camera tracking unavailable")
         store.permissions.camera = .granted
-        store.telemetry.pressureLevel = "serious"
+        for thermal in 0...ProcessInfo.ThermalState.serious.rawValue {
+            for level in ["nominal", "fair", "serious", "critical"] {
+                #expect(!LiveWitnessBackend.isCriticalHeat(thermal: thermal, pressureLevel: level))
+            }
+            #expect(LiveWitnessBackend.isCriticalHeat(thermal: thermal, pressureLevel: "shutdown"))
+        }
+        #expect(LiveWitnessBackend.isCriticalHeat(thermal: ProcessInfo.ThermalState.critical.rawValue, pressureLevel: "nominal"))
+        store.telemetry.pressureLevel = "shutdown"
         backend.setPreviz(true)
         #expect(!store.previzActive && store.isFront && store.statusToast == "iPhone is too hot for tracking")
+        for level in ["serious", "critical"] {
+            store.statusToast = nil
+            store.telemetry.pressureLevel = level
+            backend.setPreviz(true)
+            #expect(store.previzActive && !store.isFront)
+            backend.clearSurveyPoints()
+            backend.setPreviz(false)
+            #expect(!store.previzActive && store.isFront)
+        }
         store.telemetry.pressureLevel = "nominal"
         store.telemetry.freeBytes = 100
         backend.setPreviz(true)

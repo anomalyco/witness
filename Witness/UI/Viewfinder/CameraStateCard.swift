@@ -72,7 +72,7 @@ extension CameraStateCard.Content {
                 title: "iPhone needs to cool down",
                 text: "The camera comes back by itself.",
                 explainer: .heat,
-                explanation: "A hot iPhone turns things off to cool down."
+                explanation: "Witness keeps filming while warm and stops only when iOS needs to cool down."
             )
         case .pausedBySystem:
             self.init(
@@ -138,7 +138,7 @@ extension LighterSetup {
     }
 
     var reason: String {
-        if becauseOfHeat { return Explainer.heat.caption }
+        if becauseOfHeat { return "iOS couldn’t run the full setup while this iPhone is hot, so Witness is using a lighter\u{00A0}one." }
         return switch (secondCameraOff, format != nil) {
         case (true, true): "This iPhone couldn’t run both cameras at this quality, so it films with one in a lighter\u{00A0}format."
         case (true, false): "This iPhone couldn’t run both cameras at this quality, so it films with\u{00A0}one."

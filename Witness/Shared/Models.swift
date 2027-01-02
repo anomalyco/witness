@@ -320,7 +320,6 @@ final class LiveTelemetry {
     var liveDropsTotal: Int = 0
     var liveMainDrops: Int = 0
     var liveDropsByStream: [String: Int] = [:]
-    var isSecondCameraShed = false
     var trackingState: Int = 2 // 0 unavailable, 1 limited, 2 normal
     var trackingReason: String = ""
     // Not observed: they change on every tick, and the level draws from `MeterHub`.

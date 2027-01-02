@@ -817,10 +817,7 @@ struct ViewfinderRenderConfig: Equatable, Sendable {
             mode: store.mode,
             scanSubmode: store.scanSubmode,
             hdriSubmode: store.hdriSubmode,
-            isFront: {
-                let besideMe = s.screen.me && !store.telemetry.isSecondCameraShed
-                return isSecondary ? (s.beside ? !besideMe : !store.isFront) : (s.beside ? besideMe : store.isFront)
-            }(),
+            isFront: isSecondary ? (s.beside ? !s.screen.me : !store.isFront) : (s.beside ? s.screen.me : store.isFront),
             colour: cam.colour,
             look: s.screen.look,
             falseColor: suppressCinema ? false : s.screen.falseColor,

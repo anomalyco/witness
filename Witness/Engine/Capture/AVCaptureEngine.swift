@@ -635,7 +635,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var devicePressures: [String: (rank: Int, level: String, factors: Set<String>)] = [:]
         var aeafLocked = false
         var awbLocked = false
-        var thermalShedLevel = 0
         var focusPoint = CGPoint(x: 0.5, y: 0.5)
         var latestFaceDepth: CVPixelBuffer?
         var latestFaceDepthHost: Double = 0
@@ -822,12 +821,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     }
     var activePreviewAspect: CGFloat {
         stateLock.withLockUnchecked { s in
-            let primaryRole = Self.primaryPreviewRole(
-                lead: s.lead,
-                setup: s.setup,
-                eyes: s.eyes,
-                sheddingSecondary: s.activeTake != nil && s.thermalShedLevel >= 2
-            )
+            let primaryRole = Self.primaryPreviewRole(lead: s.lead, setup: s.setup, eyes: s.eyes)
             guard let eye = s.eyes[primaryRole] else { return 16.0 / 9.0 }
             let w = CGFloat(max(1, eye.want.width))
             let h = CGFloat(max(1, eye.want.height))
@@ -1230,33 +1224,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             guard let eye else { return nil }
             let target = setup.light.seconds(eye.want.fps)
             return self.exposure.seedLight(from: eye.device, base: setup.light, targetShutter: target)
-        }
-    }
-
-    /// Sets thermal shedding level (0 nominal, 1 fair, 2 serious, 3 critical).
-    /// Level 2 sheds auxiliary video and halves depth; level 3 sheds auxiliary video and all depth.
-    /// The lead video stream is NEVER shed.
-    func applyThermalShed(level: Int) {
-        let clamped = min(3, max(0, level))
-        let (changed, take, shouldClearSecondary) = stateLock.withLockUnchecked { s -> (Bool, ActiveTake?, Bool) in
-            let wasShedding = s.activeTake != nil && s.thermalShedLevel >= 2
-            let didChange = s.thermalShedLevel != clamped
-            s.thermalShedLevel = clamped
-            let nowShedding = s.activeTake != nil && clamped >= 2
-            let clearSec = !wasShedding && nowShedding && s.lead == .room && s.setup.screen.me && s.eyes[.face] != nil
-            return (didChange, s.activeTake, clearSec)
-        }
-        guard changed else { return }
-        if shouldClearSecondary {
-            // In beside+screen.me, secondary previously held the live lead (.room) frame.
-            frameHub.clearSecondary()
-        }
-        AppLogger.info("capture", "thermal shed level -> \(clamped)")
-        if clamped >= 2 {
-            take?.journal?.record(.checkpoint, tHost: ClockSync.hostTimeNow(), fields: [
-                "reason": "thermal_shed",
-                "level": clamped,
-            ])
         }
     }
 
@@ -1807,7 +1774,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             let existingRunning = existing.isRunning
             let existingInterrupted = existing.isInterrupted
             stateLock.withLockUnchecked {
-                $0.thermalShedLevel = 0
                 $0.isRunning = existingRunning
                 $0.isInterrupted = existingInterrupted
             }
@@ -2468,7 +2434,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             s.cachedFormatDesc.removeAll()
             s.openGeneration &+= 1
             s.openAskedHost = startedAt
-            s.thermalShedLevel = 0
             s.devicePressures.removeAll()
             s.latestPressure = PressureSnapshot(
                 level: "nominal",
@@ -4959,7 +4924,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             s.cachedFormatDesc.removeAll()
             s.openGeneration &+= 1
             s.lastStereoOrientation = nil
-            s.thermalShedLevel = 0
             s.devicePressures.removeAll()
             return res
         }
@@ -5809,14 +5773,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             "rotation_from": rotationSource,
         ])
 
-        let shouldClearSecondary = stateLock.withLockUnchecked { s -> Bool in
-            s.activeTake = take
-            return s.thermalShedLevel >= 2 && s.lead == .room && s.setup.screen.me && s.eyes[.face] != nil
-        }
-        if shouldClearSecondary {
-            // In beside+screen.me, secondary previously held the live lead (.room) frame.
-            frameHub.clearSecondary()
-        }
+        stateLock.withLockUnchecked { $0.activeTake = take }
 
         if beside, snap.setup.sound.beep {
             let vol = Float(min(1, max(0, snap.setup.sound.volume)))
@@ -5852,7 +5809,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             setup: Setup,
             orientation: UIInterfaceOrientation,
             take: ActiveTake?,
-            shedLevel: Int,
             focusPoint: CGPoint,
             faceDepth: CVPixelBuffer?,
             roomDepth: CVPixelBuffer?,
@@ -5862,12 +5818,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             lastStereo: AVAudioSession.StereoOrientation?
         ) in
             let found = s.eyes.values.first { $0.out === output }
-            let primary = Self.primaryPreviewRole(
-                lead: s.lead,
-                setup: s.setup,
-                eyes: s.eyes,
-                sheddingSecondary: s.activeTake != nil && s.thermalShedLevel >= 2
-            )
+            let primary = Self.primaryPreviewRole(lead: s.lead, setup: s.setup, eyes: s.eyes)
             let faceAge = tCallbackHost - s.latestFaceDepthHost
             let freshFace = (s.latestFaceDepthHost > 0 && faceAge >= -0.05 && faceAge <= Self.maxLiveDepthAgeSeconds)
                 ? s.latestFaceDepth
@@ -5878,7 +5829,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 : nil
             return (
                 found, s.lead, primary, s.eyes.count > 1, s.setup, s.orientation,
-                s.activeTake, s.thermalShedLevel, s.focusPoint,
+                s.activeTake, s.focusPoint,
                 freshFace, freshRoom, s.latestPressure.lensSmudged,
                 s.openGeneration, s.audio.strategy, s.lastStereoOrientation
             )
@@ -5947,8 +5898,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     depth: matchingDepth,
                     confidence: nil
                 )
-            } else if snap.hasMultiple, snap.shedLevel < 3, !(snap.take != nil && snap.shedLevel >= 2),
-                      stateLock.withLockUnchecked({ !($0.activeTake != nil && $0.thermalShedLevel >= 2) }) {
+            } else if snap.hasMultiple {
                 frameHub.pushSecondary(
                     pb,
                     color: colorDesc,
@@ -6030,17 +5980,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         // Write frame & CSVs when recording.
         var didShiftThisFrame = false
         if let take = snap.take, let movie = take.movies[role] {
-            if !isLead, snap.shedLevel >= 2 {
-                take.markThermalShed(role.rawValue)
-                take.dropTracker.recordDrop(
-                    stream: role.rawValue,
-                    kind: .thermalShed,
-                    tHost: tHost,
-                    tRawPTS: tRawPTS,
-                    reason: "thermal_shed",
-                    reasonInfo: "level=\(snap.shedLevel)"
-                )
-            } else if let writeSB = MovieWriter.retimedSampleBuffer(sb, pts: hostPTSMicro) {
+            if let writeSB = MovieWriter.retimedSampleBuffer(sb, pts: hostPTSMicro) {
                 switch movie.appendVideo(writeSB) {
                 case .appended(let frameIndex):
                     let (_, seq) = take.dropTracker.recordWritten(
@@ -6969,12 +6909,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private func makeOpenResult(session s: AVCaptureSession, effectiveSetup: Setup) -> OpenResult {
         let snap = stateLock.withLockUnchecked { $0 }
-        let primaryRole = Self.primaryPreviewRole(
-            lead: snap.lead,
-            setup: snap.setup,
-            eyes: snap.eyes,
-            sheddingSecondary: snap.activeTake != nil && snap.thermalShedLevel >= 2
-        )
+        let primaryRole = Self.primaryPreviewRole(lead: snap.lead, setup: snap.setup, eyes: snap.eyes)
         let primaryEye = snap.eyes[primaryRole] ?? snap.eyes[snap.lead]
         let aspect: CGFloat = primaryEye.map { CGFloat(max(1, $0.want.width)) / CGFloat(max(1, $0.want.height)) } ?? (16.0 / 9.0)
         let activeColor = snap.eyes[snap.lead]?.colorHint ?? .rec709
@@ -7024,13 +6959,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     // MARK: - Static Helpers
 
-    private static func primaryPreviewRole(
-        lead: Role,
-        setup: Setup,
-        eyes: [Role: Eye],
-        sheddingSecondary: Bool = false
-    ) -> Role {
-        if !sheddingSecondary, lead == .room, setup.screen.me, eyes[.face] != nil {
+    private static func primaryPreviewRole(lead: Role, setup: Setup, eyes: [Role: Eye]) -> Role {
+        if lead == .room, setup.screen.me, eyes[.face] != nil {
             return .face
         }
         return lead
@@ -7738,7 +7668,7 @@ extension AVCaptureEngine:
             : nil
         let nowHost = ClockSync.hostTimeNow()
 
-        let (isRoom, isFace, take, shedLevel) = stateLock.withLockUnchecked { s -> (Bool, Bool, ActiveTake?, Int) in
+        let (isRoom, isFace, take) = stateLock.withLockUnchecked { s -> (Bool, Bool, ActiveTake?) in
             let room = (output === s.roomDepthOut)
             let face = (output === s.faceDepthOut)
             if room {
@@ -7749,7 +7679,7 @@ extension AVCaptureEngine:
                 s.latestFaceDepth = previewMap
                 s.latestFaceDepthHost = previewMap != nil ? nowHost : 0
             }
-            return (room, face, s.activeTake, s.thermalShedLevel)
+            return (room, face, s.activeTake)
         }
         guard isRoom || isFace, let take else { return }
         guard let file = isRoom ? take.roomDepth : take.faceDepth, file.isStereoDisparity == stereo else { return }
@@ -7771,19 +7701,6 @@ extension AVCaptureEngine:
         if !stereo, seenIndex == 1 {
             file.noteFirstFrame(accuracy: depthData.depthDataAccuracy, quality: depthData.depthDataQuality, filtered: depthData.isDepthDataFiltered)
         }
-        if shedLevel >= 3 || (shedLevel == 2 && seenIndex % 2 == 0) {
-            take.markThermalShed(streamName)
-            take.dropTracker.recordDrop(
-                stream: streamName,
-                kind: .thermalShed,
-                tHost: tHost,
-                tRawPTS: rawPTS,
-                reason: "thermal_shed",
-                reasonInfo: "level=\(shedLevel)"
-            )
-            return
-        }
-
         let drops = take.dropTracker
         let ok = file.append(
             depthData: stereo ? depthData : metricDepth,

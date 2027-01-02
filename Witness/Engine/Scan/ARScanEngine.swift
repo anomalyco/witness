@@ -311,7 +311,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var lastTrackingCode = -1
     private var lastTrackingReason = ""
     private var lastCoachSignal: CoachEngine.Signal?
-    private var thermalLevel = 0
     private enum ARAudioClockDomain {
         case machAbsolute
         case machContinuous
@@ -388,7 +387,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         var maxDistM = 0.0
         var firstTHost: Double?
         var lastTHost: Double?
-        var sparseDepth = false
         var shedStreams: Set<String> = []
         var exposureShifts: [ExposureShiftEvent] = []
         var aeLockedAtStart = false
@@ -665,7 +663,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     return
                 }
                 setCurrentSetupOnQueue(setup)
-                thermalLevel = 0
                 if purpose == .film {
                     applyFilmLightOnQueue()
                 }
@@ -882,7 +879,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 flickerScratchBuffer = nil
                 scanBaseExposure = nil
                 dipping = false
-                thermalLevel = 0
                 latestReticleHit = nil
                 let closingFilmSurvey = hasFilmSurveyState
                 filmSurveyActive = false
@@ -1139,7 +1135,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         lastAudioMeterEmitHost = 0
         scanBaseExposure = nil
         dipping = false
-        thermalLevel = 0
         dipCooldownUntilHost = 0
         lastFaceSeenHost = 0
         lastTrackingCode = -1
@@ -1384,8 +1379,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     if run.hasAudio {
                         run.drops.register(stream: "audio_back", nominalFPS: 0, isCFR: false)
                     }
-                    run.sparseDepth = run.depth != nil && thermalLevel >= 2
-                    if run.sparseDepth { run.shedStreams.insert("room_depth") }
                     if let lens {
                         run.aeLockedAtStart = lens.exposureMode == .locked || (lens.exposureMode == .custom && !exposure.isFollowing)
                         run.awbLockedAtStart = lens.whiteBalanceMode == .locked
@@ -2753,22 +2746,6 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
     }
 
-    func applyThermalShed(level: Int) {
-        queue.async { [self] in
-            thermalLevel = level
-            if let run = filmRun, run.depth != nil {
-                let shouldSparse = level >= 2
-                if shouldSparse && !run.sparseDepth {
-                    run.sparseDepth = true
-                    run.shedStreams.insert("room_depth")
-                    AppLogger.warn("arscan", "thermal level \(level): throttling ARKit room_depth to 1/6 frames")
-                } else if !shouldSparse && run.sparseDepth {
-                    run.sparseDepth = false
-                }
-            }
-        }
-    }
-
     func setFlickerActive(_ active: Bool) {
         flickerAnalyzer?.setActive(active)
         if !active { flickerAnalyzer?.reset() }
@@ -3391,25 +3368,20 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         ])
 
         // 4. take/room_depth.{bin,csv} (f32) + room_depth_confidence.{bin,csv} (u8)
-        let depthStride = run.sparseDepth ? 6 : 2
         if run.count % 2 == 0, let d = depthMap, let depth = run.depth, let confidence = run.confidence {
-            if run.count % depthStride == 0 {
-                if run.count % 10 == 0 {
-                    run.judge.recordLaserReach(Self.nearFraction(d))
-                }
-                enqueueDepthWrite(
-                    depthFile: depth,
-                    confidenceFile: confidence,
-                    drops: run.drops,
-                    stream: "room_depth",
-                    depth: d,
-                    confidence: confMap,
-                    tHost: tHost,
-                    rawT: rawT
-                )
-            } else {
-                run.drops.recordDrop(stream: "room_depth", kind: .thermalShed, tHost: tHost, tRawPTS: rawT, reason: "thermal_sparse")
+            if run.count % 10 == 0 {
+                run.judge.recordLaserReach(Self.nearFraction(d))
             }
+            enqueueDepthWrite(
+                depthFile: depth,
+                confidenceFile: confidence,
+                drops: run.drops,
+                stream: "room_depth",
+                depth: d,
+                confidence: confMap,
+                tHost: tHost,
+                rawT: rawT
+            )
         }
 
         // 5. JudgeEngine with actual device maxISO and SensorEngine.turning(at: tHost).

@@ -675,7 +675,7 @@ final class CoachEngine: @unchecked Sendable {
             case .moreTexture: CoachHint(id: id, text: "Show more room detail", tone: .warn)
             case .lensSmudged: CoachHint(id: id, text: "Clean camera lens", tone: .warn)
             case .exposureShifted: CoachHint(id: id, text: "Exposure shifted while locked", tone: .alert)
-            case .thermalWarm: CoachHint(id: id, text: "iPhone is warm. Second camera video isn’t recording.", tone: .warn)
+            case .thermalWarm: CoachHint(id: id, text: "iPhone is warm.", tone: .warn)
             }
         }
     }
