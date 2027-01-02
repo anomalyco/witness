@@ -140,6 +140,14 @@ enum BundleLibrary {
 
     static func readBundleSync(at url: URL, isExternal: Bool = false) -> RecordingBundle? {
         let fm = FileManager.default
+        guard url.isFileURL else { return nil }
+        // Resolve symlinks only on the parent so `/var/...` and `/private/var/...` (returned by
+        // `contentsOfDirectory`) share one `RecordingBundle.id` without following a symlinked leaf.
+        let std = url.standardizedFileURL
+        let url = std.deletingLastPathComponent()
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .appending(path: std.lastPathComponent, directoryHint: .isDirectory)
         guard BundleFile.isDirectory(url) else { return nil }
 
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .creationDateKey]
