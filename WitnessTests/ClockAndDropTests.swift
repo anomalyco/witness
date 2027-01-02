@@ -737,7 +737,8 @@ struct ClockAndDropTests {
         let advisory = [
             "dropped_frames", "depth_slow", "depth_gap", "depth_step_down",
             "exposure_shift", "motion_smear", "tracking_loss",
-            "silent_audio", "clipped_audio", "thermal_shed",
+            "silent_audio", "clipped_audio", "identical_hw_mux",
+            "room_tone_spike", "thermal_shed",
         ]
         for code in advisory {
             #expect(!HealthIssue.isFatal(code: code, severity: .warn))

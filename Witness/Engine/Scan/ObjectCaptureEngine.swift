@@ -492,7 +492,7 @@ final class ObjectCaptureEngine {
         let startDate = startedAt ?? Date()
 
         guard shouldReconstruct else {
-            let needsMac = reconstructOnDevice && !PhotogrammetrySession.isSupported
+            let needsMac = reconstructOnDevice && !PhotogrammetrySession.isSupported && imageCount > 0
             let note: String? = needsMac
                 ? "On-device photogrammetry unavailable; raw images preserved for Mac reconstruction."
                 : nil
@@ -992,7 +992,7 @@ final class ObjectCaptureEngine {
 
     private static func describeFeedback(_ fb: ObjectCaptureSession.Feedback) -> (priority: Int, text: String)? {
         switch fb {
-        case .environmentTooDark: (0, "Too dark to scan object — add light")
+        case .environmentTooDark: (0, "Too dark to scan. Add light.")
         case .objectNotDetected: (1, "Point at an object")
         case .outOfFieldOfView: (2, "Center the object")
         case .objectTooClose: (3, "Move farther away")

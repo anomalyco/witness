@@ -1816,6 +1816,7 @@ final class LiveWitnessBackend: WitnessBackend {
         guard store.mode == .scan, store.didDiscoverGear else { return }
         if store.scanSubmode == .object {
             store.objectCapture.stage = store.gear.supportsObjectCapture || store.isSimulated ? .ready : .unsupported
+            store.objectCapture.errorMessage = nil
         }
         if store.scanSubmode == .room {
             store.hasRoomPlanFrame = false
@@ -9807,9 +9808,12 @@ final class LiveWitnessBackend: WitnessBackend {
             if self.objectCapture.session == nil {
                 self.store.objectCaptureSession = nil
             }
-            if !wasCompleted, snap.stage == .completed,
+            if snap.stage == .completed,
                snap.errorMessage == ObjectCaptureEngine.macReconstructionNote {
-                self.store.showToast(ObjectCaptureEngine.macReconstructionNote)
+                self.store.objectCapture.errorMessage = nil
+                if !wasCompleted {
+                    self.store.showToast(ObjectCaptureEngine.macReconstructionNote)
+                }
             }
         }
         objectCapture.onCompleted = { [weak self] url in self?.handleObjectCaptureDone(outputURL: url) }
@@ -10450,8 +10454,12 @@ final class LiveWitnessBackend: WitnessBackend {
                     if !succeeded {
                         self.store.objectCapture.stage = .failed
                     }
-                    self.store.objectCapture.errorMessage = nil
-                    self.store.showToast(msg)
+                    if !succeeded, self.store.mode == .scan, self.store.scanSubmode == .object {
+                        self.store.objectCapture.errorMessage = msg
+                    } else {
+                        self.store.objectCapture.errorMessage = nil
+                        self.store.showToast(msg)
+                    }
                 }
             } else {
                 #if targetEnvironment(simulator)
