@@ -972,12 +972,18 @@ struct ContractSmokeTests {
     }
     @Test("Saved Log color survives lens switches, ARKit tracking, presets, and tracked format edits")
     @MainActor
-    func logColorSurvivesTrackingAndLensChanges() throws {
+    func logColorSurvivesTrackingAndLensChanges() async throws {
         let suite = "log-color-\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         let root = FileManager.default.temporaryDirectory.appending(path: suite)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let savedBoth = UserDefaults.standard.object(forKey: BothCamerasPreference.defaultsKey)
         defer {
+            if let savedBoth {
+                UserDefaults.standard.set(savedBoth, forKey: BothCamerasPreference.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: BothCamerasPreference.defaultsKey)
+            }
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
@@ -1000,8 +1006,7 @@ struct ContractSmokeTests {
         let storage = StorageManager(internalRoot: root, defaults: defaults)
         let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
         store.backend = backend
-        store.gear = proGear
-        store.didDiscoverGear = true
+        backend.pauseForModal(allowPassiveCalibration: false)
 
         // Fresh default matches Best for VFX and keeps Log in dual-cam.
         #expect(store.setup.live && store.setup.back.colour == .log)
@@ -1040,5 +1045,9 @@ struct ContractSmokeTests {
         #expect(store.setup.back.fps == 60 && store.setup.back.colour == .log)
         backend.setRecordBothCameras(true)
         #expect(store.setup.back.fps == 30 && store.setup.back.colour == .log && store.effectiveSetup().back.colour == .log)
+
+        // Let queued .none submits settle before releasing store.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.sessionOwner == .none)
     }
 }
