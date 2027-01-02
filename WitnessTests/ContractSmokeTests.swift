@@ -806,6 +806,7 @@ struct ContractSmokeTests {
         #expect(store.recordings.count == 3)
         let standalone = try #require(store.recordings.first { !$0.hasVideo })
         #expect(standalone.projectID == project.id && standalone.hasSurvey)
+        #expect(standalone.isMarkersOnly && standalone.displayTitle(for: .solo) == "Markers" && standalone.contentsLine == "Markers")
         let saved = try #require(await BundleLibrary.loadDetail(for: standalone))
         let original = try #require(await BundleLibrary.loadDetail(for: take))
         #expect(saved.surveyPoints == changed && original.surveyPoints == pins)

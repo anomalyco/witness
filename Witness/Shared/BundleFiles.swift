@@ -146,6 +146,7 @@ struct ExportAvailability: Equatable, Sendable {
 extension RecordingBundle {
     var isScan: Bool { !parts.contains("take") && (hasMesh || hasRoomPlan || hasObjectScan || hasFaceScan) }
     var isLightOnly: Bool { !hasVideo && !isScan && (hasHDRI || hasCleanPlate) }
+    var isMarkersOnly: Bool { !hasVideo && !isScan && !isLightOnly && hasSurvey && !hasRoomTone && !hasIR }
 
     /// The person's name for it, then the slate, then a plain description. An untouched slate is not shown
     /// to people who never opened it.
@@ -158,6 +159,7 @@ extension RecordingBundle {
         if hasFaceScan && isScan { return "Face Scan" }
         if isScan { return "3D Scan" }
         if isLightOnly { return hasHDRI ? "Light Capture" : "Clean Plate" }
+        if isMarkersOnly { return "Markers" }
         if !hasVideo { return "Sound" }
         if let take = slate.split(separator: " ").last, take.hasPrefix("T"), let number = Int(take.dropFirst()) {
             return "Take \(number)"
@@ -180,7 +182,7 @@ extension RecordingBundle {
         }
         if hasMesh || hasRoomPlan || hasObjectScan { words.append("3D") } else if hasDepth { words.append("Depth") }
         if hasHDRI { words.append("Light") }
-        if words.isEmpty { words.append(hasRoomTone || hasIR ? "Sound" : "Recording") }
+        if words.isEmpty { words.append(hasRoomTone || hasIR ? "Sound" : hasSurvey ? "Markers" : "Recording") }
         return words.joined(separator: " · ")
     }
 }

@@ -1138,6 +1138,7 @@ struct RecordingPicture<Marks: View>: View {
         if bundle.isScan { return "cube" }
         if bundle.hasVideo { return "film" }
         if bundle.isLightOnly { return "sun.max" }
+        if bundle.isMarkersOnly { return "mappin" }
         if bundle.hasDepth { return "square.3.layers.3d" }
         return "waveform"
     }

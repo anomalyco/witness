@@ -177,7 +177,9 @@ private struct ControlsPageView: View {
            store.gear.lens(front: false, "wide")?.formats.contains(where: { $0.colours.contains(store.setup.back.colour) }) == true {
             lines.append("Uses \(store.vfLeadCamera.colour.name) with Live ARKit Path.")
         }
-        if let note = store.telemetry.activeFallbackNote, !note.isEmpty { lines.append(note) }
+        if let note = store.telemetry.activeFallbackNote, !note.isEmpty {
+            lines.append(note.prefix(1).uppercased() + note.dropFirst())
+        }
         if store.vfKnowsTimeLeft, let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
         return lines.joined(separator: "\n")
     }
