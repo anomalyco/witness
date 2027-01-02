@@ -464,6 +464,73 @@ struct ClockAndDropTests {
         }
         #expect(HealthEvaluator.configuredDepthFPS(videoDuration: .nan, depthDuration: 1 / 30) == 30)
         #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1 / 30, depthDuration: 0) == 0)
+
+        // Standalone depth uses a bounded activeVideoMaxFrameDuration floor (e.g. 24 Hz indoors).
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0, maxVideoDuration: 1.0 / 24.0) == 24)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0, maxVideoDuration: 1.0 / 30.0) == 30)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0, maxVideoDuration: 1.0 / 20.0) == 20)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: .nan, depthDuration: 1.0 / 30.0, maxVideoDuration: 1.0 / 24.0) == 24)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 15.0, maxVideoDuration: 1.0 / 24.0) == 12)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 0, maxVideoDuration: 1.0 / 24.0) == 0)
+        let ignoredMax: [Double] = [.nan, .infinity, 0, -1, 1.0 / 60.0, 1.0 / 15.0, 1.0 / 10.0, 1.0]
+        for maxDur in ignoredMax {
+            #expect(
+                HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0, maxVideoDuration: maxDur) == 30,
+                "maxVideoDuration=\(maxDur)"
+            )
+        }
+    }
+
+    @Test("Standalone LiDAR grades against its 24 Hz floor and still flags real shortfalls")
+    func standaloneDepthCadence() throws {
+        let standaloneRate = HealthEvaluator.configuredDepthFPS(
+            videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0, maxVideoDuration: 1.0 / 24.0
+        )
+        #expect(standaloneRate == 24)
+
+        func evaluate(
+            camera: String, main: String, videoFPS: Double, videoFrames: Int,
+            depthFPS: Double, depthFrames: Int, minDt: Double, medDt: Double, maxDt: Double
+        ) -> TakeHealth {
+            let span = Double(videoFrames - 1) / videoFPS
+            let video = StreamDropStats(
+                stream: camera, nominalFPS: videoFPS, writtenFrames: videoFrames, expectedSlots: videoFrames,
+                droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0,
+                minDtMs: 1000.0 / videoFPS, medianDtMs: 1000.0 / videoFPS, maxDtMs: 1000.0 / videoFPS,
+                firstTHost: 0, lastTHost: span, reasons: [:]
+            )
+            let depth = StreamDropStats(
+                stream: "room_depth", nominalFPS: depthFPS, writtenFrames: depthFrames, expectedSlots: depthFrames,
+                droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0,
+                minDtMs: minDt, medianDtMs: medDt, maxDtMs: maxDt,
+                firstTHost: 0, lastTHost: span, reasons: [:]
+            )
+            return HealthEvaluator.evaluate(.init(streamStats: [video, depth], mainStream: main, audioExpected: false))
+        }
+
+        // Normal indoor 24 Hz standalone LiDAR (rear 0.5x and front-led with minor skips).
+        #expect(evaluate(camera: "back", main: "back", videoFPS: 30, videoFrames: 908, depthFPS: standaloneRate, depthFrames: 726, minDt: 41.64, medDt: 41.67, maxDt: 41.70).grade == .clean)
+        #expect(evaluate(camera: "room", main: "face", videoFPS: 30, videoFrames: 909, depthFPS: standaloneRate, depthFrames: 713, minDt: 41.64, medDt: 41.67, maxDt: 83.35).grade == .clean)
+        // Bright-light 30 Hz delivery above the 24 Hz floor stays clean.
+        #expect(evaluate(camera: "back", main: "back", videoFPS: 30, videoFrames: 908, depthFPS: standaloneRate, depthFrames: 908, minDt: 33.3, medDt: 33.33, maxDt: 33.36).grade == .clean)
+        // 60 fps secondary room camera paired with 24 Hz standalone LiDAR stays clean.
+        #expect(evaluate(camera: "room", main: "face", videoFPS: 60, videoFrames: 1201, depthFPS: standaloneRate, depthFrames: 480, minDt: 41.6, medDt: 41.67, maxDt: 41.7).grade == .clean)
+
+        // Real shortfalls below 95% of 24 Hz (22 Hz and 15 Hz) still warn.
+        let slow22 = evaluate(camera: "back", main: "back", videoFPS: 30, videoFrames: 901, depthFPS: standaloneRate, depthFrames: 660, minDt: 41.6, medDt: 41.67, maxDt: 83.4)
+        #expect(slow22.grade == .warn)
+        #expect(slow22.issues.map(\.code) == ["depth_slow"])
+        let issue22 = try #require(slow22.issues.first)
+        #expect(issue22.detail == "660 frames at 22.0 Hz over 30.0 s of video. Expected about 720 frames at 24.0 Hz.")
+
+        let slow15 = evaluate(camera: "back", main: "back", videoFPS: 30, videoFrames: 901, depthFPS: standaloneRate, depthFrames: 450, minDt: 41.6, medDt: 66.7, maxDt: 83.4)
+        #expect(slow15.grade == .warn)
+        #expect(slow15.issues.map(\.code) == ["depth_slow"])
+
+        // Shared LiDAR stays pinned at 30 Hz and still flags 24 Hz.
+        let sharedRate = HealthEvaluator.configuredDepthFPS(videoDuration: 1.0 / 30.0, depthDuration: 1.0 / 30.0)
+        let shared24 = evaluate(camera: "back", main: "back", videoFPS: 30, videoFrames: 908, depthFPS: sharedRate, depthFrames: 726, minDt: 33.3, medDt: 33.33, maxDt: 66.67)
+        #expect(shared24.issues.map(\.code) == ["depth_slow"])
     }
 
     @Test("Rear depth warns on two of three single-camera and one of three dual-camera 4K 30 takes")

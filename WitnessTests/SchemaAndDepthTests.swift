@@ -669,6 +669,76 @@ struct SchemaAndDepthTests {
         #expect(AVCaptureEngine.initialCameraCandidates(solo, front: true, gear: phone).first?.stereoDepth == false)
     }
 
+    @Test("Standalone LiDAR budget step-down lowers only an active secondary above 30 fps")
+    func slowerSecondaryForLiDAR() throws {
+        let gear = Gear.simulatorProfile
+        let frontDual = Setup {
+            $0.live = false
+            $0.lidar = true
+            $0.room.on = true
+            $0.room.fps = 60
+            $0.room.megabits = 80
+        }
+        let stepped = try #require(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual, front: true, gear: gear))
+        #expect(stepped.room.fps == 30)
+        #expect(stepped.room.width == 1920 && stepped.room.height == 1080)
+        #expect(stepped.room.colour == frontDual.room.colour)
+        #expect(stepped.room.megabits == 0)
+        #expect(stepped.face == frontDual.face)
+        #expect(stepped.lidar)
+        #expect(frontDual.loss(to: stepped, front: true) == "second camera in HD 30")
+        #expect(!AVCaptureEngine.isSameRig(frontDual, frontA: true, stepped, frontB: true, gear: gear))
+        // Already at 30 fps: stops so openOnQueue cannot loop.
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(stepped, front: true, gear: gear) == nil)
+
+        // Leaves user-disabled LiDAR, solo, shared-LiDAR wide, and A-cam lead room untouched.
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual.with { $0.lidar = false }, front: true, gear: gear) == nil)
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual.with { $0.room.on = false }, front: true, gear: gear) == nil)
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual.with { $0.room.lens = "wide" }, front: true, gear: gear) == nil)
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual.with { $0.main = .other }, front: false, gear: gear) == nil)
+
+        // Rear-led standalone LiDAR with a 60 fps secondary front camera lowers face, not back.
+        let rearDual = Setup {
+            $0.live = false
+            $0.lidar = true
+            $0.back.lens = "ultra wide"
+            $0.face.on = true
+            $0.face.width = 1920
+            $0.face.height = 1080
+            $0.face.fps = 60
+        }
+        let rearStepped = try #require(AVCaptureEngine.slowerSecondaryForLiDAR(rearDual, front: false, gear: gear))
+        #expect(rearStepped.face.fps == 30)
+        #expect(rearStepped.back == rearDual.back)
+        #expect(rearStepped.lidar)
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(rearDual.with { $0.back.lens = "wide" }, front: false, gear: gear) == nil)
+
+        // Respects multi-cam, same-color, and highest-rate-<=30 format availability.
+        func gearWithUltraWide(_ formats: [Gear.Format]) -> Gear {
+            let lenses = gear.lenses.map { lens in
+                lens.name == "ultra wide" && !lens.front
+                    ? Gear.Lens(front: false, name: "ultra wide", formats: formats, straightens: true, apertures: [], iso: [25, 3200])
+                    : lens
+            }
+            return Gear(lenses: lenses, live: [], together: gear.together, proRes: true)
+        }
+        let only60OrSolo = gearWithUltraWide([
+            Gear.Format(width: 1920, height: 1080, least: 60, most: 60, colours: [.log], beside: true, depth: false, binned: false, stabilisations: [0]),
+            Gear.Format(width: 1920, height: 1080, least: 24, most: 30, colours: [.log], beside: false, depth: false, binned: false, stabilisations: [0]),
+            Gear.Format(width: 1920, height: 1080, least: 24, most: 30, colours: [.normal], beside: true, depth: false, binned: false, stabilisations: [0]),
+        ])
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual, front: true, gear: only60OrSolo) == nil)
+
+        let only24And60 = gearWithUltraWide([
+            Gear.Format(width: 1920, height: 1080, least: 60, most: 60, colours: [.log], beside: true, depth: false, binned: false, stabilisations: [0]),
+            Gear.Format(width: 1920, height: 1080, least: 24, most: 24, colours: [.log], beside: true, depth: false, binned: false, stabilisations: [0]),
+        ])
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual, front: true, gear: only24And60)?.room.fps == 24)
+
+        let noLaser = Gear(lenses: gear.lenses.filter { $0.name != "lidar" }, live: [], together: gear.together, proRes: true)
+        #expect(AVCaptureEngine.slowerSecondaryForLiDAR(frontDual, front: true, gear: noLaser) == nil)
+    }
+
     @Test("Stereo only uses the wide switch-over within a depth-capable zoom range")
     func stereoZoomRange() {
         #expect(AVCaptureEngine.stereoWideZoom(2, ranges: [2...2, 4...4]) == 2)

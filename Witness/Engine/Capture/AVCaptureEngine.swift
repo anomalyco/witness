@@ -996,6 +996,29 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         return [setup, standard]
     }
 
+    /// When standalone LiDAR pushes a two-camera rig over budget, lower an active non-lead
+    /// camera above 30 fps to the highest supported multi-cam rate at or below 30 fps
+    /// (preferring 30) with the same size and color before dropping LiDAR.
+    static func slowerSecondaryForLiDAR(_ setup: Setup, front: Bool, gear: Gear) -> Setup? {
+        let rig = Rig(setup, front: front, gear: gear)
+        guard rig.lidar, rig.lidarSharedRole == nil else { return nil }
+        let second = setup.second(front: front)
+        let current = setup[keyPath: second]
+        guard current.on, current.fps > 30 else { return nil }
+        let options = gear.formats(setup, second)
+        let keepDepth = second == \.face && rig.depth
+            && Gear.format(options, current, beside: true, depth: true) != nil
+        for rate in Gear.rates.reversed() where rate <= 30 {
+            var slower = current
+            slower.fps = rate
+            slower.megabits = 0
+            if Gear.format(options, slower, beside: true, depth: keepDepth) != nil {
+                return setup.with { $0[keyPath: second] = slower }
+            }
+        }
+        return nil
+    }
+
     /// Returns `true` when two `(setup, front)` pairs map to the exact same hardware `Rig`.
     static func isSameRig(_ a: Setup, frontA: Bool, _ b: Setup, frontB: Bool, gear: Gear) -> Bool {
         Rig(a, front: frontA, gear: gear)
@@ -1864,6 +1887,17 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
         }
 
+        func enqueueSlowerSecondary(_ base: Setup) -> Setup? {
+            guard let slower = Self.slowerSecondaryForLiDAR(base, front: front, gear: gear) else { return nil }
+            let slowerRig = Rig(slower, front: front, gear: gear)
+            guard !triedSetups.contains(slower), !triedRigs.contains(slowerRig) else { return nil }
+            if let existing = candidates.firstIndex(of: slower) {
+                candidates.remove(at: existing)
+            }
+            candidates.insert(slower, at: 0)
+            return slower
+        }
+
         func expandEasierIfNeeded() {
             if candidates.isEmpty, !expandedEasier {
                 expandedEasier = true
@@ -1909,6 +1943,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 : [.directional]
 
             var standaloneLiDARTouchedSession = false
+            var retriedSlowerSecondary = false
             var strategies = audioCandidates.prefix(rig.stereoRole == nil ? audioCandidates.count : 1)
             var canRetryStart = triedRigs.count == 1 && rig == want
             audioLoop: while let strategy = strategies.popFirst() {
@@ -1971,6 +2006,14 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         lidarStatus = attachStandaloneLiDAR(to: builtSession, output: buildOutcome.roomDepthOut, gear: gear)
                         if lidarStatus == "ok" {
                             standaloneLiDARTouchedSession = true
+                        } else if lidarStatus.hasPrefix("over_budget("),
+                                  let slower = enqueueSlowerSecondary(candidateSetup) {
+                            let secondFPS = Setup.Camera.formatFPS(slower[keyPath: slower.second(front: front)].fps)
+                            AppLogger.info("capture", "standalone LiDAR \(lidarStatus) for \(rig.summary); retrying with second camera at \(secondFPS) fps")
+                            rejectCandidateSession(builtSession, outcome: buildOutcome)
+                            retriedSlowerSecondary = true
+                            lastFailure = "standalone LiDAR \(lidarStatus)"
+                            break audioLoop
                         } else {
                             AppLogger.warn("capture", "standalone LiDAR dropped (\(lidarStatus)) for \(rig.summary)")
                             let dirtyCommit = (lidarStatus == "commit_failed" || lidarStatus == "commit_failed_dirty")
@@ -2117,7 +2160,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
             }
 
-            if rig.lidar, rig.lidarSharedRole == nil, (rig.cameras.count == 1 || standaloneLiDARTouchedSession) {
+            if !retriedSlowerSecondary, rig.lidar, rig.lidarSharedRole == nil, (rig.cameras.count == 1 || standaloneLiDARTouchedSession) {
                 enqueueWithoutLiDAR(candidateSetup)
             }
             expandEasierIfNeeded()
@@ -3485,7 +3528,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if !commitOK { return "commit_failed" }
         if !addedInput { return "busy" }
         if !tuned { return "tune_failed" }
-        return "over_budget(hw=\(String(format: "%.2f", cost)),sp=\(String(format: "%.2f", spCost)))"
+        if cost > 1.0 || spCost > 1.0 {
+            return "over_budget(hw=\(String(format: "%.2f", cost)),sp=\(String(format: "%.2f", spCost)))"
+        }
+        return "no_connection"
     }
 
     private func tuneDevice(
@@ -5511,12 +5557,19 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 return nil
             }
         }()
-        // Standalone rear depth syncs to its own device's video clock.
+        // Standalone rear depth syncs to its own device's video clock, which can step down to
+        // activeVideoMaxFrameDuration (e.g. 1/24 s indoors); shared depth stays pinned to min.
         func depthFPS(_ connection: AVCaptureConnection?) -> Double {
             guard let input = connection?.inputPorts.first?.input as? AVCaptureDeviceInput else { return 0 }
+            let device = input.device
+            let isStandalone = !snap.eyes.values.contains { $0.device.uniqueID == device.uniqueID }
+            let maxVideo = isStandalone && device.activeVideoMaxFrameDuration.isNumeric
+                ? device.activeVideoMaxFrameDuration.seconds
+                : nil
             return HealthEvaluator.configuredDepthFPS(
-                videoDuration: input.device.activeVideoMinFrameDuration.seconds,
-                depthDuration: input.device.activeDepthDataMinFrameDuration.seconds
+                videoDuration: device.activeVideoMinFrameDuration.seconds,
+                depthDuration: device.activeDepthDataMinFrameDuration.seconds,
+                maxVideoDuration: maxVideo
             )
         }
         if faceDepth != nil {

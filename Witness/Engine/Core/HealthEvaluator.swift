@@ -253,12 +253,30 @@ enum HealthEvaluator {
     /// Minimum leading, interior, or trailing depth gap (in seconds) that raises a `depth_gap` warning.
     static let depthGapWarnSeconds: Double = 1.5
 
+    /// Slowest `activeVideoMaxFrameDuration` trusted as a normal auto-exposure floor for
+    /// standalone depth (20 Hz). Slower values are ignored so they cannot hide a stalled stream.
+    static let maxTrustedDepthVideoDuration: Double = 1.0 / 20.0
+
     /// Depth lands on every nth video frame. Allow for rounding near an integer ratio.
-    static func configuredDepthFPS(videoDuration: Double, depthDuration: Double) -> Double {
+    /// Pass `maxVideoDuration` only for a standalone depth device whose video clock is not
+    /// pinned to `videoDuration` and may run down to `activeVideoMaxFrameDuration`.
+    static func configuredDepthFPS(
+        videoDuration: Double,
+        depthDuration: Double,
+        maxVideoDuration: Double? = nil
+    ) -> Double {
         guard depthDuration.isFinite, depthDuration > 0 else { return 0 }
         let cap = 1 / depthDuration
-        guard videoDuration.isFinite, videoDuration > 0 else { return cap }
-        let video = 1 / videoDuration
+        var effectiveVideoDuration: Double? = (videoDuration.isFinite && videoDuration > 0) ? videoDuration : nil
+        if let maxVideoDuration,
+           maxVideoDuration.isFinite,
+           maxVideoDuration > 0,
+           maxVideoDuration <= maxTrustedDepthVideoDuration,
+           effectiveVideoDuration.map({ maxVideoDuration >= $0 }) ?? true {
+            effectiveVideoDuration = maxVideoDuration
+        }
+        guard let effectiveVideoDuration else { return cap }
+        let video = 1 / effectiveVideoDuration
         if video <= cap { return video }
         return video / ceil(video / cap - 0.01)
     }
