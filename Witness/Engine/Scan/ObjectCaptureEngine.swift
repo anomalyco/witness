@@ -16,6 +16,8 @@ final class ObjectCaptureEngine {
     }
 
     private(set) var session: ObjectCaptureSession?
+    private var pendingCancellingSession: ObjectCaptureSession?
+    var isCancellingForDetach: Bool { pendingCancellingSession != nil }
     private(set) var snapshot = ObjectCaptureSnapshot()
 
     var onSnapshot: ((ObjectCaptureSnapshot) -> Void)?
@@ -44,6 +46,7 @@ final class ObjectCaptureEngine {
         let t0 = ClockSync.hostTimeNow()
         AppLogger.info("object", "open enter")
         _ = teardownActive(cancelReconstruction: true)
+        pendingCancellingSession = nil
         generation &+= 1
         let gen = generation
 
@@ -289,6 +292,24 @@ final class ObjectCaptureEngine {
         AppLogger.info("object", "ObjectCaptureEngine cancelled")
     }
 
+    /// Cancels the active session while its preview is still mounted.
+    /// The coordinator still awaits completion and records handoff settle in `close()`.
+    func beginCancelForDetach() {
+        guard let session, reconstructionTask == nil else { return }
+        switch session.state {
+        case .finishing, .completed, .failed:
+            return
+        default:
+            // A preview can detach before the first camera start notification arrives.
+            ARKitHandoffGate.beginPause(wasStarting: true)
+        }
+        isCancelled = true
+        generation &+= 1
+        if let cancelling = teardownActive(cancelReconstruction: false) {
+            pendingCancellingSession = cancelling
+        }
+    }
+
     func close() async {
         let t0 = ClockSync.hostTimeNow()
         AppLogger.info("object", "close enter")
@@ -296,6 +317,8 @@ final class ObjectCaptureEngine {
         generation &+= 1
         let recon = reconstructionTask
         let cancellingSession = teardownActive(cancelReconstruction: true, armHandoff: true)
+            ?? pendingCancellingSession
+        pendingCancellingSession = nil
         snapshot = ObjectCaptureSnapshot(
             stage: .idle,
             shotsTaken: 0,
@@ -783,22 +806,41 @@ final class ObjectCaptureEngine {
         return cancellingSession
     }
 
-    private static func waitForSessionCancel(_ session: ObjectCaptureSession, timeoutSeconds: Double) async {
-        switch session.state {
+    private static func isTerminal(_ state: ObjectCaptureSession.CaptureState) -> Bool {
+        switch state {
         case .completed, .failed:
-            return
+            return true
         default:
-            break
+            return false
         }
-        let waiter = Task { @MainActor in
-            for await state in session.stateUpdates {
-                if Task.isCancelled { break }
-                if case .completed = state { break }
-                if case .failed = state { break }
+    }
+
+    private static func waitForSessionCancel(_ session: ObjectCaptureSession, timeoutSeconds: Double) async {
+        guard !isTerminal(session.state) else { return }
+        let updates = session.stateUpdates
+        // Poll alongside stateUpdates so a transition between the state check and stream
+        // subscription (or a fresh stream that omits the terminal update) cannot stall 1.2 s.
+        let poller = Task { @MainActor in
+            while !Task.isCancelled, !isTerminal(session.state) {
+                try? await Task.sleep(for: .milliseconds(20))
             }
         }
-        await awaitTaskBounded(waiter, timeoutSeconds: timeoutSeconds, label: "session.cancel")
+        let waiter = Task { @MainActor in
+            var iterator = updates.makeAsyncIterator()
+            if isTerminal(session.state) {
+                poller.cancel()
+                return
+            }
+            while !Task.isCancelled, let state = await iterator.next() {
+                if isTerminal(state) {
+                    poller.cancel()
+                    return
+                }
+            }
+        }
+        await awaitTaskBounded(poller, timeoutSeconds: timeoutSeconds, label: "session.cancel")
         waiter.cancel()
+        poller.cancel()
     }
 
     private static func awaitTaskBounded(_ task: Task<Void, Never>, timeoutSeconds: Double, label: String) async {

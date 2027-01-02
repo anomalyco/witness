@@ -1041,6 +1041,9 @@ final class LiveWitnessBackend: WitnessBackend {
         let hasActiveSpatialScan = isObjectOrRoomPlanActive
         #if !targetEnvironment(simulator)
         if store.objectCaptureSession != nil {
+            if !isObjectCaptureActive {
+                objectCapture.beginCancelForDetach()
+            }
             store.objectCaptureSession = nil
         }
         if store.roomCaptureView != nil {
@@ -1655,6 +1658,9 @@ final class LiveWitnessBackend: WitnessBackend {
         guard fromMode == .scan else { return }
         if fromScan == .object && !(store.mode == .scan && store.scanSubmode == .object && !store.survey.active) {
             objectCaptureStartGeneration &+= 1
+            objectCapture.beginCancelForDetach()
+            // A quick return must not enable Detect before the replacement session is ready.
+            if objectCapture.isCancellingForDetach { store.isSessionReady = false }
             store.objectCaptureSession = nil
         }
         if fromScan == .room && !(store.mode == .scan && store.scanSubmode == .room && !store.survey.active) {
@@ -2934,6 +2940,9 @@ final class LiveWitnessBackend: WitnessBackend {
             // callbacks still mark it unavailable even when ARKit retains the film purpose.
             let purpose = arScan.purpose
             return available(.arWorld, running: purpose != nil && (purpose == .film || arScan.isLive))
+        case .objectCapture:
+            // The old owner's ready callback can arrive during the debounce after detach.
+            return !objectCapture.isCancellingForDetach
         case .audioOnly where !audioTools.isRunning:
             store.sessionProblem = SessionProblem(.stopped)
             clearAudioMeters()
@@ -3105,6 +3114,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let effectiveForce = forceRestart || (target != .none && (pendingForce || forceDuringDiscovery))
             || ((store.sessionProblem != nil || sessionTrouble != nil) && target == store.sessionOwner && target != .none)
+            || (target == .objectCapture && objectCapture.isCancellingForDetach)
         if effectiveForce || target != store.sessionOwner || store.sessionError != nil || target == .none {
             store.isSessionReady = false
         }
@@ -3335,6 +3345,7 @@ final class LiveWitnessBackend: WitnessBackend {
                         guard let self else { return nil }
                         self.objectCaptureStartGeneration &+= 1
                         self.isStartingObjectCapture = false
+                        self.objectCapture.beginCancelForDetach()
                         self.store.objectCaptureSession = nil
                         let bURL = self.activeObjectBundleURL
                         let bNew = self.activeObjectBundleIsNew
@@ -3557,6 +3568,7 @@ final class LiveWitnessBackend: WitnessBackend {
             ? avCaptureOwner(for: effectiveSetup(), front: false) : desired
         let effectiveForce = forceRestart || (target != .none && pendingForce)
             || ((store.sessionProblem != nil || sessionTrouble != nil) && target == store.sessionOwner && target != .none)
+            || (target == .objectCapture && objectCapture.isCancellingForDetach)
         if case .avCapture = target {
             let eff = effectiveSetup()
             lastRequestedAVConfig = (eff, effectiveIsFront(for: eff))
@@ -6060,8 +6072,8 @@ final class LiveWitnessBackend: WitnessBackend {
            store.objectCapture.stage != .idle || store.previewTransitionSnapshot != nil {
             store.capturePreviewSnapshot(from: .object, to: .object)
         }
-        store.objectCaptureSession = nil
         objectCapture.cancel()
+        store.objectCaptureSession = nil
         if let stageDir {
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: stageDir) }
         }
