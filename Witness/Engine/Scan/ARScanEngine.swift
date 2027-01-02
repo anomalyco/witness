@@ -263,9 +263,9 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     private var session = ARSession()
     private var needsSessionRecreation = false
-    /// Whether `session` has run a `.film` configuration; `close()` replaces it so a later `.film`
-    /// open does not reuse a paused film session (which fails with `com.apple.arkit.error` 150).
-    private var sessionRanFilm = false
+    /// Whether `session` has run any configuration; `close()` replaces it so a paused session cannot
+    /// fail a later `.film` open (`com.apple.arkit.error` 150) or keep Ultra Wide pinned to HLG.
+    private var sessionHasRun = false
     private var sessionRunningUnpaused = false
     private var spaceWasResetOrPaused = true
     private var providesAudio = false
@@ -868,13 +868,13 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 exposure.stopFollow()
                 exposure.clearShiftBaseline()
                 let hadFailure = needsSessionRecreation
-                if sessionRanFilm {
-                    // Closing already discards world space; replace a paused film session so
-                    // reopening `.film` starts from a clean ARKit capture configuration.
+                if sessionHasRun {
+                    // Closing already discards world space; replace any paused session so
+                    // later opens start clean and release ARKit's camera color-space hold.
                     needsSessionRecreation = true
                 }
                 let detached = detachSessionOnQueue()
-                let reason = hadFailure ? "failure" : "film close"
+                let reason = hadFailure ? "failure" : "close"
                 providesAudio = false
                 currentPurpose = nil
                 formatDesc = nil
@@ -972,7 +972,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 if ObjectIdentifier(session) == pausedID, needsSessionRecreation {
                     session = ARSession()
                     needsSessionRecreation = false
-                    sessionRanFilm = false
+                    sessionHasRun = false
                     AppLogger.info("arscan", "recreated ARSession after \(recreateReason)")
                 }
                 cont.resume(returning: session)
@@ -1193,7 +1193,7 @@ final class ARScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             : [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction]
         session.run(cfg, options: options)
 
-        if purpose == .film { sessionRanFilm = true }
+        sessionHasRun = true
         sessionRunningUnpaused = true
         spaceWasResetOrPaused = false
         primaryLens = primaryCamera

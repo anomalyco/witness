@@ -83,7 +83,6 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private let clockSync: ClockSync
     private let queue = DispatchQueue(label: "anomaly.witness.facescan", qos: .userInitiated)
     private let pauseQueue = DispatchQueue(label: "anomaly.witness.facescan.pause", qos: .userInitiated)
-    private let session = ARSession()
 
     private struct SharedState {
         var isOpen = false
@@ -97,6 +96,9 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: SharedState())
 
     // Accessed strictly on `queue`.
+    private var session = ARSession()
+    /// Replaced on `close()` once run so a paused ARSession cannot keep TrueDepth or Ultra Wide pinned to HLG.
+    private var sessionHasRun = false
     private var run: ActiveRun?
     private var latestTracked: FaceGeometrySnapshot?
     private var pendingNeutral: FaceGeometrySnapshot?
@@ -107,6 +109,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var openAskedHost: Double = 0
     private var loggedFirstFrame = false
     private var lastLoggedTrackingKey = ""
+    private var lastTrackingLogHost: Double = 0
 
     var onProgress: (@Sendable (ScanProgress) -> Void)?
     var onTrouble: (@Sendable (String) -> Void)?
@@ -171,9 +174,11 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     openAskedHost = t0
                     loggedFirstFrame = false
                     lastLoggedTrackingKey = ""
+                    lastTrackingLogHost = 0
                     session.delegate = self
                     session.delegateQueue = queue
                     session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
+                    sessionHasRun = true
                     stateLock.withLock { s in
                         s.isOpen = true
                         s.hasTrackedFace = false
@@ -407,20 +412,31 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     func close() async {
         let t0 = ClockSync.hostTimeNow()
         AppLogger.info("facescan", "close enter")
-        let (orphan, wasOpen, wasStarting): (ActiveRun?, Bool, Bool) = await withCheckedContinuation { cont in
+        let (orphan, wasOpen) = await detachAndPauseSession()
+        frameHub.clearAll()
+        if let orphan {
+            _ = await finalizeRun(orphan)
+        }
+        AppLogger.info("facescan", "closed in \(Int(((ClockSync.hostTimeNow() - t0) * 1000).rounded())) ms (wasOpen=\(wasOpen))")
+    }
+
+    private func detachAndPauseSession() async -> (orphan: ActiveRun?, wasOpen: Bool) {
+        let (orphan, wasOpen, wasStarting, sessionToPause, shouldRecreate): (ActiveRun?, Bool, Bool, ARSession, Bool) = await withCheckedContinuation { cont in
             queue.async { [self] in
                 let detached = run
                 run = nil
                 let hadCfg = activeConfiguration != nil
                 activeConfiguration = nil
-                session.delegate = nil
-                session.delegateQueue = nil
+                let current = session
+                current.delegate = nil
+                current.delegateQueue = nil
                 latestTracked = nil
                 pendingNeutral = nil
                 lastFaceSeenHost = 0
                 let hadFirstFrame = loggedFirstFrame
                 loggedFirstFrame = false
                 lastLoggedTrackingKey = ""
+                lastTrackingLogHost = 0
                 let openBefore = stateLock.withLock { s -> Bool in
                     let prev = s.isOpen
                     s.isOpen = false
@@ -429,29 +445,42 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     s.progress.seesFace = false
                     return prev
                 }
-                cont.resume(returning: (detached, openBefore || hadCfg, openBefore && !hadFirstFrame))
+                let active = openBefore || hadCfg
+                cont.resume(returning: (detached, active, openBefore && !hadFirstFrame, current, sessionHasRun || active))
             }
         }
         // Pause OFF `session.delegateQueue` (`queue`) to avoid self-deadlock on callback drain.
-        let arSession = self.session
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             if wasOpen { ARKitHandoffGate.beginPause(wasStarting: wasStarting) }
             pauseQueue.async {
-                arSession.pause()
+                sessionToPause.pause()
                 cont.resume()
             }
         }
-        frameHub.clearAll()
-        if let orphan {
-            _ = await finalizeRun(orphan)
+        if shouldRecreate {
+            let pausedID = ObjectIdentifier(sessionToPause)
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async { [self] in
+                    if ObjectIdentifier(session) == pausedID, !stateLock.withLock({ $0.isOpen }) {
+                        session = ARSession()
+                        sessionHasRun = false
+                        AppLogger.info("facescan", "recreated ARSession after close")
+                    }
+                    cont.resume()
+                }
+            }
+            // Release the retired session off `queue` (its former delegate queue).
+            pauseQueue.async {
+                withExtendedLifetime(sessionToPause) {}
+            }
         }
-        AppLogger.info("facescan", "closed in \(Int(((ClockSync.hostTimeNow() - t0) * 1000).rounded())) ms (wasOpen=\(wasOpen))")
+        return (orphan, wasOpen)
     }
 
     // MARK: - ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard stateLock.withLock({ $0.isOpen }) else { return }
+        guard session === self.session, stateLock.withLock({ $0.isOpen }) else { return }
         let tHost = clockSync.observeARFrameTimestamp(frame.timestamp)
         let rawOrientation = stateLock.withLock { $0.orientation }
         let orientation: UIInterfaceOrientation = rawOrientation == .unknown ? .portrait : rawOrientation
@@ -562,8 +591,10 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             )
             let stateCode = Self.trackingStateCode(frame.camera.trackingState)
             let logKey = "\(trackingLabel)|\(stateCode)|\(sees)"
-            if logKey != lastLoggedTrackingKey {
+            let labelOnlyFlip = !lastLoggedTrackingKey.isEmpty && lastLoggedTrackingKey.hasSuffix("|\(stateCode)|\(sees)")
+            if logKey != lastLoggedTrackingKey, !labelOnlyFlip || tHost - lastTrackingLogHost >= 2.0 {
                 lastLoggedTrackingKey = logKey
+                lastTrackingLogHost = tHost
                 let lumensText = ambient.flatMap { $0.isFinite ? String(format: "%.0f", $0) : nil } ?? "nil"
                 AppLogger.info(
                     "facescan",
@@ -595,7 +626,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        guard stateLock.withLock({ $0.isOpen }) else { return }
+        guard session === self.session, stateLock.withLock({ $0.isOpen }) else { return }
         AppLogger.error("facescan", "ARSession failed: \(error.localizedDescription)")
         latestTracked = nil
         lastFaceSeenHost = 0
@@ -613,7 +644,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
-        guard stateLock.withLock({ $0.isOpen }) else { return }
+        guard session === self.session, stateLock.withLock({ $0.isOpen }) else { return }
         AppLogger.warn("facescan", "ARSession interrupted")
         latestTracked = nil
         lastFaceSeenHost = 0
@@ -630,13 +661,14 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
-        guard stateLock.withLock({ $0.isOpen }) else { return }
+        guard session === self.session, stateLock.withLock({ $0.isOpen }) else { return }
         AppLogger.info("facescan", "ARSession interruption ended")
         if let cfg = activeConfiguration {
             let options: ARSession.RunOptions = run == nil ? [.resetTracking, .removeExistingAnchors] : []
             session.run(cfg, options: options)
         }
         lastLoggedTrackingKey = ""
+        lastTrackingLogHost = 0
         lastStatusNote = run != nil ? "Recording face" : "Center your face"
         let p = stateLock.withLock { s -> ScanProgress in
             s.progress.trackingLabel = "Starting"
