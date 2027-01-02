@@ -563,6 +563,11 @@ struct AppendTargetChip: View {
     }
 }
 
+extension AnyTransition {
+    /// For what takes turns in one place: the old view is gone before the new one fades in over it.
+    static var leavesAtOnce: AnyTransition { .asymmetric(insertion: .opacity, removal: .identity) }
+}
+
 /// Plain text on the picture. The scrim behind it keeps it readable.
 struct QuietLine: View {
     let text: String
@@ -965,6 +970,7 @@ struct ScanProgressCard: View {
             .frame(maxWidth: 420)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("vf.scan_progress")
+            .transition(.leavesAtOnce)
         }
     }
 
@@ -1311,6 +1317,8 @@ struct ShutterDockView: View {
     let isCameraDown: Bool
     /// The start the picture waits for, so the spinner here keeps the same time as the one there.
     let pictureWait: MainViewfinderView.PictureWait
+    /// The camera runs but has not shown its first picture yet.
+    let waitsForPicture: Bool
     let onToggleRide: () -> Void
 
     private struct Wait: Equatable {
@@ -1332,7 +1340,9 @@ struct ShutterDockView: View {
     private var isSessionPreparing: Bool {
         guard store.phase == .idle, !isShutterOff, !isAudioStep else { return false }
         if store.isTrackedPreviewStarting || store.isObjectScanStarting || store.vfIsLaunchStaged { return true }
-        return !store.isSessionReady && !store.isSimulated
+        // The engine ignores Record until Previz has started.
+        if store.previzStarting { return true }
+        return (!store.isSessionReady || waitsForPicture) && !store.isSimulated
     }
 
     /// A scan that is already running can still be stopped and saved.

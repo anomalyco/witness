@@ -568,6 +568,7 @@ struct MainViewfinderView: View {
                         isVertical: false,
                         isCameraDown: problem != nil,
                         pictureWait: pictureWait,
+                        waitsForPicture: shutterWaitsForPicture,
                         onToggleRide: toggleRide
                     )
                     .frame(height: Self.dockHeight)
@@ -670,6 +671,7 @@ struct MainViewfinderView: View {
                     isVertical: true,
                     isCameraDown: problem != nil,
                     pictureWait: pictureWait,
+                    waitsForPicture: shutterWaitsForPicture,
                     onToggleRide: toggleRide
                 )
             }
@@ -981,6 +983,8 @@ struct MainViewfinderView: View {
 
             if let quietLine {
                 QuietLine(text: quietLine)
+                    // The Previz note sits above the pills and fades. A tool's line is where they go.
+                    .transition(isPrevizOn ? .opacity : .leavesAtOnce)
             }
 
             if showsProStrip {
@@ -989,7 +993,7 @@ struct MainViewfinderView: View {
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 10)))
             }
 
-            if showsBottomPills { bottomPills }
+            if showsBottomPills { bottomPills.transition(.leavesAtOnce) }
         }
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isBannerHeld)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -1664,6 +1668,11 @@ struct MainViewfinderView: View {
     /// False while the camera is stopped on purpose, so that time never counts as a stall.
     private var isPictureExpected: Bool {
         isPreviewTransitioning && !isCameraAway && scenePhase == .active && store.sessionProblem == nil
+    }
+
+    /// Record waits for the camera's first picture. A long wait hands it back, so this alone never keeps it off.
+    private var shutterWaitsForPicture: Bool {
+        isCamera && isPictureExpected && (waiting == nil || waiting == .starting)
     }
 
     /// Goes the moment the store's problem does.

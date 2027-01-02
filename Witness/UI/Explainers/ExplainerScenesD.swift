@@ -202,16 +202,16 @@ extension ExplainerScene {
                         Houseplant.draw(picture.scaled(zoom), size: size, center: size.width / 2, sway: sway, light: light * isOn)
                     }
                 }
-                stage.label(isFront ? "Front" : "Back", at: CGPoint(x: frame.minX, y: y), Ink.line)
+                stage.label(isFront ? "Front" : "Back", at: CGPoint(x: frame.minX + (leads ? 10 : 0), y: y), Ink.line)
                 if leads {
-                    stage.faded(films).dot(CGPoint(x: frame.maxX - 2.5, y: y), radius: 2.5, Ink.camera)
+                    // Before the name. At the far end it would read as belonging to the next camera.
+                    stage.faded(films).dot(CGPoint(x: frame.minX + 2.5, y: y), radius: 2.5, Ink.camera)
                 } else {
                     stage.faded(1 - hasSecond).label("Off", at: CGPoint(x: frame.maxX, y: y), anchor: .trailing)
                 }
                 if leads, let format = setup.format {
-                    // There once the picture has made room for it.
                     let middle = frame.maxY - size.height * (1 - Load.smallPicture) / 2
-                    stage.faded(max(0, 2 * isSmall - 1)).label(format, at: CGPoint(x: frame.minX + 6, y: middle), Ink.line)
+                    stage.faded(Load.named.value(phase)).label(format, at: CGPoint(x: frame.minX + 6, y: middle), Ink.line)
                 }
             }
 
@@ -246,6 +246,8 @@ private enum Load {
     static let smallPicture = 0.7
     /// 1 while the phone tries what was chosen, 0 once it is lighter.
     static let chosen = ExplainerTrack((0.1, 0), (0.17, 1), (0.45, 1), (0.51, 0))
+    /// The smaller format's name: there once the picture has made room for it, and gone before it grows back.
+    static let named = ExplainerTrack((0.09, 1), (0.12, 0), (0.495, 0), (0.525, 1))
     static let films = ExplainerTrack((0, 1), (0.19, 1), (0.25, 0), (0.53, 0), (0.59, 1), (1, 1))
 
     /// The picture holds while nothing runs.
