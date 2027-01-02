@@ -2222,7 +2222,7 @@ private struct ContentSwipeBackBlocker: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
-        controller.release()
+        controller.teardown()
     }
 
     final class Controller: UIViewController {
@@ -2231,6 +2231,15 @@ private struct ContentSwipeBackBlocker: UIViewControllerRepresentable {
         }
         private var isShown = false
         private weak var blocked: UIGestureRecognizer?
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent == nil {
+                teardown()
+            } else {
+                apply()
+            }
+        }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
@@ -2242,6 +2251,22 @@ private struct ContentSwipeBackBlocker: UIViewControllerRepresentable {
             super.viewWillDisappear(animated)
             isShown = false
             release()
+            transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+                guard let self, context.isCancelled else { return }
+                self.isShown = true
+                self.apply()
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            isShown = false
+            release()
+        }
+
+        func teardown() {
+            isShown = false
+            release()
         }
 
         func release() {
@@ -2249,11 +2274,29 @@ private struct ContentSwipeBackBlocker: UIViewControllerRepresentable {
             blocked = nil
         }
 
+        private func isInsideTop(of nav: UINavigationController) -> Bool {
+            guard let top = nav.topViewController else { return false }
+            var current: UIViewController? = self
+            while let vc = current {
+                if vc === top { return true }
+                current = vc.parent
+            }
+            return false
+        }
+
         private func apply() {
-            guard isShown, isBlocking else { return release() }
-            guard let gesture = navigationController?.interactiveContentPopGestureRecognizer else { return }
+            guard isShown, isBlocking,
+                  let nav = navigationController,
+                  isInsideTop(of: nav),
+                  let gesture = nav.interactiveContentPopGestureRecognizer else {
+                return release()
+            }
+            if blocked !== gesture {
+                release()
+                guard gesture.isEnabled else { return }
+                blocked = gesture
+            }
             gesture.isEnabled = false
-            blocked = gesture
         }
     }
 }

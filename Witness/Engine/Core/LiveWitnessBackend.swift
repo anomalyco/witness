@@ -228,7 +228,7 @@ final class LiveWitnessBackend: WitnessBackend {
                           activeBundle?.isExternal != true,
                           let entry = cachedStorageCapacity,
                           entry.sample.sampledAt >= storageInvalidatedAt,
-                          Self.isSamePathTree(entry.path, Self.normalizedPath(active.url)),
+                          Self.isPath(entry.path, insideFolder: Self.normalizedPath(active.url)),
                           let std = entry.sample.estimatedStandard ?? entry.sample.reference?.standard else { return false }
                     let rate = storageGuardBytesPerSecond
                     let base = Double(Self.storageFloorBytes) + Self.storageFloorSeconds * rate
@@ -9054,7 +9054,10 @@ final class LiveWitnessBackend: WitnessBackend {
         guard sample.sampledAt >= storageInvalidatedAt else { return }
         if let cached = cachedStorageCapacity {
             if hasFresherCachedReference(than: sample, forPath: path) { return }
-            if cached.path == path,
+            let internalRootPath = Self.normalizedPath(storage.internalRoot)
+            let bothInternal = Self.isPath(cached.path, insideFolder: internalRootPath)
+                && Self.isPath(path, insideFolder: internalRootPath)
+            if (cached.path == path || bothInternal),
                !Self.hasFresherReference(sample, than: cached.sample),
                cached.sample.sampledAt > sample.sampledAt {
                 return

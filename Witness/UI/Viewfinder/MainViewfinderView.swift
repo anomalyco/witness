@@ -2063,7 +2063,9 @@ private struct TransitionSnapshotView: UIViewRepresentable {
             let sizeChanged = self.sourceSize != sourceSize
             self.sourceSize = sourceSize
             if snapshotView !== view {
-                snapshotView?.removeFromSuperview()
+                if snapshotView?.superview === self {
+                    snapshotView?.removeFromSuperview()
+                }
                 view.removeFromSuperview()
                 view.autoresizingMask = []
                 view.translatesAutoresizingMaskIntoConstraints = true
