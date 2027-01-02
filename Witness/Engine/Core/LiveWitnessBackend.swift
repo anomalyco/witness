@@ -2069,7 +2069,7 @@ final class LiveWitnessBackend: WitnessBackend {
             mode.apply(to: &s, gear: gear, bothCameras: store.recordBothCameras)
             if !s.beside, s.back.lens != "wide" {
                 s.back.lens = "wide"
-                let formats = gear.formats(s, \.back)
+                let formats = gear.formats(s.with { $0.live = false }, \.back)
                 if !formats.isEmpty { s.back = Gear.nearest(formats, s.back) }
             }
             // Last, because Smooth Motion turns the ARKit path off and the setup's defaults turn it on.
@@ -2266,13 +2266,16 @@ final class LiveWitnessBackend: WitnessBackend {
         leavePreviz()
         let wasFront = store.isFront
         let old = store.setup
+        let oldEff = effectiveSetup(from: old)
+        let oldFPS = oldEff[keyPath: oldEff.lead(front: wasFront)].fps
         store.isFront = false
         store.focusPoint = nil
         // Suppress `applySetup`'s internal reconcile so a single `forceRestart: true` runs (and isn't clobbered).
         suppressApplySetup = true
         store.updateSetup {
             $0.back.lens = lensName
-            let backFormats = store.gear.formats($0, \.back)
+            // Fit to the physical lens so a saved color mode (such as Log) survives while ARKit is active or suppressed.
+            let backFormats = store.gear.formats($0.with { $0.live = false }, \.back)
             if !backFormats.isEmpty {
                 $0.back = Gear.nearest(backFormats, $0.back)
             }
@@ -2288,10 +2291,9 @@ final class LiveWitnessBackend: WitnessBackend {
         if wasFront != effFront || changedSetup {
             resetLockUIState()
             store.frameHub.clearAll()
-            let oldCam = old[keyPath: old.lead(front: wasFront)]
-            let newCam = updated[keyPath: updated.lead(front: effFront)]
-            if oldCam.fps != newCam.fps {
-                clockSync.configureTimecode(source: updated.files.timecode, fps: newCam.fps)
+            let newCam = eff[keyPath: eff.lead(front: effFront)]
+            if oldFPS != newCam.fps {
+                clockSync.configureTimecode(source: eff.files.timecode, fps: newCam.fps)
             }
             #if targetEnvironment(simulator)
             simulator.updateSecondaryFeedFlag()
@@ -2311,10 +2313,13 @@ final class LiveWitnessBackend: WitnessBackend {
     }
 
     private func applySetupSideEffects(_ setup: Setup, previous: Setup?, frontOverride: Bool? = nil) {
-        let effFront = frontOverride ?? effectiveIsFront(for: effectiveSetup(from: setup))
-        let leadKP = setup.lead(front: effFront)
-        let cam = setup[keyPath: leadKP]
-        let prevFPS = previous.map { $0[keyPath: $0.lead(front: effFront)].fps }
+        let eff = effectiveSetup(from: setup)
+        let effFront = frontOverride ?? effectiveIsFront(for: eff)
+        let cam = eff[keyPath: eff.lead(front: effFront)]
+        let prevFPS = previous.map {
+            let prevEff = effectiveSetup(from: $0)
+            return prevEff[keyPath: prevEff.lead(front: effFront)].fps
+        }
         if previous?.files.timecode != setup.files.timecode || prevFPS != cam.fps {
             clockSync.configureTimecode(source: setup.files.timecode, fps: cam.fps)
         }

@@ -38,9 +38,9 @@ struct LeadFormat {
         let setup = previz ? PrevizState.trackedSetup(store.setup, gear: gear) : store.effectiveSetup()
         let front = !previz && store.effectiveIsFront(for: setup)
         let path = setup.lead(front: front)
-        let camera = setup[keyPath: path]
         let two = !previz && store.captureCameras == .both
         let tracking = gear.tracks(setup, front: front)
+        let camera = tracking ? Gear.nearest(gear.live, setup[keyPath: path]) : setup[keyPath: path]
         self.path = path
         self.camera = camera
         hasTwoCameras = two
@@ -76,9 +76,9 @@ struct LeadFormat {
     /// Changes one value and moves the others to the nearest format the camera supports.
     func update(_ store: WitnessStore, keep: Gear.Kept, _ change: (inout Setup.Camera) -> Void) {
         store.updateSetup { setup in
-            guard !store.filmsPreviz else {
-                // Previz films the nearest format it can track. Only what this change moved is saved, so the
-                // person's own format is still there when Previz ends.
+            guard !store.filmsPreviz, !isTracking else {
+                // ARKit films the nearest format it can track. Only what this change moved is saved, so the
+                // person's own format (such as Log) is still there when tracking ends.
                 var next = camera
                 change(&next)
                 next = Gear.nearest(store.gear.live, next, keep: keep)
@@ -87,13 +87,18 @@ struct LeadFormat {
                     setup[keyPath: path].height = next.height
                 }
                 if next.fps != camera.fps { setup[keyPath: path].fps = next.fps }
-                if next.colour != camera.colour { setup[keyPath: path].colour = next.colour }
+                if keep == .colour {
+                    setup[keyPath: path].colour = next.colour
+                } else if next.colour != camera.colour {
+                    let fitted = Gear.nearest(store.gear.live, setup[keyPath: path])
+                    if fitted.width != next.width || fitted.height != next.height || fitted.fps != next.fps {
+                        setup[keyPath: path].colour = next.colour
+                    }
+                }
                 return
             }
             change(&setup[keyPath: path])
-            var trial = setup
-            if hasTwoCameras { trial.live = false }
-            let formats = store.gear.formats(trial, path)
+            let formats = store.gear.formats(setup.with { $0.live = false }, path)
             guard !formats.isEmpty else { return }
             setup[keyPath: path] = Gear.nearest(formats, setup[keyPath: path], keep: keep, beside: hasTwoCameras)
         }

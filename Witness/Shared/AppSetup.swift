@@ -251,7 +251,7 @@ enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
         let leads: [WritableKeyPath<Setup, Setup.Camera>] = setup.beside ? [\.room] : [\.back, \.face]
         for path in leads {
             dress(&setup[keyPath: path])
-            let formats = gear.formats(setup, path)
+            let formats = gear.formats(setup.with { $0.live = false }, path)
             if !formats.isEmpty { setup[keyPath: path] = Gear.nearest(formats, setup[keyPath: path]) }
         }
     }
@@ -434,7 +434,14 @@ extension WitnessStore {
             s.room.on = false
             if !isFront { s.face.on = false }
         }
-        return gear.isEmpty ? s : gear.fittingTwoCameras(s, front: effectiveIsFront(for: s))
+        guard !gear.isEmpty else { return s }
+        let front = effectiveIsFront(for: s)
+        if (mode == .take || mode == .doItAll), gear.tracks(s, front: front) {
+            // Keep the saved format (such as Log) intact while ARKit films the nearest tracked format.
+            s.back = Gear.nearest(gear.live, s.back)
+            return s
+        }
+        return gear.fittingTwoCameras(s, front: front)
     }
 
     func effectiveIsFront(for s: Setup) -> Bool { !s.beside && isFront }

@@ -173,6 +173,10 @@ private struct ControlsPageView: View {
     private var qualityFooter: String {
         var lines: [String] = []
         if store.captureCameras == .both, store.activeCamera.fps > store.vfLeadCamera.fps { lines.append("Uses 4K 30 with two cameras.") }
+        if store.tracksCamera, store.setup.back.colour != store.vfLeadCamera.colour,
+           store.gear.lens(front: false, "wide")?.formats.contains(where: { $0.colours.contains(store.setup.back.colour) }) == true {
+            lines.append("Uses \(store.vfLeadCamera.colour.name) with Live ARKit Path.")
+        }
         if let note = store.telemetry.activeFallbackNote, !note.isEmpty { lines.append(note) }
         if store.vfKnowsTimeLeft, let left = Self.timeLeft(store.telemetry.remainingSeconds) { lines.append(left) }
         return lines.joined(separator: "\n")
@@ -313,9 +317,10 @@ private struct ControlsPageView: View {
         }
         store.updateSetup { setup in
             setup.live = on
-            if on {
+            if on, setup.back.lens != "wide" {
                 setup.back.lens = "wide"
-                setup.back = Gear.nearest(store.gear.live, setup.back)
+                let formats = store.gear.formats(setup.with { $0.live = false }, \.back)
+                if !formats.isEmpty { setup.back = Gear.nearest(formats, setup.back) }
             }
         }
     }
@@ -523,7 +528,11 @@ private struct QualityRow: View {
     private var previz: (waiting: String, filming: String)? {
         guard store.filmsPreviz, let chosen = store.videoQuality else { return nil }
         let film = PrevizState.trackedSetup(store.setup, gear: store.gear)
-        let quality = VideoQualityPreset.matching(film, gear: store.gear)
+        let quality = VideoQualityPreset.allCases.first { preset in
+            var target = film
+            preset.apply(to: &target, gear: store.gear)
+            return target.live && PrevizState.trackedSetup(target, gear: store.gear).back == film.back
+        }
         return quality == chosen ? nil : (chosen.label, quality?.label ?? "Custom")
     }
 
@@ -966,8 +975,9 @@ private extension WitnessStore {
     /// Moves each camera to a format this iPhone has, so an unsupported default never reads as a change.
     private func fittingFormats(_ setup: Setup) -> Setup {
         var next = setup
+        let lensSetup = next.with { $0.live = false }
         for path in [\Setup.face, \Setup.back, \Setup.room] as [WritableKeyPath<Setup, Setup.Camera>] {
-            let formats = gear.formats(next, path)
+            let formats = gear.formats(lensSetup, path)
             if !formats.isEmpty { next[keyPath: path] = Gear.nearest(formats, next[keyPath: path]) }
         }
         return next

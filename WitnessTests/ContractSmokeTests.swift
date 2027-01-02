@@ -969,4 +969,75 @@ struct ContractSmokeTests {
             #expect(!state.isStarting)
         }
     }
+    @Test("Saved Log color survives lens switches, ARKit tracking, presets, and tracked format edits")
+    @MainActor
+    func logColorSurvivesTrackingAndLensChanges() throws {
+        let suite = "log-color-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let sim = Gear.simulatorProfile
+        let hlgOnlyLive = [
+            Gear.Format(width: 3840, height: 2160, least: 30, most: 30, colours: [.hlg, .normal], beside: false, depth: true, binned: false, stabilisations: [0]),
+            Gear.Format(width: 1920, height: 1080, least: 30, most: 60, colours: [.hlg, .normal], beside: false, depth: true, binned: false, stabilisations: [0]),
+        ]
+        let proGear = Gear(
+            lenses: sim.lenses, live: hlgOnlyLive, together: sim.together, proRes: true,
+            supportsMultiCam: true, supportsAppleLog2: true, supportsFaceTracking: true,
+            supportsSceneReconstruction: true, isSimulated: true
+        )
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.gear = proGear
+        store.didDiscoverGear = true
+        store.recordBothCameras = true
+        store.mode = .dual
+        let storage = StorageManager(internalRoot: root, defaults: defaults)
+        let backend = LiveWitnessBackend(store: store, storage: storage, projectDefaults: defaults)
+        store.backend = backend
+        store.gear = proGear
+        store.didDiscoverGear = true
+
+        // Fresh default matches Best for VFX and keeps Log in dual-cam.
+        #expect(store.setup.live && store.setup.back.colour == .log)
+        #expect(store.videoQuality == .bestForVFX)
+        #expect(store.effectiveSetup().back.colour == .log)
+
+        // Dual-cam 1x -> 0.5x -> 1x and 1x -> 4x -> 1x preserve Log.
+        backend.selectBackLens("ultra wide")
+        backend.selectBackLens("wide")
+        #expect(store.setup.back.colour == .log && store.effectiveSetup().back.colour == .log)
+        backend.selectBackLens("telephoto")
+        backend.selectBackLens("wide")
+        #expect(store.setup.back.colour == .log && store.effectiveSetup().back.colour == .log)
+
+        // Single-cam 1x with ARKit displays/runs HDR without overwriting saved Log.
+        backend.setRecordBothCameras(false)
+        #expect(store.tracksCamera && store.effectiveSetup().back.colour == .hlg && store.setup.back.colour == .log)
+        let trackedLead = LeadFormat(store: store)
+        #expect(trackedLead.camera.colour == .hlg)
+        trackedLead.update(store, keep: .size) { $0.width = 1920; $0.height = 1080 }
+        #expect(store.setup.back.width == 1920 && store.setup.back.colour == .log)
+
+        // 0.5x -> 1x -> 0.5x in single-cam restores Log on 0.5x and when Both Cameras returns.
+        backend.selectBackLens("ultra wide")
+        #expect(store.effectiveSetup().back.colour == .log)
+        backend.selectBackLens("wide")
+        #expect(store.setup.back.colour == .log && store.effectiveSetup().back.colour == .hlg)
+        backend.selectBackLens("ultra wide")
+        #expect(store.effectiveSetup().back.colour == .log)
+        backend.selectBackLens("wide")
+        backend.setRecordBothCameras(true)
+        #expect(store.effectiveSetup().back.colour == .log)
+
+        // Best for VFX and Smooth Motion -> Both Cameras ON preserve Log.
+        store.selectVideoQuality(.smoothMotion)
+        #expect(store.setup.back.fps == 60 && store.setup.back.colour == .log)
+        backend.setRecordBothCameras(true)
+        #expect(store.setup.back.fps == 30 && store.setup.back.colour == .log && store.effectiveSetup().back.colour == .log)
+    }
 }
