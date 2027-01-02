@@ -11,6 +11,8 @@ final class ObjectCaptureEngine {
         ObjectCaptureSession.isSupported
     }
 
+    static let macReconstructionNote = "Photos saved. Build the 3D model on a Mac."
+
     static var isPhotogrammetrySupported: Bool {
         PhotogrammetrySession.isSupported
     }
@@ -66,7 +68,7 @@ final class ObjectCaptureEngine {
             snapshot = ObjectCaptureSnapshot(
                 stage: .unsupported,
                 isAutoCapture: isAutoCapture,
-                errorMessage: "Object Capture is not supported on this device."
+                errorMessage: "Object scan isn't available on this iPhone."
             )
             emitSnapshot()
             return
@@ -359,7 +361,10 @@ final class ObjectCaptureEngine {
             Task { [weak self] in
                 for await feedback in s.feedbackUpdates {
                     guard !Task.isCancelled, let self, self.generation == gen else { break }
-                    self.snapshot.feedback = feedback.compactMap(Self.describeFeedback).sorted()
+                    self.snapshot.feedback = feedback
+                        .compactMap(Self.describeFeedback)
+                        .sorted { $0.priority < $1.priority }
+                        .map(\.text)
                     self.emitSnapshot()
                 }
             },
@@ -435,7 +440,7 @@ final class ObjectCaptureEngine {
                 snapshot.stage = .failed
                 snapshot.canCaptureShot = false
                 snapshot.feedback = []
-                snapshot.errorMessage = "Object capture was cancelled."
+                snapshot.errorMessage = "Object scan was cancelled."
                 emitSnapshot()
                 emitCompletion(nil, generation: gen)
                 return
@@ -487,7 +492,8 @@ final class ObjectCaptureEngine {
         let startDate = startedAt ?? Date()
 
         guard shouldReconstruct else {
-            let note: String? = (reconstructOnDevice && !PhotogrammetrySession.isSupported)
+            let needsMac = reconstructOnDevice && !PhotogrammetrySession.isSupported
+            let note: String? = needsMac
                 ? "On-device photogrammetry unavailable; raw images preserved for Mac reconstruction."
                 : nil
             Self.writeInfoJSON(
@@ -508,7 +514,7 @@ final class ObjectCaptureEngine {
             snapshot.stage = .completed
             snapshot.reconstructionProgress = 0
             snapshot.outputURL = nil
-            snapshot.errorMessage = note
+            snapshot.errorMessage = needsMac ? Self.macReconstructionNote : nil
             emitSnapshot()
             emitCompletion(nil, generation: gen)
             return
@@ -750,14 +756,17 @@ final class ObjectCaptureEngine {
             snapshot.stage = .completed
             snapshot.reconstructionProgress = 1.0
             snapshot.outputURL = validURL
-            snapshot.errorMessage = stitchingIncomplete ? "Stitching incomplete; raw images kept for Mac." : nil
+            snapshot.errorMessage = nil
+            if stitchingIncomplete {
+                AppLogger.warn("object", "stitching incomplete for \(validURL.lastPathComponent); raw images kept for Mac")
+            }
             AppLogger.info("object", "reconstructed \(validURL.lastPathComponent) from \(imageCount) images")
         } else {
             snapshot.stage = .failed
             snapshot.outputURL = nil
             snapshot.errorMessage = (error is CancellationError)
-                ? "Reconstruction was cancelled; raw images kept for Mac."
-                : (error?.localizedDescription ?? "Reconstruction failed; raw images kept for Mac.")
+                ? "3D model cancelled. Photos were saved."
+                : (error?.localizedDescription ?? "Couldn't build the 3D model. Photos were saved for Mac.")
             AppLogger.error("object", "reconstruction failed: \(snapshot.errorMessage ?? "")")
         }
         emitSnapshot()
@@ -981,17 +990,16 @@ final class ObjectCaptureEngine {
         SafeJSON.write(info, to: objectDir.appending(path: "info.json"))
     }
 
-    private static func describeFeedback(_ fb: ObjectCaptureSession.Feedback) -> String? {
+    private static func describeFeedback(_ fb: ObjectCaptureSession.Feedback) -> (priority: Int, text: String)? {
         switch fb {
-        case .objectTooClose: "Move farther away"
-        case .objectTooFar: "Move closer"
-        case .movingTooFast: "Move slower"
-        case .environmentLowLight: "More light recommended"
-        case .environmentTooDark: "Too dark to scan"
-        case .outOfFieldOfView: "Center the object"
-        case .objectNotFlippable: "Skip flipping this object"
-        case .overCapturing: "Area already covered"
-        case .objectNotDetected: "Point at an object"
+        case .environmentTooDark: (0, "Too dark to scan object — add light")
+        case .objectNotDetected: (1, "Point at an object")
+        case .outOfFieldOfView: (2, "Center the object")
+        case .objectTooClose: (3, "Move farther away")
+        case .objectTooFar: (4, "Move closer")
+        case .movingTooFast: (5, "Move slower to take photos")
+        case .overCapturing: (6, "Move to a new angle")
+        case .environmentLowLight, .objectNotFlippable: nil
         @unknown default: nil
         }
     }

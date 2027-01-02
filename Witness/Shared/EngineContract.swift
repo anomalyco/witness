@@ -582,7 +582,7 @@ final class WitnessStore {
         statusToast = message
     }
 
-    // Keep the last camera result across pauses and mode changes so returning doesn't repeat the toast.
+    // Keep the last camera result across pauses and mode changes for Controls without showing a viewfinder toast.
     var hasActiveDepthStepDown: Bool {
         guard case .avCapture = sessionOwner else { return false }
         return lastDepthStepDown.room || lastDepthStepDown.face
@@ -592,10 +592,6 @@ final class WitnessStore {
         guard dropped != lastDepthStepDown else { return }
         dismissDepthToast()
         lastDepthStepDown = dropped
-        if case .countdown = phase { return }
-        if !phase.isActivelyRecording, !phase.isWaiting, let message = dropped.toast {
-            showToast(message)
-        }
     }
 
     func dismissDepthToast() {

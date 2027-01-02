@@ -698,7 +698,7 @@ struct ContractSmokeTests {
         store.telemetry.pressureLevel = "nominal"
         store.telemetry.freeBytes = 100
         backend.setPreviz(true)
-        #expect(!store.previzActive && store.isFront && store.statusToast == "Storage nearly full")
+        #expect(!store.previzActive && store.isFront && store.statusToast == "Not enough storage for Previz")
         store.telemetry.freeBytes = 100_000_000_000
         backend.setSurveyActive(true)
         backend.setPreviz(true)
@@ -1049,5 +1049,21 @@ struct ContractSmokeTests {
         // Let queued .none submits settle before releasing store.
         try await Task.sleep(for: .milliseconds(50))
         #expect(store.sessionOwner == .none)
+    }
+
+    @Test("LiveWitnessBackend keeps coachHint nil when advisory signals are active")
+    @MainActor
+    func coachHintStaysNil() {
+        let store = WitnessStore()
+        let backend = LiveWitnessBackend(store: store)
+        store.isSessionReady = true
+        store.phase = .recording
+        store.telemetry.exposureShifted = true
+        store.telemetry.lensSmudged = true
+        store.coachHint = CoachHint(id: "stale", text: "More light", tone: .warn)
+        backend.updateCoach(at: 10)
+        #expect(store.coachHint == nil)
+        #expect(store.telemetry.exposureShifted)
+        #expect(store.telemetry.lensSmudged)
     }
 }

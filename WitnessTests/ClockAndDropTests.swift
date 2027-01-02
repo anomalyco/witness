@@ -299,13 +299,14 @@ struct ClockAndDropTests {
         #expect(disabled.missing(hasRoomDepth: false, hasFaceDepth: false).streamKeys.isEmpty)
     }
 
-    @Test("Depth warnings follow open results, survive mode returns and stay quiet while recording")
+    @Test("Depth step-down state follows open results without showing a viewfinder toast")
     @MainActor
     func depthStepDownFeedback() {
         let store = WitnessStore()
         store.sessionOwner = .avCapture(multiCam: true)
         store.updateDepthStepDown(.init(room: true))
-        #expect(store.statusToast == "LiDAR off for this camera setup")
+        #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init(room: true))
         #expect(store.hasActiveDepthStepDown)
         store.dismissDepthToast()
         store.sessionOwner = .arWorld(purpose: "film")
@@ -315,24 +316,30 @@ struct ClockAndDropTests {
         #expect(store.statusToast == nil)
         #expect(store.hasActiveDepthStepDown)
         store.updateDepthStepDown(.init(room: true, face: true))
-        #expect(store.statusToast == "LiDAR and face depth off for this camera setup")
+        #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init(room: true, face: true))
         store.updateDepthStepDown(.init(face: true))
-        #expect(store.statusToast == "Face depth off for this camera setup")
+        #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init(face: true))
         store.updateDepthStepDown(.init())
         #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init())
         #expect(!store.hasActiveDepthStepDown)
         store.updateDepthStepDown(.init(face: true))
-        #expect(store.statusToast == "Face depth off for this camera setup")
+        #expect(store.statusToast == nil)
+        #expect(store.hasActiveDepthStepDown)
         store.dismissDepthToast()
         store.phase = .preparing
         store.updateDepthStepDown(.init(room: true, face: true))
         #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init(room: true, face: true))
         store.phase = .recording
         store.updateDepthStepDown(.init(room: true))
         #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown == .init(room: true))
     }
 
-    @Test("Countdown skips the depth toast without replaying it on return to idle")
+    @Test("Countdown records depth step-down silently without showing a toast on return to idle")
     @MainActor
     func countdownSkipsDepthToast() {
         let store = WitnessStore()
@@ -343,16 +350,21 @@ struct ClockAndDropTests {
         store.phase = .idle
         store.updateDepthStepDown(.init(room: true))
         #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown.streamKeys == ["room_depth"])
     }
 
-    @Test("Dismissing a depth toast preserves an unrelated message")
+    @Test("Depth step-down updates and dismiss preserve an unrelated toast")
     @MainActor
     func dismissDepthToastKeepsOtherToast() {
         let store = WitnessStore()
         store.updateDepthStepDown(.init(face: true))
+        #expect(store.statusToast == nil)
         store.showToast("Scan cancelled")
         store.dismissDepthToast()
         #expect(store.statusToast == "Scan cancelled")
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == "Scan cancelled")
+        #expect(store.lastDepthStepDown == .init(room: true))
     }
 
     @Test("HealthEvaluator flags silent depth gaps without false positives")
@@ -710,5 +722,76 @@ struct ClockAndDropTests {
         let normal = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["back": 2, "room_depth": 5]])
         #expect(normal.byStream == ["back": 2, "room_depth": 5])
         #expect(normal.legacyTotal == 7)
+    }
+
+    @Test("HealthIssue.isFatal flags only fatal recording failures")
+    func healthIssueIsFatal() {
+        for code in ["finalize_failed", "zero_frames", "write_error", "manifest_mismatch"] {
+            let issue = HealthIssue(code: code, severity: .error, title: code, detail: "")
+            #expect(issue.isFatal)
+            #expect(HealthIssue.isFatal(code: code, severity: .warn))
+        }
+        #expect(HealthIssue(code: "recovered_orphan", severity: .error, title: "Unfinished", detail: "").isFatal)
+        #expect(!HealthIssue(code: "recovered_orphan", severity: .warn, title: "Recovered", detail: "").isFatal)
+
+        let advisory = [
+            "dropped_frames", "depth_slow", "depth_gap", "depth_step_down",
+            "exposure_shift", "motion_smear", "tracking_loss",
+            "silent_audio", "clipped_audio", "thermal_shed",
+        ]
+        for code in advisory {
+            #expect(!HealthIssue.isFatal(code: code, severity: .warn))
+            #expect(!HealthIssue.isFatal(code: code, severity: .error))
+        }
+    }
+
+    @Test("BundleLibrary reads hasFatalIssue, lighterThanChosen, and endedBy from info.json")
+    func bundleLibraryReadsFatalAndStopMetadata() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let infoURL = dir.appending(path: "info.json")
+
+        let fatalInfo: [String: Any] = [
+            "health": "WARN",
+            "health_issues": [
+                ["code": "dropped_frames", "severity": "warn", "title": "Dropped", "detail": ""],
+                ["code": "recovered_orphan", "severity": "error", "title": "Unfinished", "detail": ""],
+            ],
+            "lighter_than_chosen": "  1080p 30 instead of 4K 60  ",
+            "ended_by": " Storage is full\n",
+        ]
+        try JSONSerialization.data(withJSONObject: fatalInfo).write(to: infoURL)
+        let fatalBundle = try #require(BundleLibrary.readBundleSync(at: dir))
+        #expect(fatalBundle.hasFatalIssue)
+        let fatalDetail = try #require(await BundleLibrary.loadDetail(for: fatalBundle))
+        #expect(fatalDetail.bundle.hasFatalIssue)
+        #expect(fatalDetail.lighterThanChosen == "1080p 30 instead of 4K 60")
+        #expect(fatalDetail.endedBy == "Storage is full")
+
+        let advisoryInfo: [String: Any] = [
+            "health": "WARN",
+            "health_issues": [
+                ["code": "recovered_orphan", "severity": "warn", "title": "Recovered", "detail": ""],
+                ["code": "exposure_shift", "severity": "warn", "title": "Exposure", "detail": ""],
+            ],
+            "lighter_than_chosen": "   ",
+            "ended_by": "",
+        ]
+        try JSONSerialization.data(withJSONObject: advisoryInfo).write(to: infoURL)
+        let advisoryBundle = try #require(BundleLibrary.readBundleSync(at: dir))
+        #expect(!advisoryBundle.hasFatalIssue)
+        let advisoryDetail = try #require(await BundleLibrary.loadDetail(for: advisoryBundle))
+        #expect(advisoryDetail.lighterThanChosen == nil)
+        #expect(advisoryDetail.endedBy == nil)
+
+        let writeErrorInfo: [String: Any] = [
+            "health": "WARN",
+            "health_issues": [
+                ["code": "write_error", "severity": "error", "title": "Write failed", "detail": ""],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: writeErrorInfo).write(to: infoURL)
+        let writeErrorBundle = try #require(BundleLibrary.readBundleSync(at: dir))
+        #expect(writeErrorBundle.hasFatalIssue)
     }
 }

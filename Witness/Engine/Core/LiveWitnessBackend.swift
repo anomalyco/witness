@@ -3925,7 +3925,6 @@ final class LiveWitnessBackend: WitnessBackend {
         store.postTakeBanner = nil
         // Ensure any existing `scan_shares_space` is cleared once a new scan/take is appended after pause/reset.
         lastARSessionActive = false
-        store.showToast("Adding to \(bundle.slateCode ?? bundle.name)")
     }
 
     // MARK: - Guided Do It All
@@ -3965,7 +3964,7 @@ final class LiveWitnessBackend: WitnessBackend {
             reconcileSession(forceRestart: true)
         } catch {
             if wasPreviz { restartForCaptureChange() }
-            store.showToast("Could not create bundle: \(error.localizedDescription)")
+            store.showToast("Couldn't create recording folder: \(error.localizedDescription)")
         }
     }
 
@@ -4548,7 +4547,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #if !targetEnvironment(simulator)
         guard !isRequestingCorePermissions else { return }
         if isFace && !FaceScanEngine.isSupported {
-            store.showToast("TrueDepth face tracking is not supported on this iPhone")
+            store.showToast("Face scan isn't available on this iPhone")
             return
         }
         #endif
@@ -4942,7 +4941,7 @@ final class LiveWitnessBackend: WitnessBackend {
         store.phase = .saving(label: "Saving")
         if let reason {
             activeBundle?.endedBy = reason
-            if showStopToast, !store.previzActive || !previz.spaceReset { store.showToast("Stopped: \(reason)") }
+            if showStopToast, !store.previzActive || !previz.spaceReset { store.showToast("Recording stopped: \(reason)") }
         }
 
         let bundle = activeBundle
@@ -5852,7 +5851,8 @@ final class LiveWitnessBackend: WitnessBackend {
             #endif
         }
 
-        if let saved {
+        if var saved {
+            saved.hasFatalIssue = health.issues.contains(where: \.isFatal)
             if showBanner {
                 store.postTakeBanner = PostTakeBanner(
                     recording: saved,
@@ -5946,7 +5946,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #else
         guard ObjectCaptureEngine.isSupported else {
             store.objectCapture.stage = .unsupported
-            store.showToast("Object Capture is not supported on this iPhone")
+            store.showToast("Object scan isn't available on this iPhone")
             return
         }
         guard preflightCanRecord(estimatedMBpsOverride: 4.0) else { return }
@@ -6123,7 +6123,7 @@ final class LiveWitnessBackend: WitnessBackend {
         #else
         guard RoomPlanEngine.isSupported else {
             store.roomPlan.stage = .unsupported
-            store.showToast("RoomPlan is not supported on this iPhone")
+            store.showToast("Room scan isn't available on this iPhone")
             return
         }
         guard preflightCanRecord(estimatedMBpsOverride: 2.0) else { return }
@@ -6247,11 +6247,11 @@ final class LiveWitnessBackend: WitnessBackend {
         store.showToast("Neutral face captured")
         #else
         guard FaceScanEngine.isSupported else {
-            store.showToast("TrueDepth face tracking is not supported on this iPhone")
+            store.showToast("Face scan isn't available on this iPhone")
             return
         }
         let ok = faceScan.captureNeutralFace()
-        store.showToast(ok ? "Neutral face captured" : "No face tracked")
+        store.showToast(ok ? "Neutral face captured" : "Center your face to save a neutral pose")
         #endif
     }
 
@@ -6340,7 +6340,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 self.resetHDRIPhaseIfOwned()
                 if !(error is CancellationError) && !self.isBackgrounded {
-                    self.store.showToast("Bracket failed: \(error.localizedDescription)")
+                    self.store.showToast("Couldn't capture light shot: \(error.localizedDescription)")
                 }
             }
         }
@@ -6483,7 +6483,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 } else {
                     await self.cleanupEmptyHDRIBundleIfNeeded(bURL, isNew: target.isNew)
                     if !self.isBackgrounded && !Task.isCancelled {
-                        self.store.showToast("Pan around briefly and try again")
+                        self.store.showToast("Couldn't read room light. Pan around and try again.")
                     }
                 }
                 self.resetHDRIPhaseIfOwned()
@@ -6575,7 +6575,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
                 self.resetHDRIPhaseIfOwned()
                 if !(error is CancellationError) && !self.isBackgrounded {
-                    self.store.showToast("HDRI stitch failed: \(error.localizedDescription)")
+                    self.store.showToast("Couldn't build light map: \(error.localizedDescription)")
                 }
             }
         }
@@ -7188,7 +7188,7 @@ final class LiveWitnessBackend: WitnessBackend {
             return
         }
         if store.telemetry.totalBytes > 0 && store.telemetry.freeBytes < Self.storageFloorBytes {
-            store.showToast("Storage nearly full")
+            store.showToast("Not enough storage for Previz")
             return
         }
         openPreviz()
@@ -8931,37 +8931,11 @@ final class LiveWitnessBackend: WitnessBackend {
         }
     }
 
-    private func updateCoach(at now: Double) {
-        let canWelcome = store.isSessionReady && store.phase == .idle
-            && (store.mode == .take || store.mode == .dual) && store.setup.what == .take
-            && store.toolCapture == nil && !store.survey.active && !wantsPrevizFilm
-            && !isScanFirstFlow && store.appendTarget == nil
-        if !canWelcome, store.coachHint?.id == CoachEngine.Signal.pressToFilm.id {
-            coach.reset()
-            store.coachHint = nil
-        }
-        guard store.isSessionReady, store.phase == .idle || store.phase == .recording else { return }
-        let allowsEngineCoach: Bool = switch store.sessionOwner {
-        case .avCapture: store.phase == .recording || store.isFront
-        case .arWorld(let purpose): purpose == "film" && store.phase == .recording
-        default: false
-        }
-        if !allowsEngineCoach {
-            lastCoachSignal = nil
-        }
-        let signal: CoachEngine.Signal? = {
-            if store.phase == .recording, store.telemetry.exposureShifted { return .exposureShifted }
-            if store.telemetry.lensSmudged { return .lensSmudged }
-            return lastCoachSignal
-        }()
-        if welcomePending, canWelcome, completedTakeCount == 0 {
-            welcomePending = false
-            if signal == nil, store.coachHint == nil, let welcome = coach.showWelcomeIfNeeded(at: now) {
-                store.coachHint = welcome
-                return
-            }
-        }
-        store.coachHint = coach.update(signal: signal, at: now)
+    func updateCoach(at _: Double) {
+        // Advisory coaching hints stay off the viewfinder; telemetry, events.csv, and take health still record them.
+        if welcomePending { welcomePending = false }
+        if lastCoachSignal != nil { lastCoachSignal = nil }
+        if store.coachHint != nil { store.coachHint = nil }
     }
 
     @discardableResult
@@ -9367,7 +9341,7 @@ final class LiveWitnessBackend: WitnessBackend {
             if isCriticalHeat { previz.useAVFallback = true }
             if canTransitionSession(allowCancelCountdown: true) {
                 leavePreviz(resumeCamera: true)
-                store.showToast(isCriticalHeat ? "iPhone is too hot for tracking" : "Storage nearly full")
+                store.showToast(isCriticalHeat ? "Previz turned off: iPhone is too hot" : "Previz turned off: not enough storage")
             }
         }
         if store.phase.isActivelyRecording && !isStopping {
@@ -9377,7 +9351,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 }
             } else if lowDisk || (hasExactCapacity && store.telemetry.remainingSeconds <= Self.storageFloorSeconds) {
                 Task { @MainActor [weak self] in
-                    await self?.stopActiveCaptureAndFinalize(reason: "Storage nearly full", forceCloseBundle: true)
+                    await self?.stopActiveCaptureAndFinalize(reason: "Storage is full", forceCloseBundle: true)
                 }
             }
         }
@@ -9386,7 +9360,7 @@ final class LiveWitnessBackend: WitnessBackend {
         if (isCriticalHeat || lowDisk), !isAutoStoppingAuxCapture,
            (isAudioToolActive || isObjectOrRoomPlanActive) {
             isAutoStoppingAuxCapture = true
-            let reason = isCriticalHeat ? "iPhone overheated" : "Storage nearly full"
+            let reason = isCriticalHeat ? "iPhone overheated" : "Storage is full"
             store.showToast("Stopped: \(reason)")
             if isObjectCaptureActive {
                 if (store.objectCapture.stage == .capturing || store.objectCapture.stage == .passDone),
@@ -9550,20 +9524,6 @@ final class LiveWitnessBackend: WitnessBackend {
         }
         let captureTokenBox = self.activeCaptureToken
         let startSeqBox = self.activeStartSeq
-        let coachSignal: @Sendable (CaptureSource, CoachEngine.Signal?) -> Void = { [weak self] source, signal in
-            let seq = startSeqBox.withLock { $0 }
-            let token = captureTokenBox.withLock { $0 }
-            Task { @MainActor [weak self] in
-                guard let self, self.acceptsEngineEvent(from: source, seq: seq),
-                      self.activeCaptureToken.withLock({ $0 }) == token,
-                      token != 0 || (source == .avCapture && self.store.phase == .idle && self.store.isFront) else { return }
-                // Exposure, lens and heat have authoritative live state; never latch them here.
-                switch signal {
-                case .thermalWarm, .lensSmudged, .exposureShifted: self.lastCoachSignal = nil
-                default: self.lastCoachSignal = signal
-                }
-            }
-        }
         avCapture.onTrouble = { [weak self] trouble in
             let seq = startSeqBox.withLock { $0 }
             Task { @MainActor [weak self] in
@@ -9603,7 +9563,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.flicker = f
             }
         }
-        avCapture.onCoachSignal = { coachSignal(.avCapture, $0) }
+        avCapture.onCoachSignal = nil
         avCapture.onCameraControlFullscreen = { [weak self] fs in
             Task { @MainActor [weak self] in self?.store.cameraControlFullscreen = fs }
         }
@@ -9741,7 +9701,7 @@ final class LiveWitnessBackend: WitnessBackend {
                 self.store.flicker = f
             }
         }
-        arScan.onCoachSignal = { coachSignal(.arWorld, $0) }
+        arScan.onCoachSignal = nil
         arScan.onFallbackNote = { [weak self] note in
             Task { @MainActor [weak self] in self?.store.telemetry.activeFallbackNote = note }
         }
@@ -9842,9 +9802,14 @@ final class LiveWitnessBackend: WitnessBackend {
 
         objectCapture.onSnapshot = { [weak self] snap in
             guard let self else { return }
+            let wasCompleted = self.store.objectCapture.stage == .completed
             self.store.objectCapture = snap
             if self.objectCapture.session == nil {
                 self.store.objectCaptureSession = nil
+            }
+            if !wasCompleted, snap.stage == .completed,
+               snap.errorMessage == ObjectCaptureEngine.macReconstructionNote {
+                self.store.showToast(ObjectCaptureEngine.macReconstructionNote)
             }
         }
         objectCapture.onCompleted = { [weak self] url in self?.handleObjectCaptureDone(outputURL: url) }
@@ -10482,10 +10447,10 @@ final class LiveWitnessBackend: WitnessBackend {
                     let msg = result.preservedInRecoveryRoot
                         ? "Couldn't move object scan to storage. Kept in Files under Witness."
                         : "Couldn't move object scan to storage. Check free space."
-                    self.store.objectCapture.errorMessage = msg
                     if !succeeded {
                         self.store.objectCapture.stage = .failed
                     }
+                    self.store.objectCapture.errorMessage = nil
                     self.store.showToast(msg)
                 }
             } else {

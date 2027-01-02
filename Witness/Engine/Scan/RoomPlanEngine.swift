@@ -56,7 +56,7 @@ final class RoomPlanEngine {
         guard RoomCaptureSession.isSupported else {
             snapshot = RoomPlanSnapshot(
                 stage: .unsupported,
-                errorMessage: "RoomPlan requires an iPhone with LiDAR."
+                errorMessage: "Room scan needs an iPhone with LiDAR."
             )
             emitSnapshot()
             return nil
@@ -160,7 +160,7 @@ final class RoomPlanEngine {
             let err = NSError(
                 domain: "anomaly.witness.roomplan",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "RoomPlan did not finish stopping in time."]
+                userInfo: [NSLocalizedDescriptionKey: "Room scan stopped responding. Try again."]
             )
             self.handleFailure(err, generation: gen)
         }
@@ -442,9 +442,10 @@ final class RoomPlanEngine {
                 if let finalURL {
                     self.snapshot.stage = .completed
                     self.snapshot.outputURL = finalURL
-                    self.snapshot.errorMessage = usedParametricFallback
-                        ? "Mesh USDZ export failed; saved parametric USDZ instead."
-                        : nil
+                    self.snapshot.errorMessage = nil
+                    if usedParametricFallback {
+                        AppLogger.warn("roomplan", "mesh USDZ export failed; saved parametric USDZ instead")
+                    }
                     AppLogger.info(
                         "roomplan",
                         "exported \(finalURL.lastPathComponent) (\(room.walls.count) walls, \(String(format: "%.1f", metrics.floorAreaM2)) m²)"
@@ -452,7 +453,7 @@ final class RoomPlanEngine {
                 } else {
                     self.snapshot.stage = .failed
                     self.snapshot.outputURL = nil
-                    self.snapshot.errorMessage = finalError?.localizedDescription ?? "Failed to export RoomPlan USDZ."
+                    self.snapshot.errorMessage = finalError?.localizedDescription ?? "Couldn't save the room model."
                     AppLogger.error("roomplan", "export failed: \(self.snapshot.errorMessage ?? "")")
                 }
                 self.emitSnapshot()

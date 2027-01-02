@@ -229,6 +229,24 @@ struct HealthIssue: Codable, Equatable, Identifiable, Sendable {
     var atSeconds: Double?
 }
 
+extension HealthIssue {
+    /// True only when a recording failed to save, recorded no video, or may be corrupt/incomplete.
+    var isFatal: Bool {
+        Self.isFatal(code: code, severity: severity)
+    }
+
+    static func isFatal(code: String, severity: Severity) -> Bool {
+        switch code {
+        case "finalize_failed", "zero_frames", "write_error", "manifest_mismatch":
+            return true
+        case "recovered_orphan":
+            return severity == .error
+        default:
+            return false
+        }
+    }
+}
+
 struct TakeHealth: Codable, Equatable, Sendable {
     var grade: HealthGrade = .clean
     var summary: String = "Good take. No problems found."
@@ -1177,6 +1195,8 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var projectName: String? = nil
     /// The scan supplied a lighting probe, but there is no stitched environment EXR.
     var hasScanLighting: Bool = false
+    /// True when `info.json` contains a fatal `HealthIssue`.
+    var hasFatalIssue: Bool = false
 }
 
 struct RecordingDetail: Equatable, Sendable {
@@ -1220,6 +1240,8 @@ struct RecordingDetail: Equatable, Sendable {
     var cameraMetadata: [String: [String: String]] // per camera role display key-values
     var firstHostTime: Double
     var scriptSnapshot: ScriptSnapshot? = nil
+    var lighterThanChosen: String? = nil
+    var endedBy: String? = nil
 }
 
 struct DepthFrameData: Equatable, Sendable {

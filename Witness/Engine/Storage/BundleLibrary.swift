@@ -345,7 +345,8 @@ enum BundleLibrary {
             scriptTakeNumber: scriptTakeNumber(info["script_take_number"]),
             projectID: scriptText(info["project_id"]),
             projectName: scriptText(info["project_name"]).map(displayText),
-            hasScanLighting: hasProbeEXR && !hasEnvironmentEXR
+            hasScanLighting: hasProbeEXR && !hasEnvironmentEXR,
+            hasFatalIssue: hasFatalHealthIssue(info["health_issues"])
         )
     }
 
@@ -643,7 +644,9 @@ enum BundleLibrary {
             schemaVersion: schemaVersion,
             cameraMetadata: cameraMetadata,
             firstHostTime: firstHostTime,
-            scriptSnapshot: scriptSnapshot
+            scriptSnapshot: scriptSnapshot,
+            lighterThanChosen: scriptText(info["lighter_than_chosen"]).map(displayText),
+            endedBy: scriptText(info["ended_by"]).map(displayText)
         )
     }
 
@@ -1376,6 +1379,16 @@ enum BundleLibrary {
             return (.warn, "Front and back mics recorded the same sound")
         }
         return (.clean, HealthEvaluator.cleanSummary)
+    }
+
+    private static func hasFatalHealthIssue(_ raw: Any?) -> Bool {
+        guard let arr = raw as? [[String: Any]] else { return false }
+        return arr.contains { dict in
+            guard let code = dict["code"] as? String,
+                  let rawSeverity = dict["severity"] as? String,
+                  let severity = HealthIssue.Severity(rawValue: rawSeverity) else { return false }
+            return HealthIssue.isFatal(code: code, severity: severity)
+        }
     }
 
     private static func decodeIssues(_ raw: Any?) -> [HealthIssue] {
